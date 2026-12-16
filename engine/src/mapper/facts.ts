@@ -61,6 +61,8 @@ export interface HandlerInput {
   imports: string[];
   /** false when the handler body lives somewhere the mapper did not read (imported controller). */
   bodyKnown: boolean;
+  /** raw path segments (local only): a literal like "users" says the route serves people's records. */
+  segments?: string[];
 }
 
 export interface HandlerFacts {
@@ -90,6 +92,10 @@ const AI_IMPORT = /^(openai|@anthropic-ai\/sdk|ai|@ai-sdk\/.+|@google\/generativ
 const MONEY_IMPORT = /^(stripe|@stripe\/.+|@paddle\/.+)$/;
 const PERSONAL = /\b(email|emails|phone|phoneNumber|address|dateOfBirth|dob|ssn|birthday|fullName|firstName|lastName|profile)\b/;
 const CREDS = /\b(password|passwordHash|hashPassword|bcrypt|argon2|apiKey|api_key|apiKeys|secret|clientSecret|resetToken|refreshToken|privateKey)\b/;
+/** People's records, named by the route path ("/api/users/:id"), a SQL table in a query string, or an ORM model. */
+const PERSONAL_SEGMENT = /^(users?|accounts?|customers?|profiles?|members?|people|persons?|contacts?|patients?|employees?|clients?|students?)$/;
+const PERSONAL_TABLE = /\b(from|join|into|update)\s+["'`\[]?(users?|accounts|customers?|profiles?|members|people|persons|contacts|patients|employees|clients|students)\b/i;
+const PERSONAL_MODEL = /\.(user|users|account|customer|customers|profile|profiles|member|members|person|contact|patient|employee)\.(find\w*|update\w*|delete\w*|upsert)\s*\(|\b(User|Account|Customer|Profile|Member|Person|Contact|Patient|Employee)\.(find\w*|update\w*|delete\w*|get)\s*\(/;
 const UPLOAD = /\bformData\s*\(\s*\)|\bmulter\b|\bupload\.(single|array|fields|any)\b|\.upload\s*\(|\bPutObjectCommand\b|\bputObject\s*\(|\breq\.files?\b|\bbusboy\b|\brequest\.file\s*\(|\bc\.req\.parseBody\s*\(/;
 
 const VALIDATES = /(?<!JSON)\.(parse|safeParse|parseAsync|safeParseAsync)\s*\(|\bzValidator\s*\(|\bvalidator\s*\(|\bvalidate\w*\s*\(|\bcelebrate\s*\(|\bJoi\.|\bschema\s*:|\bcheckSchema\s*\(|\bvalidationResult\s*\(|\bplainToInstance\s*\(|\bv\.parse\s*\(/;
@@ -116,7 +122,9 @@ export function handlerFacts(h: HandlerInput, sig: RepoSignals): HandlerFacts {
   if (MONEY.test(maskedScan) || imports.some((s) => MONEY_IMPORT.test(s)) || tags.has("billing")) t.add("money");
   if (CREDITS.test(maskedScan)) t.add("credits");
   if (AI.test(scan) || (imports.some((s) => AI_IMPORT.test(s)) && /\b(openai|anthropic|client|model|generate\w*|stream\w*)\b/i.test(maskedScan))) t.add("ai_call");
-  if (PERSONAL.test(maskedScan)) t.add("personal_data");
+  const dbAccess = DB_BY_ID.test(maskedScan);
+  const personalPath = (h.segments ?? []).some((seg) => !/^(:|\[|\{|\*)/.test(seg) && seg.toLowerCase().split(/[-_.~]+/).some((w) => PERSONAL_SEGMENT.test(w)));
+  if (PERSONAL.test(maskedScan) || PERSONAL_MODEL.test(maskedScan) || (dbAccess && (personalPath || sqlNamesPeople(h.code)))) t.add("personal_data");
   if (CREDS.test(maskedScan)) t.add("credentials");
   if (guard === "admin" || tags.has("admin")) t.add("admin");
   if (UPLOAD.test(maskedScan) || tags.has("upload")) t.add("upload");
@@ -149,3 +157,173 @@ export function handlerFacts(h: HandlerInput, sig: RepoSignals): HandlerFacts {
 
 export const RATE_ANYWHERE = RATE;
 export const SESSION_GUARD = SESSION;
+
+/* ---------------- local-only code checks (never sent: they read code, and the summary has no slot for them) ---------------- */
+
+/** SQL-shaped text: the statement keyword STARTS the literal (a CTE's `WITH x AS (SELECT` counts), and a SELECT names
+ *  columns (`*`, a list, count(...)) before FROM, so English such as 'Please select a plan from the list' or
+ *  `Select ${n} items from your cart` stays quiet. */
+const SQL_TEXT = /^\s*(with\s+(recursive\s+)?[\w"`]+\s+as\s*\(\s*select\b|select\s+(distinct\s+)?(\*|count\s*\(|[\w."`]+(\s*,\s*[\w."`*]+)*)[\s\S]*?\bfrom\b|(insert|replace|merge)\s+into\b|update\s+[\w."`\[\]]+\s+set\b|delete\s+from\b)/i;
+/** A call that runs SQL text (raw drivers and the ORMs' unsafe escape hatches). */
+const SQL_CALL = /\.(query|execute|raw|prepare|exec|\$queryRawUnsafe|\$executeRawUnsafe|unsafe)\s*\(/;
+/** A string literal, quoted or template (in comment-free code; a template's `${...}` may not hold another backtick). */
+const LIT = /"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`/g;
+/** Literals joined only by `+` ("SELECT id " + "FROM users"): read as one string. */
+const LIT_CHAIN = new RegExp(`(?:${LIT.source})(?:\\s*\\+\\s*(?:${LIT.source}))*`, "g");
+/** Reads request input: path params, body, query, form. */
+const INPUT = new RegExp(`${PARAM_READ.source}|${READS_INPUT.source}`);
+/** Words that may stand right before a template literal without being its tag (`return \`...\``). */
+const NOT_TAG = /^(return|await|yield|case|typeof|void|in|of|else|do|throw|new|delete|instanceof)$/;
+const LEAD_KEYWORD = /^(return|await|yield|typeof|void|throw|case|else|do|new)\s+/;
+/** A call whose arguments are logged or thrown, never run as SQL. */
+const LOG_CALL = /(^|\.)(console|logger|log|winston|pino)\.\w+$|^(log|debug|info|warn|error|trace|\w*Error)$/;
+/** Values that cannot carry SQL text: an ALL_CAPS constant, a number conversion, a driver's escape function. */
+const SAFE_VALUE = /^[A-Z][A-Z0-9_]*$|^(Number|parseInt|parseFloat|Math\.\w+)\s*\(|\bescape(Id|Literal|Identifier)?\s*\(/;
+const OPENERS = "([{";
+const CLOSERS = ")]}";
+
+/** True when a SQL string in the handler (literals joined with `+` read as one) names a table of people's records. */
+function sqlNamesPeople(code: string): boolean {
+  for (const m of code.matchAll(LIT_CHAIN)) {
+    const text = [...m[0].matchAll(LIT)].map((x) => x[0].slice(1, -1)).join("");
+    if (SQL_TEXT.test(text) && PERSONAL_TABLE.test(text)) return true;
+  }
+  return false;
+}
+
+/** Names the handler sets from request input: `const id = req.params.id`, `const { id, name: n } = req.body`. */
+function inputNames(masked: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of masked.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]*)/g)) {
+    if (INPUT.test(m[2]!) && !SAFE_VALUE.test(m[2]!.trim())) out.add(m[1]!);
+  }
+  for (const m of masked.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*([^;\n]*)/g)) {
+    if (!INPUT.test(m[2]!)) continue;
+    for (const part of m[1]!.split(",")) {
+      const name = /([A-Za-z_$][\w$]*)\s*(=[^,]*)?$/.exec(part.replace(/^\s*\.\.\./, "").trim());
+      if (name) out.add(name[1]!);
+    }
+  }
+  return out;
+}
+
+/** An operand (masked text) that carries request input: a direct read, or a name set from one. */
+function isInput(expr: string, taint: ReadonlySet<string>): boolean {
+  const e = expr.trim().replace(LEAD_KEYWORD, "");
+  if (!e || SAFE_VALUE.test(e)) return false;
+  if (INPUT.test(e)) return true;
+  for (const w of e.matchAll(/(?<![.\w$])[A-Za-z_$][\w$]*/g)) if (taint.has(w[0])) return true;
+  return false;
+}
+
+/** The `${...}` expressions of a template literal (masked text: the template's own text is already blanked). */
+function templateExprs(tpl: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < tpl.length - 1; i++) {
+    if (tpl[i] !== "$" || tpl[i + 1] !== "{") continue;
+    let d = 0;
+    let j = i + 1;
+    for (; j < tpl.length; j++) { if (tpl[j] === "{") d++; else if (tpl[j] === "}" && --d === 0) break; }
+    out.push(tpl.slice(i + 2, j));
+    i = j;
+  }
+  return out;
+}
+
+/** A tagged template (sql`...`, $queryRaw`...`) sends its values apart from the text; `return \`...\`` is not a tag. */
+function tagged(code: string, at: number): boolean {
+  let i = at - 1;
+  while (i >= 0 && /\s/.test(code[i]!)) i--;
+  if (i < 0) return false;
+  if (code[i] === ")" || code[i] === "]") return true;
+  let j = i;
+  while (j >= 0 && /[\w$]/.test(code[j]!)) j--;
+  const word = code.slice(j + 1, i + 1);
+  return word !== "" && !NOT_TAG.test(word);
+}
+
+/** The operands of the `+` chain holding the literal at [s, e), as [start, end) spans; `a` is where the chain starts. */
+function plusChain(masked: string, s: number, e: number): { a: number; parts: [number, number][] } {
+  const joins = (i: number) => /\+\s*$/.test(masked.slice(Math.max(0, i - 80), i)) || /^\s*\+(?![+=])/.test(masked.slice(i + 1, i + 81));
+  const stop = (i: number) => {
+    const c = masked[i]!;
+    if (c === "\n") return !joins(i);
+    if (c === "?") return masked[i + 1] !== ".";
+    return ",;=:&|!<>".includes(c);
+  };
+  let a = s;
+  for (let i = s - 1, d = 0; i >= 0; i--) {
+    const c = masked[i]!;
+    if (CLOSERS.includes(c)) d++;
+    else if (OPENERS.includes(c)) { if (d === 0) break; d--; }
+    else if (d === 0 && stop(i)) break;
+    a = i;
+  }
+  let b = e;
+  for (let i = e, d = 0; i < masked.length; i++) {
+    const c = masked[i]!;
+    if (OPENERS.includes(c)) d++;
+    else if (CLOSERS.includes(c)) { if (d === 0) break; d--; }
+    else if (d === 0 && stop(i)) break;
+    b = i + 1;
+  }
+  const parts: [number, number][] = [];
+  let p = a;
+  for (let i = a, d = 0; i < b; i++) {
+    const c = masked[i]!;
+    if (OPENERS.includes(c)) d++;
+    else if (CLOSERS.includes(c)) d--;
+    else if (d === 0 && c === "+" && masked[i - 1] !== "+" && masked[i + 1] !== "+" && masked[i + 1] !== "=") { parts.push([p, i]); p = i + 1; }
+  }
+  parts.push([p, b]);
+  return { a, parts };
+}
+
+/** The name of the call whose arguments hold position `at` ("db.query", "console.log"), or "" when none. */
+function enclosingCall(masked: string, at: number): string {
+  for (let i = at - 1, d = 0; i >= 0; i--) {
+    const c = masked[i]!;
+    if (CLOSERS.includes(c)) d++;
+    else if (OPENERS.includes(c)) {
+      if (d > 0) { d--; continue; }
+      let j = i - 1;
+      while (j >= 0 && /\s/.test(masked[j]!)) j--;
+      if (c === "{" && (masked[j] === ")" || masked[j] === ">")) return ""; // a function body: no call holds this statement
+      if (c !== "(") continue; // inside an object, array or block: look further out
+      j = i - 1;
+      while (j >= 0 && /\s/.test(masked[j]!)) j--;
+      let k = j;
+      while (k >= 0 && /[\w$.]/.test(masked[k]!)) k--;
+      return masked.slice(k + 1, j + 1);
+    }
+  }
+  return "";
+}
+
+/**
+ * True when the handler builds SQL text from request input: a SQL string joined with `+` to a value read from the request
+ * (or a name set from it), or an UNTAGGED template literal with SQL and such a value in `${...}`. Quiet on: literals
+ * joined to literals (SQL split over lines), ALL_CAPS constants (`"FROM " + TABLE`), placeholders with the values in a
+ * separate array, tagged templates (sql`...`, $queryRaw`...`), and SQL text that is only logged or thrown. Only when the
+ * handler runs SQL at all. `code` is comment-free with strings kept; `masked` is the same text with strings blanked.
+ */
+export function buildsSqlFromInput(code: string, masked: string): boolean {
+  if (!INPUT.test(masked) || !SQL_CALL.test(masked)) return false;
+  const taint = inputNames(masked);
+  for (const m of code.matchAll(LIT)) {
+    const s = m.index!;
+    const e = s + m[0].length;
+    if (!SQL_TEXT.test(m[0].slice(1, -1))) continue;
+    if (m[0][0] === "`" && tagged(code, s)) continue;
+    const { a, parts } = plusChain(masked, s, e);
+    const fromInput = parts.some(([ps, pe]) => {
+      const raw = code.slice(ps, pe).trim().replace(LEAD_KEYWORD, "");
+      const mk = masked.slice(ps, pe).trim().replace(LEAD_KEYWORD, "");
+      if (raw.startsWith("`")) return templateExprs(mk).some((x) => isInput(x, taint));
+      if (raw.startsWith('"') || raw.startsWith("'")) return false;
+      return isInput(mk, taint);
+    });
+    if (fromInput && !LOG_CALL.test(enclosingCall(masked, a))) return true;
+  }
+  return false;
+}

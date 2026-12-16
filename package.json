@@ -1,6 +1,6 @@
 {
   "name": "@xtarwall/xwatch",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "mcpName": "io.github.xtarwall/xwatch",
   "type": "module",
   "description": "Local change-aware security checks for coding agents, over MCP and A2A.",
@@ -44,6 +44,8 @@
   "scripts": {
     "build": "node scripts/build-dist.mjs",
     "prepack": "node scripts/build-dist.mjs",
+    "version": "node scripts/gen-version.mjs && git add engine/src/version.gen.ts jsr.json",
+    "pretest": "node scripts/gen-version.mjs --check",
     "test": "node --experimental-strip-types --test engine/test/*.test.ts"
   },
   "dependencies": {

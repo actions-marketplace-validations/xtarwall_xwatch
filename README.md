@@ -55,6 +55,8 @@ xwatch --help
 
 Or use the one-line installer shown at https://xtarwall.com/watch/.
 
+Also on JSR: [jsr.io/@xtarwall/xwatch](https://jsr.io/@xtarwall/xwatch) (same code; the `npx` line above stays the main path).
+
 From a clone of this repository: run `npm install` once, then `node --experimental-strip-types bin/dh.ts mcp`
 (TypeScript runs through Node's type stripping). `npm run build` writes the compiled JavaScript to `dist/`.
 
@@ -90,8 +92,8 @@ XWatch is one of four Xtarwall products, each with its own job:
 
 - **XWatch: Detect.** This repository, free. Maps your app, finds suspected weak spots and writes the fix.
 - **XGuard: Prove.** Runs the real attack on a short-lived copy of your app (never production), on every push, and keeps a signed, hash-chained record of each finding that you can re-check.
-- **XShield: Protect.** Guards your live app: known attacks blocked, repeat sources slowed. Starts in observe mode; alerts at any hour.
-- **XDefeat: Defeat.** Sets traps inside your own app, such as decoy keys that alert the moment someone touches them. It never contacts or attacks the attacker's machine.
+- **XShield: Protect.** A wall around your live app: known attacks blocked, repeat sources slowed, decoy keys that alert when touched, alerts at any hour, and a signed evidence pack after an incident. Starts in observe mode; blocking is your switch.
+- **XDefeat: Defeat.** The trap layer inside your own app: whoever gets past the wall is slowed by tarpits, cut off by your own app's hooks and put on the record. Every trap action is off until you switch it on. It never contacts or attacks the attacker's machine.
 
 XGuard, XShield and XDefeat are separate hosted products, in early access: [xtarwall.com/pricing](https://xtarwall.com/pricing/).
 
@@ -106,6 +108,9 @@ Express, Connect, `node:http` and Cloudflare Workers are XDefend's documented ru
 ## What it doesn't cover yet
 
 XWatch is not the full engine: no hosted checks on every push, no live protection, and its findings output is redacted (no proof-of-concept, only a digest prefix). The harness behind the numbers above and the ledger verifier are not public yet. None of those results come from a customer's app. [All stated gaps](https://xtarwall.com/#not-yet).
+
+The app check (`xwatch check`) reads each route handler's own code. SQL built in a repository or helper function that
+the handler calls is not seen by its local SQL check.
 
 ## Add it to your coding agent
 
@@ -140,10 +145,12 @@ Cursor (`~/.cursor/mcp.json`, or `.cursor/mcp.json` in a project), and any other
 
 Configs written for 0.1.x that run `xtarwall-watch mcp` keep working: the alias runs the same program.
 
-## The four tools
+## The six tools
 
 | MCP tool | A2A skill | What it does |
 |---|---|---|
+| `xtarwall_check_app` | (MCP only) | The zero-config app check: maps the app on your machine, asks once before the free brain is used, and returns the report (suspected weak spots with fixes, what was not assessed). Argument: `repoPath`. The same check as `xwatch check`. |
+| `xtarwall_add_xdefend` | (MCP only) | The steps to add XDefend (free, open source) to this app in observe mode, with decoys picked from the app's map. Edits nothing itself. Argument: `repoPath`. The same as `xwatch defend`. |
 | `xtarwall_scan_changes` | `scan_changes` | Lists staged, unstaged and untracked changes in a **local** repo (against `HEAD` or the merge-base of `baseRef`), finds which configured candidates the change reaches, assesses them and returns four-state findings plus the signed-ledger check. Arguments: `repoPath` (absolute local path), `baseRef?`, `paths?`, `active?`. |
 | `xtarwall_get_findings` | `get_findings` | The last scan's findings, redacted: no PoC, no target, no evidence; only a 16-hex-character prefix of the proof digest. |
 | `xtarwall_explain_finding` | `explain_finding` | One finding (`id` like `f1`): what its state means, the CWE, what to do next. |
@@ -205,6 +212,7 @@ XWatch calls the model provider you choose, with your key, from your machine. Su
 | `DH_KEY_DIR` | Absolute key directory for a persistent ledger signing key. |
 | `DH_MCP_LEDGER_DIR` | Absolute directory (outside the repo) to also write each run's sealed chain. |
 | `DH_MCP_ALLOWED_ROOTS` | `:`-separated absolute folders that may be scanned. |
+| `XWATCH_NO_TIPS` | Set to `1` to hide the closing "When you need more" block of the check report (CLI and MCP). |
 
 A `.ts` module in `DH_CANDIDATES` is loaded by your own Node, so it needs a Node that strips types for files outside
 `node_modules` (22.18+ or 23.6+ by default); a `.js` or `.mjs` module works everywhere.
@@ -302,9 +310,21 @@ and verifies the chain before answering.
 npm test
 ```
 
-## Other Xtarwall products
+## When you need more
 
-XWatch is free and open source, and its brain is a free service. XGuard (Prove), XShield (Protect) and XDefeat (Defeat) are separate hosted products: https://xtarwall.com/pricing/.
+XWatch is free and open source, and its brain is a free service. It finds weak spots that look likely from the code and
+never attacks anything, so its findings stay **Suspected**. When you want more than that, these are separate hosted
+products from [xtarwall.com](https://xtarwall.com/products/), in early access:
+
+- **XGuard (Prove):** starts a short-lived copy of your app on every push, runs the real attack against it and raises
+  an alert only when the attack gets through. You get the proof and the fix. Never production.
+- **XShield (Protect):** XGuard plus a wall around your live app. Known attacks are blocked once you switch blocking on
+  (it starts in observe mode), decoy keys alert when touched, and after an incident you hold a signed evidence pack.
+- **XDefeat (Defeat):** XShield plus the trap layer inside your own app. Whoever gets past the wall is slowed by
+  tarpits, cut off by your app's own hooks and put on the record. Every trap action is off until you switch it on.
+
+The check report ends with one short block that says what each of these would do for that result (for example, how
+many of its suspected weak spots are kinds XGuard is built to prove). Set `XWATCH_NO_TIPS=1` to hide it.
 
 ## Security and licence
 

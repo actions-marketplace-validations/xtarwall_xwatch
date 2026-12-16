@@ -18,6 +18,7 @@ import { constants as FS } from "node:fs";
 import { join } from "node:path";
 import { ensurePrivateDir, writeFileAtomic } from "../util/safe-write.ts";
 import { signWithInstall, type InstallIdentity } from "./identity.ts";
+import { PACKAGE_VERSION } from "../version.ts";
 import { MAX_RESPONSE_BYTES, parseResponse, responseSigningBytes, type BrainResponse } from "./schema-v1.ts";
 
 /** The free Xtarwall brain's raw Ed25519 public key, base64url (BRAIN_SIGNING_PUB; deployed 1 Dec 2026). Every answer
@@ -39,6 +40,7 @@ export type NoAnswer =
   | "unauthorized"  // 401
   | "quota"         // 429: over today's free limits
   | "busy"          // 503, or a signed busy / offline answer
+  | "refused"       // 400 on /v1/check: the brain refused the summary (most often a client version it does not accept yet)
   | "bad_answer";   // unsigned, wrong key, expired, replayed, not for this body, unknown handle, malformed
 
 export const NO_ANSWER_TEXT: Record<NoAnswer, string> = {
@@ -48,6 +50,7 @@ export const NO_ANSWER_TEXT: Record<NoAnswer, string> = {
   unauthorized: "the free Xtarwall brain did not accept this install's signature",
   quota: "this install is over today's free brain limits",
   busy: "the free Xtarwall brain is busy",
+  refused: `the free Xtarwall brain refused this check; it may not accept XWatch ${PACKAGE_VERSION} yet`,
   bad_answer: "the brain's answer failed XWatch's checks (signature, expiry or content) and was not used",
 };
 
@@ -230,6 +233,7 @@ export class BrainClient {
     }
     if (res.status === 429) return { ok: false, why: "quota" };
     if (res.status === 503) return { ok: false, why: "busy" };
+    if (res.status === 400) return { ok: false, why: "refused" }; // a strict-schema refusal, e.g. a version released before the brain knew it
     if (res.status !== 200 || res.text === null) return { ok: false, why: "bad_answer" };
     const answer = verifyAnswer(res.text, body, sentHandles, this.o.endpoint.pub, this.now(), st.runs);
     if (!answer) return { ok: false, why: "bad_answer" };

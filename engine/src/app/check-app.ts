@@ -26,7 +26,7 @@ export type ConsentAnswer = "allow" | "not_now" | "dismissed";
 export interface AppCheckDeps {
   env: { [k: string]: string | undefined };
   homedir?: () => string;
-  mapper?: AppMapper & { last?: { coverage: CoverageEntry[] } | null };
+  mapper?: AppMapper & { last?: { coverage: CoverageEntry[]; localChecks?: LocalCheck[] } | null };
   /** Ask the HUMAN (MCP elicitation). Absent = cannot ask here; the report says how to allow. */
   ask?: (message: string) => Promise<ConsentAnswer>;
   fetch?: FetchLike;
@@ -38,6 +38,9 @@ export interface AppCheckDeps {
   /** One-line notices for the human (e.g. "setting up your free brain key…"); stderr or the MCP log, never stdout. */
   onNotice?: (line: string) => void;
 }
+
+/** A route a local code check flagged (mapper `localChecks`): read from code on this machine, never sent. */
+export interface LocalCheck { kind: "sql_concat"; method: string; path: string; file: string; line: number }
 
 export interface ReportFinding { sev: Severity; cwe: string; title: string; fix: string[]; xguardKind: boolean; method: string; path: string; file: string; line: number }
 export interface NotAssessed { method: string; path: string; file: string; line: number; reason: string }
@@ -52,6 +55,9 @@ export interface AppCheckResult {
   findings: ReportFinding[];
   notAssessed: NotAssessed[];
   closing: string[];
+  /** The one closing block "When you need more": the brain's signed closing lines when it sent some, else lines built
+   *  here from this result. Empty when XWATCH_NO_TIPS is set. */
+  tips: string[];
   sentLog: string | null;
 }
 
@@ -68,11 +74,11 @@ const REASONS: Record<string, string> = {
 
 const FRAMEWORK_NAMES: Record<string, string> = {
   "next-app": "Next.js (app router)", "next-pages": "Next.js (pages router)", express: "Express", hono: "Hono", fastify: "Fastify",
-  koa: "Koa", nest: "NestJS", remix: "Remix", sveltekit: "SvelteKit", nuxt: "Nuxt", astro: "Astro", unknown: "framework not recognised",
+  koa: "Koa", nestjs: "NestJS", "cloudflare-workers": "Cloudflare Workers", remix: "Remix", sveltekit: "SvelteKit", nuxt: "Nuxt", astro: "Astro", unknown: "framework not recognised",
 };
 const SIGN_IN_NAMES: Record<string, string> = {
   supabase: "Supabase sign-in", clerk: "Clerk sign-in", "next-auth": "NextAuth sign-in", auth0: "Auth0 sign-in", firebase: "Firebase sign-in",
-  lucia: "Lucia sign-in", "better-auth": "Better Auth sign-in", custom: "custom sign-in", unknown: "sign-in not recognised",
+  lucia: "Lucia sign-in", "better-auth": "Better Auth sign-in", custom: "custom sign-in", none: "no sign-in found", unknown: "no known sign-in library found",
 };
 
 /** Offline: the small PUBLIC baseline (plan 9.1), well-known checks only. The brain's rules stay private. */
@@ -91,8 +97,65 @@ export function baselineFindings(s: Summary): { h: string; sev: Severity; cwe: s
         "Require a signed-in user with an admin role before the handler does anything.",
         "Return 403 for signed-in users without that role.",
       ] });
+    } else if (r.method === "GET" && r.shape.includes("param") && (r.touches.includes("personal_data") || r.touches.includes("credentials"))) {
+      out.push({ h: r.h, sev: "high", cwe: "CWE-306", title: "This route returns a person's record picked by the id in the path, and no sign-in check was found, so anyone who tries other ids may read other people's records.", fix: [
+        "Check for a signed-in user at the top of the handler and return 401 when there is none.",
+        "Return the record only when it belongs to that user: put their user id in the query, next to the record id.",
+        "Answer 404, not 403, for records that are not theirs, so ids cannot be probed.",
+      ] });
     }
   }
+  return out;
+}
+
+/** Local code checks (public, well-known): they read code on this machine, so they run in both modes and are never sent. */
+export function localFindings(checks: readonly LocalCheck[]): ReportFinding[] {
+  return checks.filter((c) => c.kind === "sql_concat").map((c) => ({
+    sev: "high" as const, cwe: "CWE-89", xguardKind: true, method: c.method, path: c.path, file: c.file, line: c.line,
+    title: "This route builds its database query by joining request input into the SQL text, so a caller may be able to change the query (SQL injection).",
+    fix: [
+      "Pass request values as query parameters ($1 or ?) with the values in a separate array, never joined into the SQL text.",
+      "Or use your query builder or ORM methods, which send values apart from the query.",
+      "Check the input is the type you expect (for example a whole-number id) before the query runs.",
+    ],
+  }));
+}
+
+/** XWATCH_NO_TIPS=1 (or true/yes) hides the closing "When you need more" block. */
+export function tipsHidden(env: { [k: string]: string | undefined }): boolean {
+  return /^(1|true|yes|on)$/i.test((env.XWATCH_NO_TIPS ?? "").trim());
+}
+
+export const TIPS_HEADING = "When you need more (separate hosted products, from xtarwall.com)";
+export const TIPS_FOOTER = "Details: xtarwall.com/products/ · set XWATCH_NO_TIPS=1 to hide this block.";
+
+const XGUARD_GENERIC = "XGuard (prove, early access): attacks every push on a short-lived copy of your app, never production, and alerts only when the attack gets through, with the proof and the fix.";
+
+/**
+ * The XGuard line, counted the way the brain counts it (brain/src/rules.ts closingLines): "low" notes are not suspected
+ * weak spots, and only kinds of weak spot XGuard is built to prove are claimed ("k of these n"). With none of those,
+ * the generic line, which makes no claim about this result.
+ */
+export function xguardTip(findings: readonly ReportFinding[]): string {
+  const shown = findings.filter((f) => f.sev !== "low");
+  const n = shown.length;
+  const k = shown.filter((f) => f.xguardKind).length;
+  if (k === 0) return XGUARD_GENERIC;
+  const lead = n === 1 ? "this one is a kind" : k === n ? `all ${n} of these are kinds` : `${k} of these ${n} ${k === 1 ? "is a kind" : "are kinds"}`;
+  return `XGuard (prove, early access): ${lead} of weak spot XGuard is built to prove by running the real attack on a short-lived copy of your app, never production.`;
+}
+
+/**
+ * The client's closing lines (offline, or when the brain sent none): what each paid product would do for THIS result,
+ * in the live site's words (xtarwall.com/products/*, 16 Dec 2026: all three "Request early access"). No prices, no
+ * numbers beyond this app's own counts, never "finds every" anything. At most one line per product. `liveRoutes` is
+ * the number of distinct routes that touch money, credits, AI or customer data (a route touching two counts once).
+ */
+export function clientTips(findings: readonly ReportFinding[], p: AppCheckResult["picture"], liveRoutes?: number): string[] {
+  const out: string[] = [xguardTip(findings)];
+  const live = liveRoutes ?? p.money + p.ai + p.customerData;
+  if (live > 0) out.push(`XShield (protect, early access): a wall around your live app for your ${live === 1 ? "route that touches" : `${live} routes that touch`} money, AI or customer data. It starts in observe mode; once you switch blocking on, known attacks are blocked, decoy keys alert when touched, and after an incident you hold a signed evidence pack.`);
+  if (p.admin > 0) out.push(`XDefeat (defeat, early access): the trap layer inside your own app, for your admin ${p.admin === 1 ? "route" : "routes"}: whoever gets past the wall is slowed by tarpits, cut off by your app's own hooks and put on the record. Every trap action is off until you switch it on.`);
   return out;
 }
 
@@ -133,12 +196,15 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
     customerData: count(facts, (t) => t.includes("personal_data")),
     admin: count(facts, (t) => t.includes("admin")),
   };
+  const liveRoutes = count(facts, (t) => t.some((x) => x === "money" || x === "credits" || x === "ai_call" || x === "personal_data"));
 
   const reattach = (h: string): HandleTarget | undefined => built.handles.get(h);
   const toReport = (f: { h: string; sev: Severity; cwe: string; title: string; fix: string[]; xguardKind?: boolean }): ReportFinding | null => {
     const t = reattach(f.h);
     return t ? { sev: f.sev, cwe: f.cwe, title: f.title, fix: [...f.fix], xguardKind: f.xguardKind === true, method: t.method, path: t.path, file: t.file, line: t.line } : null;
   };
+  const local = localFindings(mapper.last?.localChecks ?? []);
+  const noTips = tipsHidden(deps.env);
   const sortF = (a: ReportFinding, b: ReportFinding) => SEV_ORDER.indexOf(a.sev) - SEV_ORDER.indexOf(b.sev) || a.file.localeCompare(b.file) || a.line - b.line;
 
   // Consent and the brain. Nothing leaves the machine unless the endpoint is real AND the human said yes.
@@ -163,17 +229,25 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
       const client = new BrainClient({ home, endpoint, install, fetch: deps.fetch, now: deps.now, powBits: deps.powBits, onNotice: deps.onNotice });
       const res = await client.check(built.body, new Set(built.handles.keys()));
       if (res.ok) {
-        const findings = res.answer.findings.map(toReport).filter((f): f is ReportFinding => f !== null).sort(sortF);
+        const findings = [...res.answer.findings.map(toReport).filter((f): f is ReportFinding => f !== null), ...local].sort(sortF);
+        const closing = res.answer.closing.map((l) => (l.text.startsWith(l.product) ? l.text : `${l.product}: ${l.text}`)); // brain-int's lines already open with the product name
+        let tips = closing.length ? closing : clientTips(findings, picture, liveRoutes);
+        if (closing.length && local.length) {
+          // the brain counted only the findings it returned; the report also holds the local ones, so the XGuard line
+          // is counted here over the whole list (same wording), and the brain's other lines stay as signed
+          const at = res.answer.closing.findIndex((l) => l.product === "XGuard");
+          tips = at >= 0 ? closing.map((l, i) => (i === at ? xguardTip(findings) : l)) : [xguardTip(findings), ...closing];
+        }
         return {
           mode: "online", offlineWhy: null, consent, picture, checked: res.answer.coverage.routesChecked, areas: res.answer.coverage.areas,
-          findings, notAssessed, closing: res.answer.closing.map((l) => (l.text.startsWith(l.product) ? l.text : `${l.product}: ${l.text}`)), sentLog, // brain-int's lines already open with the product name
+          findings, notAssessed, closing, tips: noTips ? [] : tips, sentLog,
         };
       }
       why = res.why;
     }
   }
-  const findings = baselineFindings(built.summary).map(toReport).filter((f): f is ReportFinding => f !== null).sort(sortF);
-  return { mode: "offline", offlineWhy: why, consent, picture, checked: built.summary.routes.length, areas: null, findings, notAssessed, closing: [], sentLog };
+  const findings = [...baselineFindings(built.summary).map(toReport).filter((f): f is ReportFinding => f !== null), ...local].sort(sortF);
+  return { mode: "offline", offlineWhy: why, consent, picture, checked: built.summary.routes.length, areas: null, findings, notAssessed, closing: [], tips: noTips ? [] : clientTips(findings, picture, liveRoutes), sentLog };
 }
 
 // ---- rendering ----
@@ -224,12 +298,15 @@ export function renderReport(r: AppCheckResult, esc: Escapers = PLAIN): string {
   if (r.notAssessed.length > NA_SHOWN) L.push(`   ... and ${r.notAssessed.length - NA_SHOWN} more`);
   L.push("");
   L.push("Suspected means it looks weak in the code; nothing was attacked or proven.");
-  if (r.closing.length) {
-    L.push("", "What the other Xtarwall products would do for this app");
-    for (const c of r.closing) L.push(`   ${esc.text(c)}`);
-  }
   if (r.sentLog) L.push("", `What was sent to the brain: ${esc.code(r.sentLog)} (no code, no file names, no route names)`);
   if (r.mode === "offline" && r.offlineWhy === "consent" && r.consent !== "off") L.push("", CONSENT_FALLBACK);
   L.push("", XDEFEND_OFFER);
+  // ONE closing block, last: what the paid products would do for this result (never per finding)
+  const tips = r.tips ?? [];
+  if (tips.length) {
+    L.push("", TIPS_HEADING);
+    for (const t of tips) L.push(`   ${esc.text(t)}`);
+    L.push(`   ${esc.text(TIPS_FOOTER)}`);
+  }
   return L.join("\n") + "\n";
 }

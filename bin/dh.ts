@@ -19,7 +19,7 @@
  *                       Local only: changes no file, makes no network call.
  *
  *   xwatch --version | -v
- *                       Print the installed XWatch version (read from package.json) and exit.
+ *                       Print the installed XWatch version (package.json's, built in) and exit.
  *
  * Config comes from the environment only; XWatch is passive by default (README.md).
  */
