@@ -56,7 +56,7 @@ const fakeMapper = () => ({
   async map() { return FACTS; },
 });
 
-type Behaviour = "good" | "unsigned" | "wrongkey" | "expired" | "unknownHandle" | "otherReq" | "replay" | "busy" | 401 | 429 | 503 | "throw";
+type Behaviour = "good" | "unsigned" | "wrongkey" | "expired" | "unknownHandle" | "otherReq" | "replay" | "busy" | 400 | 401 | 429 | 503 | "throw";
 
 /** A fake brain speaking brain-l3's wire format; it also verifies the client's own signatures and strictly rising ts. */
 function fakeBrain(behaviour: Behaviour = "good") {
@@ -140,7 +140,10 @@ test("offline before any yes: nothing is sent, public checks run, the report say
   assert.equal(text.split(TIPS_HEADING).length - 1, 1);
   const tail = text.slice(text.indexOf(TIPS_HEADING));
   assert.ok(text.indexOf(TIPS_HEADING) > text.indexOf("Add XDefend"), "the block is the last thing in the report");
-  assert.match(tail, /XGuard \(prove, early access\): runs the real attack on a short-lived copy of your app, never production, to check these \d+ suspected weak spots/);
+  // only the kinds XGuard is built to prove are claimed (the local CWE-89 is one; the public baseline checks are not)
+  const k = res.findings.filter((f) => f.sev !== "low" && f.xguardKind).length, nShown = res.findings.filter((f) => f.sev !== "low").length;
+  assert.ok(k >= 1 && k < nShown, `k=${k} n=${nShown}`);
+  assert.ok(tail.includes(`XGuard (prove, early access): ${k} of these ${nShown} ${k === 1 ? "is a kind" : "are kinds"} of weak spot XGuard is built to prove`), tail);
   assert.match(tail, /XDefeat \(defeat, early access\)/);
   assert.ok(tail.trimEnd().endsWith(TIPS_FOOTER));
   assert.ok(!/US\$|\$\d|coming|every vuln|guarantee/i.test(tail), "no prices, no 'coming', no absolute claims");
@@ -186,7 +189,10 @@ test("with the yes and a good signed answer: online report, handles re-attached 
   assert.match(text, /CWE-362/);
   assert.match(text, /CWE-89/, "local code checks are merged into the online report too");
   assert.equal(text.split(TIPS_HEADING).length - 1, 1, "one closing block, holding the brain's signed lines");
-  assert.match(text, /XGuard: 1 of these 1 are kinds of weak spot XGuard is built to prove/);
+  // the brain counted its 1 finding; the report also holds the local CWE-89, so the XGuard line is counted over both
+  assert.ok(res.closing.some((l) => l.startsWith("XGuard: 1 of these 1")), "the brain's signed lines are kept as sent");
+  assert.match(text, /XGuard \(prove, early access\): all 2 of these are kinds of weak spot XGuard is built to prove/);
+  assert.ok(!text.includes("XGuard: 1 of these 1"), "no line in the block disagrees with the report's count");
   assert.ok(text.includes("   XShield (protect, coming): your 1 money route") && !text.includes("XShield: XShield"), "a line that already names its product is not prefixed twice");
   assert.match(text, /What was sent to the brain: .*sent\/.*\.json \(no code, no file names, no route names\)/);
   await check(h, r, { fetch: b.fetch, endpoint: b.endpoint });
@@ -196,7 +202,7 @@ test("with the yes and a good signed answer: online report, handles re-attached 
 test("any bad answer or error falls back to offline checks and says why", async () => {
   const cases: [Behaviour, string][] = [
     ["unsigned", "bad_answer"], ["wrongkey", "bad_answer"], ["expired", "bad_answer"], ["unknownHandle", "bad_answer"],
-    ["otherReq", "bad_answer"], ["busy", "busy"], [401, "unauthorized"], [429, "quota"], [503, "busy"], ["throw", "network"],
+    ["otherReq", "bad_answer"], ["busy", "busy"], [400, "refused"], [401, "unauthorized"], [429, "quota"], [503, "busy"], ["throw", "network"],
   ];
   for (const [beh, why] of cases) {
     const b = fakeBrain(beh); const h = home(); const r = repo(); await writeConsent(h, "allowed");
@@ -204,6 +210,7 @@ test("any bad answer or error falls back to offline checks and says why", async 
     assert.equal(res.mode, "offline", String(beh)); assert.equal(res.offlineWhy, why, String(beh));
     assert.equal(res.closing.length, 0);
     assert.match(renderReport(res), /Why offline: /);
+    if (why === "refused") assert.match(renderReport(res), /Why offline: the free Xtarwall brain refused this check; it may not accept XWatch \d+\.\d+\.\d+ yet\./, "a brain that does not know this version yet is said plainly, not as a bad answer");
   }
   // replay: the brain (or someone in the middle) hands back an earlier signed answer for the same body
   const b = fakeBrain("good"); const h = home(); const r = repo(); await writeConsent(h, "allowed");
@@ -374,4 +381,18 @@ test("brain off works and holds; status carries consent, install id, terms versi
   assert.equal(j.brain.consent, "off"); assert.equal(j.brain.installId, s1.installId); assert.equal(j.brain.termsVersion, s1.termsVersion);
   assert.equal(j.brain.today.brainChecksSent, 1); assert.deepEqual(j.brain.today.limits, { checksPerRepoPerDay: 20, reposPerInstallPerDay: 3 });
   await client.close();
+});
+
+test("clientTips: XGuard claims only the kinds it is built to prove (k of n, lows not counted); a route is counted once", async () => {
+  const { clientTips, xguardTip } = await import("../src/app/check-app.ts");
+  const f = (sev: "high" | "medium" | "low", xguardKind: boolean) => ({ sev, cwe: "CWE-1", title: "t", fix: ["x"], xguardKind, method: "GET", path: "/", file: "a.ts", line: 1 });
+  assert.match(xguardTip([]), /attacks every push/);
+  assert.match(xguardTip([f("high", false), f("medium", false)]), /attacks every push/, "none of the kinds XGuard proves: the generic line");
+  assert.match(xguardTip([f("high", true)]), /: this one is a kind of weak spot/);
+  assert.match(xguardTip([f("high", true), f("high", true), f("low", false)]), /: all 2 of these are kinds/);
+  assert.match(xguardTip([f("high", true), f("high", false), f("medium", false)]), /: 1 of these 3 is a kind/);
+  assert.match(xguardTip([f("high", true), f("high", true), f("medium", false)]), /: 2 of these 3 are kinds/);
+  const p = { framework: "x", signIn: "x", routes: 3, money: 1, ai: 1, customerData: 1, admin: 0 };
+  assert.match(clientTips([], p, 1).join("\n"), /for your route that touches money, AI or customer data/, "one route touching money, AI and customer data counts once");
+  assert.match(clientTips([], p).join("\n"), /your 3 routes that touch/, "without the distinct count the old sum is used");
 });

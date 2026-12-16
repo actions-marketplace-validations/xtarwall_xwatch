@@ -126,20 +126,34 @@ export function tipsHidden(env: { [k: string]: string | undefined }): boolean {
   return /^(1|true|yes|on)$/i.test((env.XWATCH_NO_TIPS ?? "").trim());
 }
 
-export const TIPS_HEADING = "When you need more (paid, from xtarwall.com)";
+export const TIPS_HEADING = "When you need more (separate hosted products, from xtarwall.com)";
 export const TIPS_FOOTER = "Details: xtarwall.com/products/ · set XWATCH_NO_TIPS=1 to hide this block.";
+
+const XGUARD_GENERIC = "XGuard (prove, early access): attacks every push on a short-lived copy of your app, never production, and alerts only when the attack gets through, with the proof and the fix.";
+
+/**
+ * The XGuard line, counted the way the brain counts it (brain/src/rules.ts closingLines): "low" notes are not suspected
+ * weak spots, and only kinds of weak spot XGuard is built to prove are claimed ("k of these n"). With none of those,
+ * the generic line, which makes no claim about this result.
+ */
+export function xguardTip(findings: readonly ReportFinding[]): string {
+  const shown = findings.filter((f) => f.sev !== "low");
+  const n = shown.length;
+  const k = shown.filter((f) => f.xguardKind).length;
+  if (k === 0) return XGUARD_GENERIC;
+  const lead = n === 1 ? "this one is a kind" : k === n ? `all ${n} of these are kinds` : `${k} of these ${n} ${k === 1 ? "is a kind" : "are kinds"}`;
+  return `XGuard (prove, early access): ${lead} of weak spot XGuard is built to prove by running the real attack on a short-lived copy of your app, never production.`;
+}
 
 /**
  * The client's closing lines (offline, or when the brain sent none): what each paid product would do for THIS result,
  * in the live site's words (xtarwall.com/products/*, 16 Dec 2026: all three "Request early access"). No prices, no
- * numbers, never "finds every" anything. At most one line per product.
+ * numbers beyond this app's own counts, never "finds every" anything. At most one line per product. `liveRoutes` is
+ * the number of distinct routes that touch money, credits, AI or customer data (a route touching two counts once).
  */
-export function clientTips(findings: readonly ReportFinding[], p: AppCheckResult["picture"]): string[] {
-  const n = findings.length;
-  const out: string[] = [n > 0
-    ? `XGuard (prove, early access): runs the real attack on a short-lived copy of your app, never production, to check ${n === 1 ? "this suspected weak spot" : `these ${n} suspected weak spots`}, and alerts only when the attack gets through, with the proof and the fix.`
-    : "XGuard (prove, early access): attacks every push on a short-lived copy of your app, never production, and alerts only when the attack gets through, with the proof and the fix."];
-  const live = p.money + p.ai + p.customerData;
+export function clientTips(findings: readonly ReportFinding[], p: AppCheckResult["picture"], liveRoutes?: number): string[] {
+  const out: string[] = [xguardTip(findings)];
+  const live = liveRoutes ?? p.money + p.ai + p.customerData;
   if (live > 0) out.push(`XShield (protect, early access): a wall around your live app for your ${live === 1 ? "route that touches" : `${live} routes that touch`} money, AI or customer data. It starts in observe mode; once you switch blocking on, known attacks are blocked, decoy keys alert when touched, and after an incident you hold a signed evidence pack.`);
   if (p.admin > 0) out.push(`XDefeat (defeat, early access): the trap layer inside your own app, for your admin ${p.admin === 1 ? "route" : "routes"}: whoever gets past the wall is slowed by tarpits, cut off by your app's own hooks and put on the record. Every trap action is off until you switch it on.`);
   return out;
@@ -182,6 +196,7 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
     customerData: count(facts, (t) => t.includes("personal_data")),
     admin: count(facts, (t) => t.includes("admin")),
   };
+  const liveRoutes = count(facts, (t) => t.some((x) => x === "money" || x === "credits" || x === "ai_call" || x === "personal_data"));
 
   const reattach = (h: string): HandleTarget | undefined => built.handles.get(h);
   const toReport = (f: { h: string; sev: Severity; cwe: string; title: string; fix: string[]; xguardKind?: boolean }): ReportFinding | null => {
@@ -216,16 +231,23 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
       if (res.ok) {
         const findings = [...res.answer.findings.map(toReport).filter((f): f is ReportFinding => f !== null), ...local].sort(sortF);
         const closing = res.answer.closing.map((l) => (l.text.startsWith(l.product) ? l.text : `${l.product}: ${l.text}`)); // brain-int's lines already open with the product name
+        let tips = closing.length ? closing : clientTips(findings, picture, liveRoutes);
+        if (closing.length && local.length) {
+          // the brain counted only the findings it returned; the report also holds the local ones, so the XGuard line
+          // is counted here over the whole list (same wording), and the brain's other lines stay as signed
+          const at = res.answer.closing.findIndex((l) => l.product === "XGuard");
+          tips = at >= 0 ? closing.map((l, i) => (i === at ? xguardTip(findings) : l)) : [xguardTip(findings), ...closing];
+        }
         return {
           mode: "online", offlineWhy: null, consent, picture, checked: res.answer.coverage.routesChecked, areas: res.answer.coverage.areas,
-          findings, notAssessed, closing, tips: noTips ? [] : closing.length ? closing : clientTips(findings, picture), sentLog,
+          findings, notAssessed, closing, tips: noTips ? [] : tips, sentLog,
         };
       }
       why = res.why;
     }
   }
   const findings = [...baselineFindings(built.summary).map(toReport).filter((f): f is ReportFinding => f !== null), ...local].sort(sortF);
-  return { mode: "offline", offlineWhy: why, consent, picture, checked: built.summary.routes.length, areas: null, findings, notAssessed, closing: [], tips: noTips ? [] : clientTips(findings, picture), sentLog };
+  return { mode: "offline", offlineWhy: why, consent, picture, checked: built.summary.routes.length, areas: null, findings, notAssessed, closing: [], tips: noTips ? [] : clientTips(findings, picture, liveRoutes), sentLog };
 }
 
 // ---- rendering ----
