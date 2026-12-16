@@ -286,8 +286,11 @@ function enclosingCall(masked: string, at: number): string {
     if (CLOSERS.includes(c)) d++;
     else if (OPENERS.includes(c)) {
       if (d > 0) { d--; continue; }
-      if (c !== "(") continue; // inside an object or array: look further out
       let j = i - 1;
+      while (j >= 0 && /\s/.test(masked[j]!)) j--;
+      if (c === "{" && (masked[j] === ")" || masked[j] === ">")) return ""; // a function body: no call holds this statement
+      if (c !== "(") continue; // inside an object, array or block: look further out
+      j = i - 1;
       while (j >= 0 && /\s/.test(masked[j]!)) j--;
       let k = j;
       while (k >= 0 && /[\w$.]/.test(masked[k]!)) k--;

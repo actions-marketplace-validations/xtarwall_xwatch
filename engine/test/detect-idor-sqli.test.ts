@@ -94,6 +94,9 @@ test("buildsSqlFromInput: joined or untagged-template SQL with input fires; plac
     // review finding 3: a CTE and REPLACE INTO are SQL too
     "db.query(`WITH recent AS (SELECT * FROM orders) SELECT * FROM recent WHERE id = ${req.params.id}`)",
     `db.query("REPLACE INTO prefs (id, v) VALUES (" + req.body.id + ", 1)")`,
+    // a wrapper whose name looks like a logger (handleError, trace) does not hide SQL built in the handler's body
+    `handleError(async(req,res)=>{ const q = "select * from t where id=" + req.params.id; await db.query(q) })`,
+    "trace(async function(req,res){ return db.query(`select * from t where id = ${req.params.id}`) })",
   ];
   const no = [
     `db.query('select * from users where id=$1',[req.params.id])`,
