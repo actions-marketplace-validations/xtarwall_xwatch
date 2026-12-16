@@ -52,3 +52,22 @@ test("the brain wire field: the package version when the shared list accepts it,
   assert.equal(wireClientVersion("9.9.9"), CLIENT_VERSION);
   if ((CLIENT_VERSIONS as readonly string[]).includes(pkg.version)) assert.equal(wireClientVersion(), pkg.version);
 });
+
+test("0.2.3: the package version is ALWAYS in the brain's accepted list, so the wire field is never a stale fallback", () => {
+  // 0.2.2 shipped with ["0.2.0"] only, so every 0.2.2 payload said "client":"0.2.0" (new-user test, 16 Dec 2026)
+  assert.ok((CLIENT_VERSIONS as readonly string[]).includes(pkg.version), `add ${pkg.version} to CLIENT_VERSIONS here AND in the brain`);
+  assert.equal(wireClientVersion(), pkg.version);
+});
+
+test("the build refuses a version the brain list does not hold (prepack runs it before npm publish)", () => {
+  const r = spawnSync(process.execPath, ["-e", `import(${JSON.stringify(pathToFileURL(join(ROOT, "scripts", "build-dist.mjs")).href)}).then((m) => { try { m.checkClientVersion(${JSON.stringify(ROOT)}, "9.9.9"); console.log("accepted"); } catch (e) { console.log("refused: " + e.message); } })`], { encoding: "utf8" });
+  assert.match(r.stdout, /^refused: .*9\.9\.9/);
+});
+
+test("README names the real number of MCP tools", async () => {
+  const { TOOLS } = await import("../src/mcp/server.ts");
+  const words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+  assert.match(readme, new RegExp(`^## The ${words[TOOLS.length]} tools$`, "m"));
+  for (const t of TOOLS) assert.ok(readme.includes("`" + t.name + "`"), t.name);
+});

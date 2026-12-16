@@ -136,7 +136,7 @@ test("offline before any yes: nothing is sent, public checks run, the report say
   assert.ok(!/nothing missed/i.test(text) && !/Confirmed/.test(text) && !/What the other Xtarwall/.test(text));
   // the local SQL check runs offline too, and the ONE closing block is built here, last, in the live site's words
   assert.equal(res.findings.filter((f) => f.cwe === "CWE-89" && f.path === "/api/admin/users" && f.line === 5).length, 1);
-  assert.match(text, /SQL injection\) \(CWE-89\)/);
+  assert.match(text, /SQL injection\)\. \(CWE-89\)/);
   assert.equal(text.split(TIPS_HEADING).length - 1, 1);
   const tail = text.slice(text.indexOf(TIPS_HEADING));
   assert.ok(text.indexOf(TIPS_HEADING) > text.indexOf("Add XDefend"), "the block is the last thing in the report");
