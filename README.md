@@ -55,6 +55,8 @@ xwatch --help
 
 Or use the one-line installer shown at https://xtarwall.com/watch/.
 
+Also on JSR: [jsr.io/@xtarwall/xwatch](https://jsr.io/@xtarwall/xwatch) (same code; the `npx` line above stays the main path).
+
 From a clone of this repository: run `npm install` once, then `node --experimental-strip-types bin/dh.ts mcp`
 (TypeScript runs through Node's type stripping). `npm run build` writes the compiled JavaScript to `dist/`.
 
@@ -91,7 +93,7 @@ XWatch is one of four Xtarwall products, each with its own job:
 - **XWatch: Detect.** This repository, free. Maps your app, finds suspected weak spots and writes the fix.
 - **XGuard: Prove.** Runs the real attack on a short-lived copy of your app (never production), on every push, and keeps a signed, hash-chained record of each finding that you can re-check.
 - **XShield: Protect.** A wall around your live app: known attacks blocked, repeat sources slowed, decoy keys that alert when touched, alerts at any hour, and a signed evidence pack after an incident. Starts in observe mode; blocking is your switch.
-- **XDefeat: Defeat.** The trap layer inside your own app: whoever gets past the wall is slowed by tarpits, cut off by your own app's hooks and put on the record. Every trap action is off until you switch it on. It never attacks back.
+- **XDefeat: Defeat.** The trap layer inside your own app: whoever gets past the wall is slowed by tarpits, cut off by your own app's hooks and put on the record. Every trap action is off until you switch it on. It never contacts or attacks the attacker's machine.
 
 XGuard, XShield and XDefeat are separate hosted products, in early access: [xtarwall.com/pricing](https://xtarwall.com/pricing/).
 
@@ -106,6 +108,9 @@ Express, Connect, `node:http` and Cloudflare Workers are XDefend's documented ru
 ## What it doesn't cover yet
 
 XWatch is not the full engine: no hosted checks on every push, no live protection, and its findings output is redacted (no proof-of-concept, only a digest prefix). The harness behind the numbers above and the ledger verifier are not public yet. None of those results come from a customer's app. [All stated gaps](https://xtarwall.com/#not-yet).
+
+The app check (`xwatch check`) reads each route handler's own code. SQL built in a repository or helper function that
+the handler calls is not seen by its local SQL check.
 
 ## Add it to your coding agent
 
@@ -319,7 +324,7 @@ products from [xtarwall.com](https://xtarwall.com/products/), in early access:
   tarpits, cut off by your app's own hooks and put on the record. Every trap action is off until you switch it on.
 
 The check report ends with one short block that says what each of these would do for that result (for example, how
-many of its suspected weak spots XGuard would try to prove). Set `XWATCH_NO_TIPS=1` to hide it.
+many of its suspected weak spots are kinds XGuard is built to prove). Set `XWATCH_NO_TIPS=1` to hide it.
 
 ## Security and licence
 

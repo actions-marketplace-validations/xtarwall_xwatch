@@ -1,0 +1,24 @@
+{
+  "name": "@xtarwall/xwatch",
+  "version": "0.2.3",
+  "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./bin/dh.ts"
+  },
+  "publish": {
+    "include": [
+      "bin/",
+      "engine/src/",
+      "package.json",
+      "README.md",
+      "LICENSE",
+      "NOTICE",
+      "SECURITY.md",
+      "CONSENT.md"
+    ],
+    "exclude": [
+      "engine/test/",
+      "**/*.test.ts"
+    ]
+  }
+}
