@@ -4,7 +4,7 @@
 [![npm](https://img.shields.io/npm/v/@xtarwall/xwatch)](https://www.npmjs.com/package/@xtarwall/xwatch)
 [![xtarwall/xwatch MCP server](https://glama.ai/mcp/servers/xtarwall/xwatch/badges/score.svg)](https://glama.ai/mcp/servers/xtarwall/xwatch)
 
-**XWatch is a free, open-source security check for your app and every change you make to it.** Ask your coding agent to check your app, or run `xwatch check`: with no setup and no AI key, XWatch maps your app, finds the weak spots and writes the fix your coding agent can apply. It raises an alert only when a test actually reproduced the problem: no exploit, no alert. Everything else is a Suspected finding, shown with its fix. It runs on your laptop, in CI, or inside Claude Code, Codex and Cursor as an MCP server. The client is open source; its brain is a free Xtarwall service that receives a coded summary of your app, never your code ([How XWatch works](#how-xwatch-works)).
+**XWatch is a free, open-source security check for your app and every change you make to it.** Ask your coding agent to check your app, or run `xwatch check`: with no setup and no AI key, XWatch maps your app, finds the weak spots and writes the fix your coding agent can apply. It raises an alert only when a test actually reproduced the problem: no exploit, no alert. Everything else is a Suspected finding, shown with its fix. It runs on your laptop, in CI, or inside any coding agent that can run a local MCP server (setup below for Claude Code, Codex and Cursor). The client is open source; its brain is a free Xtarwall service that receives a coded summary of your app, never your code ([How XWatch works](#how-xwatch-works)).
 
 ## What it does
 
@@ -60,7 +60,7 @@ Also on JSR: [jsr.io/@xtarwall/xwatch](https://jsr.io/@xtarwall/xwatch) (same co
 From a clone of this repository: run `npm install` once, then `node --experimental-strip-types bin/dh.ts mcp`
 (TypeScript runs through Node's type stripping). `npm run build` writes the compiled JavaScript to `dist/`.
 
-Add it to Claude Code (Codex and Cursor are in [Add it to your coding agent](#add-it-to-your-coding-agent) below):
+Add it to your coding agent, for example Claude Code (Codex, Cursor and other MCP clients are in [Add it to your coding agent](#add-it-to-your-coding-agent) below):
 
 ```bash
 claude mcp add xwatch --scope user -e DH_MCP_ALLOWED_ROOTS="$HOME/code" -- npx -y @xtarwall/xwatch mcp
@@ -103,7 +103,7 @@ XWatch finds weak spots; [XDefend](https://www.npmjs.com/package/@xtarwall/xdefe
 
 Ask your coding agent to "add XDefend to this app" (the `xtarwall_add_xdefend` tool), or run `xwatch defend`. XWatch maps the app on your machine, detects the framework and returns the install command, the exact lines for it in observe mode and the file they go in, how to switch to block later, two or three decoys picked from your app's map (an unlinked admin-looking route that none of your routes serves, a canary key you configure only by its sha256, a honey record on a route that reads customer data) and what XDefend does not cover. XWatch never edits your code and makes no network call for this; your agent applies the steps after you ask.
 
-Express, Connect, `node:http` and Cloudflare Workers are XDefend's documented runtimes; Fastify and Hono use the guard's public `decide()` from a hook or middleware on those runtimes. Next.js is not a documented XDefend runtime: the steps say so, use its middleware (`proxy.ts` from Next.js 16) and list what that setup misses. For a framework XWatch does not recognise, it says so instead of guessing.
+XDefend guards JavaScript servers: it has ready-made middleware for Express-style servers (Express, Connect, `node:http`) and a fetch handler for Cloudflare Workers, and any other framework calls the guard's public `decide()` from a hook or middleware (the steps do this for Fastify and Hono on those runtimes). Next.js is not a documented XDefend runtime: the steps say so, use its middleware (`proxy.ts` from Next.js 16) and list what that setup misses. For a framework XWatch does not recognise, it says so instead of guessing.
 
 ## What it doesn't cover yet
 
@@ -312,8 +312,8 @@ npm test
 
 ## When you need more
 
-XWatch is free and open source, and its brain is a free service. It finds weak spots that look likely from the code and
-never attacks anything, so its findings stay **Suspected**. When you want more than that, these are separate hosted
+XWatch is free and open source, and its brain is a free service. Its app check finds weak spots that look likely from the code and
+never attacks anything, so those findings stay **Suspected**. When you want more than that, these are separate hosted
 products from [xtarwall.com](https://xtarwall.com/products/), in early access:
 
 - **XGuard (Prove):** starts a short-lived copy of your app on every push, runs the real attack against it and raises
