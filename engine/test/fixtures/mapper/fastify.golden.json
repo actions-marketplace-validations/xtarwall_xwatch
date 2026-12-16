@@ -48,7 +48,9 @@
         ],
         "guard": "session",
         "ownerCheck": "yes",
-        "touches": [],
+        "touches": [
+          "personal_data"
+        ],
         "validatesInput": "yes",
         "rateLimited": "no",
         "idempotency": "unknown",
@@ -63,7 +65,9 @@
         ],
         "guard": "none",
         "ownerCheck": "no",
-        "touches": [],
+        "touches": [
+          "personal_data"
+        ],
         "validatesInput": "unknown",
         "rateLimited": "no",
         "idempotency": "unknown",

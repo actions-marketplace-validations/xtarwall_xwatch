@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { runAppCheck, renderReport, type AppCheckDeps } from "../src/app/check-app.ts";
+import { runAppCheck, renderReport, TIPS_HEADING, TIPS_FOOTER, type AppCheckDeps } from "../src/app/check-app.ts";
 import { runCheck } from "../src/cli/check.ts";
 import { runBrain } from "../src/cli/brain.ts";
 import { runSent } from "../src/cli/sent.ts";
@@ -49,7 +49,10 @@ const FACTS: RawAppFacts = {
   ],
 };
 const fakeMapper = () => ({
-  last: { coverage: [{ file: "app/api/dyn/route.ts", line: 3, reason: "dynamic_path" as const }, { file: "app/api/health/route.ts", line: 1, reason: "over_route_cap" as const }] },
+  last: {
+    coverage: [{ file: "app/api/dyn/route.ts", line: 3, reason: "dynamic_path" as const }, { file: "app/api/health/route.ts", line: 1, reason: "over_route_cap" as const }],
+    localChecks: [{ kind: "sql_concat" as const, method: "GET", path: "/api/admin/users", file: "app/api/admin/users/route.ts", line: 5 }],
+  },
   async map() { return FACTS; },
 });
 
@@ -131,6 +134,19 @@ test("offline before any yes: nothing is sent, public checks run, the report say
   assert.match(text, /HEAD \/api\/ping/);
   assert.ok(!text.includes("over the summary") || !/health/.test(text.split("4. Not assessed")[1]!), "the mapper's own over-cap entry is dropped");
   assert.ok(!/nothing missed/i.test(text) && !/Confirmed/.test(text) && !/What the other Xtarwall/.test(text));
+  // the local SQL check runs offline too, and the ONE closing block is built here, last, in the live site's words
+  assert.equal(res.findings.filter((f) => f.cwe === "CWE-89" && f.path === "/api/admin/users" && f.line === 5).length, 1);
+  assert.match(text, /SQL injection\) \(CWE-89\)/);
+  assert.equal(text.split(TIPS_HEADING).length - 1, 1);
+  const tail = text.slice(text.indexOf(TIPS_HEADING));
+  assert.ok(text.indexOf(TIPS_HEADING) > text.indexOf("Add XDefend"), "the block is the last thing in the report");
+  assert.match(tail, /XGuard \(prove, early access\): runs the real attack on a short-lived copy of your app, never production, to check these \d+ suspected weak spots/);
+  assert.match(tail, /XDefeat \(defeat, early access\)/);
+  assert.ok(tail.trimEnd().endsWith(TIPS_FOOTER));
+  assert.ok(!/US\$|\$\d|coming|every vuln|guarantee/i.test(tail), "no prices, no 'coming', no absolute claims");
+  const h2 = home(); // never the real ~/.xwatch: env is replaced, so XWATCH_HOME is passed again
+  const quiet = renderReport(await check(h2, repo(), { fetch: b.fetch, endpoint: b.endpoint, env: { XWATCH_HOME: h2, XWATCH_NO_TIPS: "1" } }));
+  assert.ok(!quiet.includes(TIPS_HEADING) && !quiet.includes("XGuard"), "XWATCH_NO_TIPS=1 hides the block");
 });
 
 test("no call when the yes is off, not-now, or for an older Brain Terms version", async () => {
@@ -168,7 +184,8 @@ test("with the yes and a good signed answer: online report, handles re-attached 
   assert.match(text, /2\. Picked 4 check areas for this app \(free Xtarwall brain\)/);
   assert.match(text, /\[high\]  POST \/api\/credits\/redeem   app\/api\/credits\/redeem\/route\.ts:12/);
   assert.match(text, /CWE-362/);
-  assert.match(text, /What the other Xtarwall products would do for this app/);
+  assert.match(text, /CWE-89/, "local code checks are merged into the online report too");
+  assert.equal(text.split(TIPS_HEADING).length - 1, 1, "one closing block, holding the brain's signed lines");
   assert.match(text, /XGuard: 1 of these 1 are kinds of weak spot XGuard is built to prove/);
   assert.ok(text.includes("   XShield (protect, coming): your 1 money route") && !text.includes("XShield: XShield"), "a line that already names its product is not prefixed twice");
   assert.match(text, /What was sent to the brain: .*sent\/.*\.json \(no code, no file names, no route names\)/);

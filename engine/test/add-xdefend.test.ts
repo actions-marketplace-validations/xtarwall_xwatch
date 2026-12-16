@@ -220,7 +220,7 @@ test("rendering: repo text is data (escaped as code), nothing is said to be sent
 });
 
 test("the check report and the xwatch prompt carry the one soft offer, nothing more", () => {
-  const r: AppCheckResult = { mode: "offline", offlineWhy: null, consent: "allowed", picture: { framework: "Express", signIn: "custom sign-in", routes: 1, money: 0, ai: 0, customerData: 0, admin: 0 }, checked: 1, areas: null, findings: [], notAssessed: [], closing: [], sentLog: null };
+  const r: AppCheckResult = { mode: "offline", offlineWhy: null, consent: "allowed", picture: { framework: "Express", signIn: "custom sign-in", routes: 1, money: 0, ai: 0, customerData: 0, admin: 0 }, checked: 1, areas: null, findings: [], notAssessed: [], closing: [], tips: [], sentLog: null };
   const text = renderReport(r, PLAIN);
   assert.equal(text.split(XDEFEND_OFFER).length - 1, 1);
   assert.equal(XDEFEND_OFFER, "Add XDefend (free, open source) to guard this app in observe mode: ask me to add it.");

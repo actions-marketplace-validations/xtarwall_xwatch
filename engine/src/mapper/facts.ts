@@ -61,6 +61,8 @@ export interface HandlerInput {
   imports: string[];
   /** false when the handler body lives somewhere the mapper did not read (imported controller). */
   bodyKnown: boolean;
+  /** raw path segments (local only): a literal like "users" says the route serves people's records. */
+  segments?: string[];
 }
 
 export interface HandlerFacts {
@@ -90,6 +92,10 @@ const AI_IMPORT = /^(openai|@anthropic-ai\/sdk|ai|@ai-sdk\/.+|@google\/generativ
 const MONEY_IMPORT = /^(stripe|@stripe\/.+|@paddle\/.+)$/;
 const PERSONAL = /\b(email|emails|phone|phoneNumber|address|dateOfBirth|dob|ssn|birthday|fullName|firstName|lastName|profile)\b/;
 const CREDS = /\b(password|passwordHash|hashPassword|bcrypt|argon2|apiKey|api_key|apiKeys|secret|clientSecret|resetToken|refreshToken|privateKey)\b/;
+/** People's records, named by the route path ("/api/users/:id"), a SQL table in a query string, or an ORM model. */
+const PERSONAL_SEGMENT = /^(users?|accounts?|customers?|profiles?|members?|people|persons?|contacts?|patients?|employees?|clients?|students?)$/;
+const PERSONAL_TABLE = /\b(from|join|into|update)\s+["'`\[]?(users?|accounts|customers?|profiles?|members|people|persons|contacts|patients|employees|clients|students)\b/i;
+const PERSONAL_MODEL = /\.(user|users|account|customer|customers|profile|profiles|member|members|person|contact|patient|employee)\.(find\w*|update\w*|delete\w*|upsert)\s*\(|\b(User|Account|Customer|Profile|Member|Person|Contact|Patient|Employee)\.(find\w*|update\w*|delete\w*|get)\s*\(/;
 const UPLOAD = /\bformData\s*\(\s*\)|\bmulter\b|\bupload\.(single|array|fields|any)\b|\.upload\s*\(|\bPutObjectCommand\b|\bputObject\s*\(|\breq\.files?\b|\bbusboy\b|\brequest\.file\s*\(|\bc\.req\.parseBody\s*\(/;
 
 const VALIDATES = /(?<!JSON)\.(parse|safeParse|parseAsync|safeParseAsync)\s*\(|\bzValidator\s*\(|\bvalidator\s*\(|\bvalidate\w*\s*\(|\bcelebrate\s*\(|\bJoi\.|\bschema\s*:|\bcheckSchema\s*\(|\bvalidationResult\s*\(|\bplainToInstance\s*\(|\bv\.parse\s*\(/;
@@ -116,7 +122,9 @@ export function handlerFacts(h: HandlerInput, sig: RepoSignals): HandlerFacts {
   if (MONEY.test(maskedScan) || imports.some((s) => MONEY_IMPORT.test(s)) || tags.has("billing")) t.add("money");
   if (CREDITS.test(maskedScan)) t.add("credits");
   if (AI.test(scan) || (imports.some((s) => AI_IMPORT.test(s)) && /\b(openai|anthropic|client|model|generate\w*|stream\w*)\b/i.test(maskedScan))) t.add("ai_call");
-  if (PERSONAL.test(maskedScan)) t.add("personal_data");
+  const dbAccess = DB_BY_ID.test(maskedScan);
+  const personalPath = (h.segments ?? []).some((seg) => !/^(:|\[|\{|\*)/.test(seg) && seg.toLowerCase().split(/[-_.~]+/).some((w) => PERSONAL_SEGMENT.test(w)));
+  if (PERSONAL.test(maskedScan) || PERSONAL_MODEL.test(maskedScan) || (dbAccess && (personalPath || PERSONAL_TABLE.test(h.code)))) t.add("personal_data");
   if (CREDS.test(maskedScan)) t.add("credentials");
   if (guard === "admin" || tags.has("admin")) t.add("admin");
   if (UPLOAD.test(maskedScan) || tags.has("upload")) t.add("upload");
@@ -149,3 +157,32 @@ export function handlerFacts(h: HandlerInput, sig: RepoSignals): HandlerFacts {
 
 export const RATE_ANYWHERE = RATE;
 export const SESSION_GUARD = SESSION;
+
+/* ---------------- local-only code checks (never sent: they read code, and the summary has no slot for them) ---------------- */
+
+const SQL_TEXT = /\b(select\b[\s\S]*?\bfrom|insert\s+into|update\s+[\w."`\[\]]+\s+set|delete\s+from)\b/i;
+const STR_THEN_PLUS = /(["'])((?:(?!\1)[^\\\n]|\\.)*)\1\s*\+/g;
+const PLUS_THEN_STR = /\+\s*(["'])((?:(?!\1)[^\\\n]|\\.)*)\1/g;
+
+/**
+ * True when the handler builds SQL text by joining in values: a quoted SQL string glued with `+`, or an UNTAGGED template
+ * literal with SQL and `${...}` (a tagged one such as sql`...` or $queryRaw`...` sends the values separately). Only when the
+ * handler reads request input, so constant-only SQL stays quiet. `code` is comment-free with strings kept.
+ */
+export function buildsSqlFromInput(code: string, masked: string): boolean {
+  if (!(PARAM_READ.test(masked) || READS_INPUT.test(masked))) return false;
+  for (const re of [STR_THEN_PLUS, PLUS_THEN_STR]) {
+    re.lastIndex = 0;
+    for (let m = re.exec(code); m; m = re.exec(code)) if (SQL_TEXT.test(m[2] ?? "")) return true;
+  }
+  const tpl = /`((?:[^`\\]|\\.)*)`/g;
+  for (let m = tpl.exec(code); m; m = tpl.exec(code)) {
+    const body = m[1] ?? "";
+    if (!body.includes("${") || !SQL_TEXT.test(body)) continue;
+    let i = m.index - 1;
+    while (i >= 0 && /\s/.test(code[i]!)) i--;
+    if (i >= 0 && /[\w$)\]]/.test(code[i]!)) continue; // tagged template: the tag gets the values apart from the text
+    return true;
+  }
+  return false;
+}
