@@ -2,6 +2,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/xtarwall/xwatch/blob/main/LICENSE)
 [![npm](https://img.shields.io/npm/v/@xtarwall/xwatch)](https://www.npmjs.com/package/@xtarwall/xwatch)
+[![JSR](https://jsr.io/badges/@xtarwall/xwatch)](https://jsr.io/@xtarwall/xwatch)
 [![xtarwall/xwatch MCP server](https://glama.ai/mcp/servers/xtarwall/xwatch/badges/score.svg)](https://glama.ai/mcp/servers/xtarwall/xwatch)
 
 **XWatch is a free, open-source security check for your app and every change you make to it.** Ask your coding agent to check your app, or run `xwatch check`: with no setup and no AI key, XWatch maps your app, finds the weak spots and writes the fix your coding agent can apply. It raises an alert only when a test actually reproduced the problem: no exploit, no alert. Everything else is a Suspected finding, shown with its fix. It runs on your laptop, in CI, or inside any coding agent that can run a local MCP server (setup below for Claude Code, Codex and Cursor). The client is open source; its brain is a free Xtarwall service that receives a coded summary of your app, never your code ([How XWatch works](#how-xwatch-works)).
