@@ -17,7 +17,7 @@ import type { Source } from "./source.ts";
 import { readPackages, layout, detectApp, detectDeps } from "./detect.ts";
 import { findNextApp, findNextPages, findServerActions } from "./next.ts";
 import { findNode } from "./node.ts";
-import { handlerFacts, shapeOf, RATE_ANYWHERE, SESSION_GUARD } from "./facts.ts";
+import { buildsSqlFromInput, handlerFacts, shapeOf, RATE_ANYWHERE, SESSION_GUARD } from "./facts.ts";
 import type { RepoSignals } from "./facts.ts";
 import type { CoverageEntry, FoundRoute, HandleEntry } from "./types.ts";
 import type { AppSummary, RouteFacts } from "./summary-v1.ts";
@@ -34,6 +34,8 @@ export interface MapResult {
   allRoutes: { method: string; path: string; file: string; line: number; facts: RouteFacts }[];
   /** LOCAL ONLY: npm package names from package.json files (the payload builder reduces them to tags). */
   rawDeps: string[];
+  /** LOCAL ONLY: routes a local code check flagged (they read code, so they never enter the summary or the payload). */
+  localChecks: { kind: "sql_concat"; method: string; path: string; file: string; line: number }[];
 }
 
 export class MapperInvariantError extends Error {}
@@ -94,7 +96,7 @@ export function mapFiles(files: RepoFile[], skipped: SkippedFile[] = []): MapRes
   // facts, then a stable order: (file, line, method)
   const rows = found.map((r) => {
     const shape = shapeOf(r.segments);
-    const facts = handlerFacts({ method: r.method, shape, code: r.code, masked: r.masked, wrappers: r.wrappers, imports: r.imports, bodyKnown: r.bodyKnown }, sig);
+    const facts = handlerFacts({ method: r.method, shape, code: r.code, masked: r.masked, wrappers: r.wrappers, imports: r.imports, bodyKnown: r.bodyKnown, segments: r.segments }, sig);
     return { r, shape: shape.slice(0, LIMITS.maxTagsPerRoute), facts };
   });
   rows.sort((a, b) => (a.r.file < b.r.file ? -1 : a.r.file > b.r.file ? 1 : 0) || a.r.line - b.r.line
@@ -140,6 +142,8 @@ export function mapFiles(files: RepoFile[], skipped: SkippedFile[] = []): MapRes
     stats: { candidates, summarised: out.summary.routes.length, notUnderstood: uncovered.length, filesRead: files.length, filesSkipped: skipped.length },
     allRoutes: rows.map((x) => ({ method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line, facts: { h: "", method: x.r.method, shape: x.shape, ...x.facts } })),
     rawDeps: [...pkg.deps.keys()].sort(),
+    localChecks: rows.filter((x) => x.r.bodyKnown && buildsSqlFromInput(x.r.code, x.r.masked))
+      .map((x) => ({ kind: "sql_concat" as const, method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line })),
   };
 }
 

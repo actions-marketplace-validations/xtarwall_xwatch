@@ -13,6 +13,7 @@ import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, existsSync
 import { join, dirname, resolve, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripTypeScriptTypes } from "node:module";
+import { genVersion } from "./gen-version.mjs";
 
 const SOURCE_DIRS = ["bin", "engine/src"];
 const IMPORT_RE = /(?:^|[^\w$.])(?:import|export)\s+(?:type\s+)?(?:[^'";]*?\sfrom\s*)?["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*[,)]/g;
@@ -48,6 +49,21 @@ export function relativeSpecifiers(src) {
   return out;
 }
 
+/**
+ * The brain refuses client versions outside its fixed list, and the client then sends an older version it accepts.
+ * So the build refuses a package version missing from CLIENT_VERSIONS (engine/src/brain/schema-v1.ts): add it there
+ * AND in the brain (and deploy the brain) before publishing. `prepack` runs this before every `npm publish`.
+ */
+export function checkClientVersion(root, version) {
+  root = resolve(root);
+  const v = version ?? JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
+  const src = readFileSync(join(root, "engine", "src", "brain", "schema-v1.ts"), "utf8");
+  const line = /export const CLIENT_VERSIONS = \[([^\]]*)\]/.exec(src);
+  const list = line ? [...line[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]) : [];
+  if (!list.includes(v)) throw new Error(`build-dist: version ${v} is not in CLIENT_VERSIONS (${list.join(", ")}); add it there and in the brain, and deploy the brain, before npm publish`);
+  return v;
+}
+
 /** Build dist/ under `root` (the package folder). Returns the list of written files (root-relative). */
 export function buildDist(root) {
   root = resolve(root);
@@ -81,6 +97,8 @@ export function buildDist(root) {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  checkClientVersion(root);
+  genVersion(root); // engine/src/version.gen.ts (and jsr.json) from package.json, before the sources are compiled
   const files = buildDist(root);
   console.error(`build-dist: ${files.length} files in dist/`);
 }
