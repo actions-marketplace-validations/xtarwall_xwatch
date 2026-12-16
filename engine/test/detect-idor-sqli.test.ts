@@ -92,6 +92,10 @@ test("buildsSqlFromInput: joined or untagged-template SQL with input fires; plac
     "sql`select * from users where id = ${req.params.id}`",
     "prisma.$queryRaw`SELECT * FROM users WHERE id = ${req.params.id}`",
     `const greeting = 'hello ' + req.params.id`,
+    `res.status(400).send('Please select a plan from the list: ' + req.body.plan)`,
+    "res.send(`Select ${req.query.n} items from your cart`)",
+    `db.query('Please select a plan from the list: ' + req.body.plan)`,
+    `log('select * from users where id=' + req.params.id)`,
   ];
   const run = (c: string) => { const s = prepare(c); return buildsSqlFromInput(s.code, s.masked); }; // the mapper's own masking
   for (const c of yes) assert.equal(run(c), true, c);

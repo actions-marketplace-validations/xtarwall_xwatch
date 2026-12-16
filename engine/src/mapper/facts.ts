@@ -160,7 +160,11 @@ export const SESSION_GUARD = SESSION;
 
 /* ---------------- local-only code checks (never sent: they read code, and the summary has no slot for them) ---------------- */
 
-const SQL_TEXT = /\b(select\b[\s\S]*?\bfrom|insert\s+into|update\s+[\w."`\[\]]+\s+set|delete\s+from)\b/i;
+/** SQL-shaped text: the statement keyword STARTS the literal, and a SELECT names columns (`*`, a list, count(...)) before
+ *  FROM, so English such as 'Please select a plan from the list' or `Select ${n} items from your cart` stays quiet. */
+const SQL_TEXT = /^\s*(select\s+(distinct\s+)?(\*|count\s*\(|[\w."`]+(\s*,\s*[\w."`*]+)*)[\s\S]*?\bfrom\b|insert\s+into\b|update\s+[\w."`\[\]]+\s+set\b|delete\s+from\b)/i;
+/** A call that runs SQL text (raw drivers and the ORMs' unsafe escape hatches). */
+const SQL_CALL = /\.(query|execute|raw|prepare|exec|\$queryRawUnsafe|\$executeRawUnsafe|unsafe)\s*\(/;
 const STR_THEN_PLUS = /(["'])((?:(?!\1)[^\\\n]|\\.)*)\1\s*\+/g;
 const PLUS_THEN_STR = /\+\s*(["'])((?:(?!\1)[^\\\n]|\\.)*)\1/g;
 
@@ -170,7 +174,7 @@ const PLUS_THEN_STR = /\+\s*(["'])((?:(?!\1)[^\\\n]|\\.)*)\1/g;
  * handler reads request input, so constant-only SQL stays quiet. `code` is comment-free with strings kept.
  */
 export function buildsSqlFromInput(code: string, masked: string): boolean {
-  if (!(PARAM_READ.test(masked) || READS_INPUT.test(masked))) return false;
+  if (!(PARAM_READ.test(masked) || READS_INPUT.test(masked)) || !SQL_CALL.test(masked)) return false;
   for (const re of [STR_THEN_PLUS, PLUS_THEN_STR]) {
     re.lastIndex = 0;
     for (let m = re.exec(code); m; m = re.exec(code)) if (SQL_TEXT.test(m[2] ?? "")) return true;
