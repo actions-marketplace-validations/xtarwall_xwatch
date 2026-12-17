@@ -829,7 +829,8 @@ export function mapGo(files: RepoFile[]): GoMapResult {
   const paths = (n: number): Paths[] => {
     const hit = memo.get(n);
     if (hit) return hit;
-    if (busy.has(n) || --budget < 0) return [{ prefix: null, pos: EMPTY, key: "x" }];
+    // cycle, budget, or a router chain deeper than 64 (recursion depth stays bounded whatever the caller's stack): listed
+    if (busy.has(n) || busy.size > 64 || --budget < 0) return [{ prefix: null, pos: EMPTY, key: "x" }];
     busy.add(n);
     const node = nodes[n];
     const out: Paths[] = [];

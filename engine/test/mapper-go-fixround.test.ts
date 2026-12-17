@@ -71,7 +71,7 @@ test("B1: a call the pack cannot pin to one declaration links nothing; its route
 });
 
 /* ---------- blocker 2: a returned router is a root only when nothing unread may mount it ---------- */
-test("B2: Mount of an http.Handler-returning method on a constructor result, and of (&T{}).Routes(), keep prefix and guard", () => {
+test("B2: Mount of an http.Handler-returning method on a constructor result keeps prefix and guard ((&T{}).Routes() is in B1)", () => {
   const { found } = run({ "go.mod": CHI, "main.go": `${HDR}func main() {\n\tr := chi.NewRouter()\n\tr.With(RequireAdmin).Mount("/admin", newAdmin(db).Handler())\n\thttp.ListenAndServe(":3000", r)\n}\ntype admin struct{}\nfunc newAdmin(d any) *admin { return &admin{} }\nfunc (a *admin) Handler() http.Handler {\n\tr := chi.NewRouter()\n\tr.Delete("/users/{id}", delUser)\n\treturn r\n}\nfunc delUser(w http.ResponseWriter, r *http.Request) { w.Write(nil) }\n` });
   assert.deepEqual(found, ["DELETE /admin/users/{id} admin"]);
 });
@@ -190,5 +190,6 @@ test("rule 10: hostile 512 KB Go inputs each map in under 1 s", { timeout: 60_00
     const ms = Date.now() - t0;
     assert.ok(ms < 1000, `${name}: ${text.length} bytes took ${ms} ms`);
     assert.ok(r.found.length + r.uncovered.length >= 0);
+    if (name === "paramchain") assert.ok(r.uncovered.length > 0, "a router chain past the depth cap is listed");
   }
 });
