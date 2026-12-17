@@ -34,6 +34,9 @@ export class BedrockAdapter extends VendorAdapter {
   constructor(o: BedrockOptions) {
     if (!BEDROCK_MODEL.test(o.model)) throw new Error("bedrock: model id must be a Bedrock model or inference-profile id (no ARN)");
     if (!AWS_REGION_RE.test(o.region)) throw new Error("bedrock: AWS region must look like us-east-1");
+    // China (*.amazonaws.com.cn) and the ISO partitions (us-iso*, us-isob*, eu-isoe*, ...) use other hosts: refused
+    // rather than sending a credential to a host the user did not mean. GovCloud (us-gov-*) is in reach and allowed.
+    if (/^cn-|^[a-z]{2}-iso/.test(o.region)) throw new Error("bedrock: AWS China and ISO partition regions are not supported (their hosts differ); use a commercial or GovCloud region");
     if (!!o.credentials === !!o.bearerToken) throw new Error("bedrock: give either AWS credentials or a Bedrock API key");
     // the base class keeps ONE secret in its private field: the secret access key, or the bearer token
     super("bedrock", `https://bedrock-runtime.${o.region}.amazonaws.com`, { ...o, apiKey: o.credentials ? o.credentials.secretAccessKey : o.bearerToken! });
@@ -60,10 +63,11 @@ export class BedrockAdapter extends VendorAdapter {
   }
   protected parse(json: unknown): ParsedReply {
     const j = (json ?? {}) as { output?: { message?: { content?: unknown } }; stopReason?: unknown; usage?: Record<string, unknown> };
-    const content = Array.isArray(j.output?.message?.content) ? j.output!.message!.content as { text?: unknown }[] : [];
+    const shaped = Array.isArray(j.output?.message?.content);
+    const content = shaped ? j.output!.message!.content as { text?: unknown }[] : [];
     const text = content.filter((c) => typeof c?.text === "string").map((c) => c.text as string).join("");
     const refused = typeof j.stopReason === "string" && REFUSED.has(j.stopReason);
     const u = j.usage ?? {};
-    return { text, refused, inputTokens: tokenCount(u.inputTokens), outputTokens: tokenCount(u.outputTokens) };
+    return { text, refused, inputTokens: tokenCount(u.inputTokens), outputTokens: tokenCount(u.outputTokens), ...(!shaped && !refused ? { malformed: true } : {}) };
   }
 }

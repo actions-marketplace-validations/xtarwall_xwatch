@@ -329,3 +329,91 @@ test("factory azure + vertex: endpoint / project required; tokens from file are 
     assert.match(s.seen[0]!.url!, /\/locations\/global\//);
   } finally { await s.close(); }
 });
+
+// ---- XW-MODEL fix round (17 Dec 2026): the review's Low findings ----
+
+test("XW-MODEL fix: bedrock refuses China and ISO partition regions; GovCloud is allowed", async () => {
+  const mk = (region: string) => new BedrockAdapter({ model: "m", tier: "cheap", price: PRICE, region, bearerToken: KEY });
+  for (const r of ["cn-north-1", "cn-northwest-1", "us-iso-east-1", "us-isob-east-1", "eu-isoe-west-1"]) assert.throws(() => mk(r), /China and ISO partition/, r);
+  assert.equal(mk("us-gov-west-1").name, "bedrock:m");
+  await assert.rejects(modelsFromEnv({ XTARWALL_MODEL_CHEAP: "bedrock:amazon.nova-micro-v1:0", AWS_REGION: "cn-north-1", AWS_BEARER_TOKEN_BEDROCK: "t", XTARWALL_MODEL_CHEAP_PRICE: "1,1" }), (e: Error) => e instanceof ModelConfigError && /China and ISO/.test(e.message));
+});
+
+test("XW-MODEL fix: secret files on the real filesystem: O_NOFOLLOW, regular file, 0600, <= 64 KB, read from the checked fd", { skip: process.platform === "win32" }, async () => {
+  const { mkdtemp, writeFile, chmod, symlink, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const dir = await mkdtemp(join(tmpdir(), "xw-secret-"));
+  try {
+    const key = join(dir, "key"); await writeFile(key, "sk-file\n", { mode: 0o600 }); await chmod(key, 0o600);
+    const env = (p: string) => ({ XTARWALL_MODEL_CHEAP: "openai-compatible:m", XWATCH_MODEL_BASE_URL: "https://api.example.com/v1", XTARWALL_MODEL_CHEAP_PRICE: "1,1", XTARWALL_MODEL_FRONTIER_PRICE: "1,1", XWATCH_MODEL_API_KEY_FILE: p });
+    assert.equal((await modelsFromEnv(env(key))).tiers[0]!.keyFrom, "XWATCH_MODEL_API_KEY_FILE");
+    const link = join(dir, "link"); await symlink(key, link);
+    await assert.rejects(modelsFromEnv(env(link)), /symbolic link/);
+    const open = join(dir, "open"); await writeFile(open, "sk\n"); await chmod(open, 0o644);
+    await assert.rejects(modelsFromEnv(env(open)), /readable by other users; run: chmod 600/);
+    const big = join(dir, "big"); await writeFile(big, "a".repeat(64 * 1024 + 1)); await chmod(big, 0o600);
+    await assert.rejects(modelsFromEnv(env(big)), /too large/);
+    const fifo = join(dir, "fifo"); execFileSync("mkfifo", ["-m", "600", fifo]);
+    await assert.rejects(modelsFromEnv(env(fifo)), /not a regular file/); // O_NONBLOCK: never hangs
+    await assert.rejects(modelsFromEnv(env(join(dir, "missing"))), /could not be read/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("XW-MODEL fix: a 0644 default ~/.aws/credentials keeps the tier off and names the chmod 600 fix; missing stays the plain warning", async () => {
+  const env = { XTARWALL_MODEL_CHEAP: "bedrock:amazon.nova-micro-v1:0", AWS_REGION: "eu-west-1", XTARWALL_MODEL_CHEAP_PRICE: "1,1", XTARWALL_MODEL_FRONTIER_PRICE: "1,1" };
+  const readFile = files({ "/home/u/.aws/credentials": "[default]\naws_access_key_id=A\naws_secret_access_key=S\n" });
+  const open = await modelsFromEnv(env, { readFile, stat: async () => ({ mode: 0o100644 }), platform: "linux", homedir: "/home/u" });
+  assert.equal(open.adapters.length, 0);
+  assert.match(open.warnings.join("\n"), /readable by other users.*chmod 600 ~\/\.aws\/credentials \(tier off\)/);
+  const missing = await modelsFromEnv(env, { readFile: files({}), stat: async () => { throw new Error("ENOENT"); }, platform: "linux", homedir: "/home/u" });
+  assert.doesNotMatch(missing.warnings.join("\n"), /chmod/);
+});
+
+test("XW-MODEL fix: a near-zero price on a remote endpoint is accepted but warned; loopback '0,0' and normal prices are not", async () => {
+  const remote = { XTARWALL_MODEL_CHEAP: "openai-compatible:m", XWATCH_MODEL_BASE_URL: "https://api.example.com/v1", XWATCH_MODEL_API_KEY: "k" };
+  const tiny = await modelsFromEnv({ ...remote, XTARWALL_MODEL_CHEAP_PRICE: "0.0000001,0.0000001", XTARWALL_MODEL_FRONTIER_PRICE: "1,1" });
+  assert.match(tiny.warnings.join("\n"), /XTARWALL_MODEL_CHEAP_PRICE is below 0\.01 \$ per 1M tokens/);
+  const normal = await modelsFromEnv({ ...remote, XTARWALL_MODEL_CHEAP_PRICE: "0.05,0.1", XTARWALL_MODEL_FRONTIER_PRICE: "1,1" });
+  assert.doesNotMatch(normal.warnings.join("\n"), /below 0\.01/);
+  const local = await modelsFromEnv({ XTARWALL_MODEL_CHEAP: "ollama:llama3", XTARWALL_MODEL_CHEAP_PRICE: "0,0", XTARWALL_MODEL_FRONTIER_PRICE: "0,0" });
+  assert.doesNotMatch(local.warnings.join("\n"), /below 0\.01/);
+});
+
+test("XW-MODEL fix: a 200 of valid JSON in the wrong shape is bad_response (the router falls back), a refusal is still a refusal", async () => {
+  for (const body of [{ foo: 1 }, { choices: [] }, [[["x"]]], { choices: ["x"] }]) {
+    const s = await fake((_q, _b, res) => json(res, 200, body));
+    try {
+      const a = new OpenAICompatibleAdapter({ model: "m", tier: "cheap", price: PRICE, apiKey: "", endpoint: `${s.url}/v1` });
+      await rejectsKind(a.complete({ task: "routine", prompt: "p" }), "bad_response");
+    } finally { await s.close(); }
+  }
+  const b = await fake((_q, _b, res) => json(res, 200, { usage: { inputTokens: 1, outputTokens: 1 } }));
+  try {
+    const a = new BedrockAdapter({ model: "m", tier: "cheap", price: PRICE, region: "us-east-1", bearerToken: KEY, baseUrl: b.url });
+    await rejectsKind(a.complete({ task: "routine", prompt: "p" }), "bad_response");
+  } finally { await b.close(); }
+  const f = await fake((_q, _b, res) => json(res, 200, { choices: [{ message: { content: null }, finish_reason: "content_filter" }] }));
+  try {
+    const a = new OpenAICompatibleAdapter({ model: "m", tier: "cheap", price: PRICE, apiKey: "", endpoint: `${f.url}/v1` });
+    assert.equal((await a.complete({ task: "routine", prompt: "p" })).refused, true);
+  } finally { await f.close(); }
+});
+
+test("XW-MODEL fix: status wording for a keyless local model and Bedrock signing from AWS env", async () => {
+  const { loadWatchConfig, XtarwallWatch } = await import("../src/mcp/watch.ts");
+  const ollama = { XTARWALL_MODEL_CHEAP: "ollama:llama3", XTARWALL_MODEL_CHEAP_PRICE: "0,0", XTARWALL_MODEL_FRONTIER_PRICE: "0,0" };
+  const off = await loadWatchConfig(ollama);
+  assert.match(off.warnings.join("\n"), /a model is configured \(.*ollama:llama3.*\) but DH_RUN_BUDGET_CENTS is not.*set DH_RUN_BUDGET_CENTS=0/);
+  assert.doesNotMatch(off.warnings.join("\n"), /model key is set/);
+  const offSt = (new XtarwallWatch(off).status() as { model: { mode: string; keyPresent: boolean; configured: boolean; note: string } }).model;
+  assert.deepEqual([offSt.mode, offSt.keyPresent, offSt.configured], ["mock", false, true]);
+  assert.match(offSt.note, /a model is configured/);
+  const on = (new XtarwallWatch(await loadWatchConfig({ ...ollama, DH_RUN_BUDGET_CENTS: "0" })).status() as { model: { mode: string; keyPresent: boolean; note: string } }).model;
+  assert.deepEqual([on.mode, on.keyPresent], ["provider", false]);
+  assert.match(on.note, /credential: none/);
+  const bedrock = { XTARWALL_MODEL_CHEAP: "bedrock:amazon.nova-micro-v1:0", AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "AKID", AWS_SECRET_ACCESS_KEY: "S", XTARWALL_MODEL_CHEAP_PRICE: "1,1", XTARWALL_MODEL_FRONTIER_PRICE: "1,1", DH_RUN_BUDGET_CENTS: "10" };
+  const bd = (new XtarwallWatch(await loadWatchConfig(bedrock)).status() as { model: { mode: string; keyPresent: boolean } }).model;
+  assert.deepEqual([bd.mode, bd.keyPresent], ["provider", true]);
+});

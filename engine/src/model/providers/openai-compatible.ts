@@ -24,7 +24,9 @@ export function parseChatCompletion(json: unknown): ParsedReply {
   const text = typeof content === "string" ? content : "";
   const refused = c?.finish_reason === "content_filter" || (typeof c?.message?.refusal === "string" && c.message.refusal !== "");
   const u = j.usage ?? {};
-  return { text, refused, inputTokens: tokenCount(u.prompt_tokens), outputTokens: tokenCount(u.completion_tokens) };
+  // a 200 with no choices[0] object is the wrong shape: bad_response (the router falls back), not an empty answer
+  const malformed = !c || typeof c !== "object";
+  return { text, refused, inputTokens: tokenCount(u.prompt_tokens), outputTokens: tokenCount(u.completion_tokens), ...(malformed ? { malformed: true } : {}) };
 }
 
 export function chatMessages(r: { system?: string; prompt: string }): { role: string; content: string }[] {

@@ -238,10 +238,13 @@ the vendor-neutral key.
 - **Price:** set `XTARWALL_MODEL_CHEAP_PRICE` (and `_FRONTIER_PRICE` if the tiers differ) to your provider's
   `"<in $/1M>,<out $/1M>"`. XWatch never guesses a price; without one the tier is refused. For a free model on this
   machine (a loopback URL) you may declare `"0,0"`, and then also set `DH_RUN_BUDGET_CENTS=0`. A remote endpoint can
-  never be declared free.
-- **Endpoints:** https only; plain http only to `127.0.0.1`, `localhost` or `[::1]`. No user name, password, query or
-  fragment in the URL. Redirects are never followed.
-- **Key files** must be absolute paths that only you can read (`chmod 600`; not checked on Windows).
+  never be declared free; a remote price below 0.01 $ per 1M tokens is accepted but flagged in status.
+- **Endpoints:** https only; plain http only to `127.0.0.1`, `localhost` (sent to 127.0.0.1, never looked up) or
+  `[::1]`. No user name, password, query, fragment, `@`, backslash, whitespace or encoded `.` `/` `\` in the URL; write
+  the host in its plain form (no `:443`, no `127.1`). Redirects are never followed.
+- **Bedrock regions:** commercial and GovCloud regions; the China (`cn-*`) and ISO partitions are refused.
+- **Key files** must be absolute paths to a regular file (not a symbolic link) that only you can read (`chmod 600`;
+  not checked on Windows), at most 64 KB.
 - **What is tested:** each of these adapters is tested against a local fake server (request shape, auth header, no key
   in errors, timeout, oversized reply, redirect refusal), and the Bedrock signing against AWS's published SigV4 test
   vectors. They have not been run against the real services; a real-endpoint check needs your account.
@@ -416,7 +419,7 @@ passive, makes no network call for the scan and spends nothing.
 | `upload-sarif` | `true` | Upload SARIF to code scanning. Set `false` on a private repo without code scanning. |
 | `comment` | `true` | Post or update one comment on the pull request. |
 | `ai-key` | (none) | Your own model key, from a secret. Used only together with `run-budget-cents`. |
-| `ai-provider` | `anthropic` | `anthropic`, `openai`, `gemini` or `groq`. |
+| `ai-provider` | `anthropic` | `anthropic`, `openai`, `gemini` or `groq`. For [any other model provider](#any-other-model-provider), leave `ai-key` unset and give its variables (`XTARWALL_MODEL_CHEAP`, its price, endpoint and key) in the job's `env:`. |
 | `run-budget-cents` | (none) | Spending cap per run in whole cents. Unset means no paid model call. |
 
 On a private repo, also add `actions: read` to `permissions:` (the SARIF upload needs it there). The comment is

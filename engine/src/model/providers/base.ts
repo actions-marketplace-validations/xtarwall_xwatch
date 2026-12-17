@@ -48,7 +48,9 @@ export class ModelProviderError extends Error {
 }
 
 /** What a vendor's reply parses to. `inputTokens`/`outputTokens` undefined = usage missing (charged the estimate). */
-export interface ParsedReply { text: string; refused: boolean; inputTokens?: number; outputTokens?: number }
+/** `malformed`: a 200 of valid JSON in the wrong shape (no choices / output): thrown as bad_response so the router
+ *  falls back instead of passing an empty answer on (the reserved estimate stays charged). */
+export interface ParsedReply { text: string; refused: boolean; inputTokens?: number; outputTokens?: number; malformed?: boolean }
 
 export interface VendorAdapterOptions {
   model: string;
@@ -165,6 +167,7 @@ export abstract class VendorAdapter implements ModelAdapter {
       throw new ModelProviderError(this.vendor, n === "TimeoutError" || n === "AbortError" ? "timeout" : "bad_response", 200);
     }
     const p = this.parse(json);
+    if (p.malformed && !p.refused) throw new ModelProviderError(this.vendor, "bad_response", 200);
     const costCents = p.inputTokens !== undefined && p.outputTokens !== undefined
       ? centsFor(this.price, p.inputTokens, p.outputTokens)
       : this.estimateFor(req); // usage missing: charge the bound, never 0

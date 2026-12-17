@@ -236,20 +236,56 @@ export interface ModelSeams {
   timeoutMs?: number;
 }
 
-/** XW-MODEL: read a key / token / credentials file: absolute path, not group- or world-readable (except on win32). */
+/** below this many $ per 1M tokens (in or out), a remote endpoint's declared price gets a status warning. */
+export const LOW_PRICE_USD_PER_M = 0.01;
+/** a key / token / credentials file exists but other users can read it (kept apart from "missing" for the warning). */
+export class SecretFileTooOpenError extends ModelConfigError {}
+const SECRET_FILE_MAX = 64 * 1024;
+
+/** XW-MODEL: read a key / token / credentials file: absolute path, not group- or world-readable (except on win32).
+ *  Real filesystem: opened ONCE with O_NOFOLLOW (a symbolic link is refused) and O_NONBLOCK (a FIFO cannot hang
+ *  startup); the checks (regular file, mode, size <= 64 KB) run on that descriptor and the bytes come from it, so there
+ *  is no gap between the check and the read; at most 64 KB + 1 bytes are ever read. Tests inject `readFile` / `stat`. */
 async function readSecretFile(path: string, varName: string, readFile: (p: string) => Promise<string>, seams: ModelSeams, multiline = false): Promise<string> {
   if (!isAbsolute(path)) throw new ModelConfigError(`${varName} must be an absolute path`);
-  if ((seams.platform ?? process.platform) !== "win32") {
-    let mode: number;
-    try { mode = (await (seams.stat ?? (async (p: string) => (await import("node:fs/promises")).stat(p)))(path)).mode; } catch { throw new ModelConfigError(`${varName}: the file could not be read`); }
-    if ((mode & 0o077) !== 0) throw new ModelConfigError(`${varName}: the file is readable by other users; run: chmod 600 on it`);
-  }
+  const win = (seams.platform ?? process.platform) === "win32";
+  const tooOpen = () => new SecretFileTooOpenError(`${varName}: the file is readable by other users; run: chmod 600 on it`);
+  const tooLarge = () => new ModelConfigError(`${varName}: the file is too large`);
   let raw: string;
-  try { raw = await readFile(path); } catch { throw new ModelConfigError(`${varName}: the file could not be read`); }
-  if (multiline) {
-    if (raw.length > 64 * 1024) throw new ModelConfigError(`${varName}: the file is too large`);
-    return raw;
+  if (seams.readFile || seams.stat) {
+    if (!win) {
+      let mode: number;
+      try { mode = (await (seams.stat ?? (async (p: string) => (await import("node:fs/promises")).stat(p)))(path)).mode; } catch { throw new ModelConfigError(`${varName}: the file could not be read`); }
+      if ((mode & 0o077) !== 0) throw tooOpen();
+    }
+    try { raw = await readFile(path); } catch { throw new ModelConfigError(`${varName}: the file could not be read`); }
+    if (raw.length > SECRET_FILE_MAX) throw tooLarge();
+  } else {
+    const { open } = await import("node:fs/promises");
+    const { constants: C } = await import("node:fs");
+    let fh: Awaited<ReturnType<typeof open>>;
+    try { fh = await open(path, C.O_RDONLY | (C.O_NOFOLLOW ?? 0) | (C.O_NONBLOCK ?? 0)); } catch {
+      throw new ModelConfigError(`${varName}: the file could not be read (missing, unreadable or a symbolic link)`);
+    }
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) throw new ModelConfigError(`${varName}: not a regular file`);
+      if (!win && (st.mode & 0o077) !== 0) throw tooOpen();
+      if (st.size > SECRET_FILE_MAX) throw tooLarge();
+      const buf = Buffer.alloc(SECRET_FILE_MAX + 1);
+      let n = 0;
+      for (;;) {
+        const { bytesRead } = await fh.read(buf, n, buf.length - n, n);
+        if (bytesRead === 0) break;
+        n += bytesRead;
+        if (n > SECRET_FILE_MAX) throw tooLarge();
+      }
+      raw = buf.subarray(0, n).toString("utf8");
+    } catch (e) {
+      throw e instanceof ModelConfigError ? e : new ModelConfigError(`${varName}: the file could not be read`);
+    } finally { await fh.close(); }
   }
+  if (multiline) return raw;
   const k = raw.trim();
   if (k === "" || k.length > 8192 || /\s/.test(k)) throw new ModelConfigError(`${varName}: the file must hold one key or token on one line`);
   return k;
@@ -282,6 +318,11 @@ async function openTier(
   }
   let price: ModelPrice;
   try { price = parsePriceOverride(env[priceVar]!, priceVar, { allowFree: loopback }); } catch (e) { return fail(e); }
+  // a remote endpoint declared at a near-zero price is "free" by another name: the run budget would barely bite.
+  // Not refused (it is the user's own declaration), but said in status: no listed model is below 0.01 $ per 1M tokens.
+  if (!loopback && (price.inUsdPerM < LOW_PRICE_USD_PER_M || price.outUsdPerM < LOW_PRICE_USD_PER_M)) {
+    warnings.push(`${tier} tier (${vendor}:${model}): ${priceVar} is below ${LOW_PRICE_USD_PER_M} $ per 1M tokens, lower than any listed model, for a remote endpoint: the run budget will barely limit spend; check the price`);
+  }
 
   let adapter: VendorAdapter, keyFrom: string;
   try {
@@ -334,6 +375,10 @@ async function openTier(
         let text: string;
         try { text = await readSecretFile(path, fileVar ?? "~/.aws/credentials", readFile, seams, true); } catch (e) {
           if (fileVar) throw e;
+          if (e instanceof SecretFileTooOpenError) {
+            warnings.push(`${tier} tier (bedrock:${model}): ~/.aws/credentials is readable by other users, so it is not used; run: chmod 600 ~/.aws/credentials (tier off)`);
+            return undefined;
+          }
           warnings.push(`${tier} tier (bedrock:${model}): no AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY or readable ~/.aws/credentials: tier off`);
           return undefined;
         }
