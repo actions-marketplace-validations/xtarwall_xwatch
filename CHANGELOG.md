@@ -10,6 +10,13 @@
   and Python apps. Dependencies come from `pom.xml`, `build.gradle(.kts)` and Gradle version catalogs. Routes it cannot
   read (a constant path, a method-less `@RequestMapping`, HEAD, web sockets, type-safe Ktor resources, an extension
   nobody calls) are listed under coverage. The summary sent to the brain is unchanged (schema v1, framework `unknown`).
+- **Reads Go apps: net/http (including Go 1.22 `"GET /items/{id}"` patterns), chi and gin, checked against test apps;
+  echo and fiber routing checked against smaller test apps.** `xwatch check` finds a Go app's routes, the middleware
+  in front of them (route arguments, `Group`, `Route`, `With`, `Use` in source order, `Mount`, `http.StripPrefix`) and
+  its money, AI and customer-data calls, from source text alone (no Go toolchain needed). Routes it cannot place (no
+  method, a run-time path, a router nothing mounts) are listed under coverage, never dropped. `go.mod` modules count
+  toward the same dependency tags (for example `stripe-go` -> `stripe`); `vendor/`, `testdata/` and `_test.go` files
+  are never read. The summary sent to the brain is unchanged (schema v1, framework `unknown`).
 
 ## 0.2.4 (17 Dec 2026)
 
