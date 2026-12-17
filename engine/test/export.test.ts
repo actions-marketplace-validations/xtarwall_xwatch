@@ -349,6 +349,10 @@ test("XW-OUT #4/#5/#6: code-point cut, percent-encoded SARIF uris, proven/detect
     assert.equal(ruleOf(false).properties["security-severity"], undefined, "the detected rule never carries a security-severity");
     assert.equal(ruleOf(false).defaultConfiguration.level, "note");
   }
+  const two = [...fromScan([{ ...confirmed, class: "A/B" } as Confirmed], { repoId: "r" }), ...fromScan([{ ...confirmed, class: "A:B" } as Confirmed], { repoId: "r" })];
+  const ids = JSON.parse(render(two, allArgs({ formats: ["sarif"] })).get("xwatch.sarif")!).runs[0].results.map((r: { ruleId: string }) => r.ruleId);
+  assert.equal(new Set(ids).size, 2, "two classes that clean to the same text stay two rules");
+  assert.ok(ids.every((i: string) => /^[A-Za-z0-9_.-]+$/.test(i)));
 });
 
 test("XW-OUT #8: Sentinel files stay under the 1 MB ingestion limit; none for no findings; stale parts removed", async () => {

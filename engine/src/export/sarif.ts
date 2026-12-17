@@ -7,6 +7,7 @@
  * `security-severity` and no proof tag: GitHub buckets alerts by the rule's security-severity, which would otherwise
  * lift a note into a high alert.
  */
+import { createHash } from "node:crypto";
 import { PRODUCT_NAME } from "../brand.ts";
 import { PACKAGE_VERSION } from "../version.ts";
 import { NOT_PROVEN_LABEL, describe, type ExportFinding } from "./model.ts";
@@ -19,9 +20,13 @@ export interface ExportSarifOptions {
   category?: string;
 }
 
-/** Rule ids are limited to [A-Za-z0-9_.-] (anything else becomes "_"), so a proven rule id never holds a "/" and can
- *  never equal an unproven `<rule>/detected` id: the two namespaces stay apart by construction. */
-const ruleSafe = (s: string) => s.replace(/[^A-Za-z0-9_.-]/g, "_") || "_";
+/** Rule ids are limited to [A-Za-z0-9_.-] (anything else becomes "_", plus 8 hex of the original so "A/B" and "A:B"
+ *  stay two rules), so a proven rule id never holds a "/" and can never equal an unproven `<rule>/detected` id: the two
+ *  namespaces stay apart by construction. */
+const ruleSafe = (s: string): string => {
+  const c = s.replace(/[^A-Za-z0-9_.-]/g, "_");
+  return c === s && c ? c : `${c}_${createHash("sha256").update(s).digest("hex").slice(0, 8)}`;
+};
 
 export function sarifRuleId(f: ExportFinding): string {
   return f.proven ? ruleSafe(f.ruleId) : `${ruleSafe(f.ruleId)}/detected`;
