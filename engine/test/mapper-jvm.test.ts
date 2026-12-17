@@ -228,7 +228,7 @@ test("jvm mapper: build output, tool caches and test sources are never read", as
     mkdirSync(join(d, "src/main/java/a"), { recursive: true });
     writeFileSync(join(d, "src/main/java/a/Real.java"), ctl("/real"));
     for (const p of ["target/classes/a/Gen.java", "build/generated/a/Gen.java", "app/build/tmp/a/Gen.kt", ".gradle/x/Gen.java",
-      "src/test/java/a/RealTest.java", "src/integrationTest/kotlin/a/Flow.kt", "src/main/java/a/RealTests.java", "src/main/java/a/RealIT.java"]) {
+      "src/test/java/a/RealTest.java", "src/integrationTest/kotlin/a/Flow.kt", "lib/RealTests.java", "tools/RealIT.java", "Target/x/Gen.java"]) {
       mkdirSync(join(d, dirname(p)), { recursive: true });
       writeFileSync(join(d, p), ctl("/never"));
     }

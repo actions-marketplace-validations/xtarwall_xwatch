@@ -35,9 +35,18 @@ const DENY_TOP = /^(?:(?:packages|apps)\/[^/]+\/)?(dist|build|out|coverage|vendo
 export const PY_ONLY = /\.py$|(^|\/)(pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg)$|(^|\/)requirements\/[^/]+\.txt$/;
 /** Java / Kotlin sources and their build manifests: read by the JVM pack only (engine/src/mapper/lang/jvm). */
 export const JVM_ONLY = /\.(java|kt|kts)$|(^|\/)(pom\.xml|(build|settings)\.gradle(\.kts)?)$|(^|\/)gradle\/[^/]+\.versions\.toml$/;
-/** JVM build output, tool caches and test sources, denied at any depth for JVM files only (a JS `build/` folder inside
- *  `src/` keeps the old rules). */
-const JVM_DENY = /(^|\/)(target|build|out|bin|\.gradle|\.idea|\.kotlin|generated)\/|(^|\/)src\/(test|testFixtures|integrationTest|it|androidTest)\/|(Test|Tests|IT|Spec)\.(java|kt)$/;
+/** JVM build output and tool caches (only as module folders BEFORE any `src/` segment, any case: a production
+ *  package named `build`, `out`, `bin` or `generated` under `src/` is read), test source sets, and test-named files
+ *  outside a `src/main/` source set (a `*Test.java` under src/main is compiled into the app, so it is read). */
+const JVM_BUILD_ROOT = /^(target|build|out|bin|generated|\.gradle|\.idea|\.kotlin)$/i;
+const JVM_TEST_SET = /(^|\/)src\/(test|testFixtures|integrationTest|it|androidTest)\//;
+export function jvmDenied(p: string): boolean {
+  if (JVM_TEST_SET.test(p)) return true;
+  if (/(Test|Tests|IT)\.(java|kt)$/.test(p) && !/(^|\/)src\/main\//.test(p)) return true;
+  const segs = p.split("/");
+  for (let i = 0; i < segs.length - 1; i++) { if (segs[i] === "src") break; if (JVM_BUILD_ROOT.test(segs[i])) return true; }
+  return false;
+}
 const TEST_FILE = /(^|\/)(__tests__|__mocks__)\/|\.(test|spec|stories)\.[a-z]+$|\.d\.ts$|(^|\/)(test_[^/]*|[^/]*_test|conftest|tests)\.py$|(^|\/)tests\/[^/]+\.py$/;
 
 export interface RepoFile {
@@ -69,7 +78,7 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
     .filter((p) => p.length <= MAX_PATH_LEN && !/[\u0000-\u001f\u007f]/.test(p))
     .filter((p) => within(repo.root, join(repo.top, p)))
     .map((p) => p.slice(rootRel.length))
-    .filter((p) => !DENY_ANY.test(p) && !DENY_TOP.test(p) && !TEST_FILE.test(p) && !(JVM_ONLY.test(p) && JVM_DENY.test(p)) && (CODE_EXT.test(p) || META_FILE.test(p)));
+    .filter((p) => !DENY_ANY.test(p) && !DENY_TOP.test(p) && !TEST_FILE.test(p) && !(JVM_ONLY.test(p) && jvmDenied(p)) && (CODE_EXT.test(p) || META_FILE.test(p)));
   const plan = planReads(wanted);
   for (const p of plan.capped) skipped.push({ path: p, reason: "file_cap" });
   for (const p of plan.read) {

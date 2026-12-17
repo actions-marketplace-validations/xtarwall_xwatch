@@ -10,6 +10,11 @@
  *   • `closeAt` = the bracket table (linear matching, never a rescan per opener). `<` / `>` are never brackets.
  *
  * Values read back from `literals` (route paths) stay in the local handle map; they never enter the summary.
+ *
+ * Java decodes `\uXXXX` escapes BEFORE lexing, so `// note \u000a code` makes `code` live. An ASCII escape is decoded
+ * here in place (the character, then spaces to the same length; line numbers come from the original text), and a file
+ * whose escapes encode structure (a newline, quote, slash, star, backslash or bracket) is marked `opaque`: its guards
+ * are never read as positive. Kotlin backtick names (`` `a name` ``) are one identifier, never a string.
  */
 import type { Literal, Source } from "../../source.ts";
 import { closeTable } from "../python/source.ts";
@@ -17,15 +22,40 @@ import type { BracketTable } from "../python/source.ts";
 
 export interface JvmSource extends Source {
   closeAt: BracketTable;
+  /** Java unicode escapes encode structure: what the lexer sees may not be what javac compiles. */
+  opaque: boolean;
+  /** some bracket never closes: declarations past it may not be read (the pack lists them as coverage). */
+  unbalanced: boolean;
 }
 
-export function prepareJvm(text: string, kotlin: boolean): JvmSource {
+const STRUCTURAL = new Set(["\n", "\r", '"', "'", "/", "*", "\\", "{", "}", "(", ")", ";", "@"]);
+
+/** Java: decode ASCII `\\u+XXXX` escapes in place (same length). Returns the text and whether any was structural. */
+function decodeJavaEscapes(text: string): { text: string; opaque: boolean } {
+  if (!text.includes("\\u")) return { text, opaque: false };
+  let opaque = false;
+  const out = text.replace(/\\u+([0-9a-fA-F]{4})/g, (m: string, hex: string, at: number) => {
+    let bs = 0;
+    for (let k = at - 1; k >= 0 && text[k] === "\\"; k--) bs++;
+    if (bs % 2 === 1) return m; // `\\u0041` is an escaped backslash, not an escape
+    const code = parseInt(hex, 16);
+    if (code >= 0x80) return m;
+    const ch = String.fromCharCode(code);
+    if (STRUCTURAL.has(ch)) opaque = true;
+    return ch + " ".repeat(m.length - 1);
+  });
+  return { text: out, opaque };
+}
+
+export function prepareJvm(original: string, kotlin: boolean): JvmSource {
+  const lineStarts = [0];
+  for (let k = 0; k < original.length; k++) if (original[k] === "\n") lineStarts.push(k + 1);
+  const dec = kotlin ? { text: original, opaque: false } : decodeJavaEscapes(original);
+  const text = dec.text;
   const n = text.length;
   const code = text.split("");
   const masked = text.split("");
   const literals: Literal[] = [];
-  const lineStarts = [0];
-  for (let k = 0; k < n; k++) if (text[k] === "\n") lineStarts.push(k + 1);
   const blank = (arr: string[], a: number, b: number, ch: string) => { for (let k = a; k < b; k++) if (arr[k] !== "\n" && arr[k] !== "\r") arr[k] = ch; };
   let i = 0;
   while (i < n) {
@@ -45,6 +75,13 @@ export function prepareJvm(text: string, kotlin: boolean): JvmSource {
       }
       blank(code, i, e, " "); blank(masked, i, e, " ");
       i = e; continue;
+    }
+    if (kotlin && c === "`") {
+      // a backtick name: one identifier (never a string), masked to word characters
+      let e = i + 1;
+      while (e < n && e < i + 400 && text[e] !== "`" && text[e] !== "\n") e++;
+      if (e < n && text[e] === "`") { blank(masked, i, e + 1, "x"); i = e + 1; continue; }
+      i++; continue;
     }
     if (c === "'") {
       // a char literal: 'x', '\n', '\'', 'A' (never spans a line)
@@ -69,6 +106,12 @@ export function prepareJvm(text: string, kotlin: boolean): JvmSource {
             let d = 0, j = e + 1;
             for (; j < n && j < e + 4000; j++) {
               const cj = text[j];
+              if (cj === '"') {
+                // a string inside the template: its braces never count (`"${m["}"]}"`)
+                let k = j + 1;
+                while (k < n && k < e + 4000 && text[k] !== '"' && text[k] !== "\n") { if (text[k] === "\\") k++; k++; }
+                j = k; continue;
+              }
               if (cj === "{") d++;
               else if (cj === "}" && --d === 0) break;
               else if (cj === "\n" && !triple) break;
@@ -90,7 +133,8 @@ export function prepareJvm(text: string, kotlin: boolean): JvmSource {
     i++;
   }
   const m = masked.join("");
-  return { code: code.join(""), masked: m, literals, lineStarts, closeAt: closeTable(m) };
+  const closeAt = closeTable(m);
+  return { code: code.join(""), masked: m, literals, lineStarts, closeAt, opaque: dec.opaque, unbalanced: closeAt.close.some((x) => x < 0) };
 }
 
 /** Index just past the bracket matching the opener at `open`, or -1 (binary search in the table). */
