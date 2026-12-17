@@ -278,3 +278,49 @@ test("rust hostile input: long chains, deep nesting, many hashes and unterminate
   ];
   for (const h of hostile) timed(2000, `hostile ${h.slice(0, 20)}`, () => mapFiles([{ path: "Cargo.toml", text: "[dependencies]\naxum = \"0.7\"\nactix-web = \"4\"\n" }, { path: "src/main.rs", text: "use actix_web::web;\n" + h }]));
 });
+
+test("rust guards need an auth read AND a 401 / 403: a balance check, base64 decode or content-type middleware is not sign-in", () => {
+  const cargo = { path: "Cargo.toml", text: "[dependencies]\naxum = \"0.7\"\n" };
+  const r = mapFiles([cargo, { path: "src/main.rs", text: [
+    "use axum::{middleware, routing::post, Router, http::StatusCode};",
+    "fn app() -> Router {",
+    "    Router::new().route(\"/charge\", post(charge)).route(\"/json\", post(h)).layer(middleware::from_fn(require_json))",
+    "}",
+    "async fn charge() -> Result<&'static str, AppError> {",
+    "    let user = load(1);",
+    "    let raw = base64::decode(\"x\")?;",
+    "    if user.balance < 10 { return Err(AppError::Insufficient); }",
+    "    Ok(\"ok\")",
+    "}",
+    "async fn h() -> &'static str { \"x\" }",
+    "async fn require_json(req: axum::extract::Request, next: axum::middleware::Next) -> Result<axum::response::Response, StatusCode> {",
+    "    if req.headers().get(\"content-type\").is_none() { return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE); }",
+    "    Ok(next.run(req).await)",
+    "}",
+  ].join("\n") }]);
+  assert.equal(factsOf(r, "POST", "/charge").guard, "unknown"); // the content-type layer may refuse: blocks "none", never a guard
+  assert.equal(factsOf(r, "POST", "/json").guard, "unknown");
+  const bare = mapFiles([cargo, { path: "src/main.rs", text: "use axum::{routing::post, Router};\nfn app() -> Router { Router::new().route(\"/charge\", post(charge)) }\nasync fn charge() -> Result<&'static str, AppError> {\n    let user = load(1);\n    let raw = base64::decode(\"x\")?;\n    if user.balance < 10 { return Err(AppError::Insufficient); }\n    Ok(\"ok\")\n}\n" }]);
+  assert.equal(factsOf(bare, "POST", "/charge").guard, "none");
+});
+
+test("rust actix: a macro handler registered only by an unused ServiceConfig fn is listed, never dropped", () => {
+  const r = mapFiles([{ path: "Cargo.toml", text: "[dependencies]\nactix-web = \"4\"\n" }, { path: "src/main.rs", text: [
+    "use actix_web::{get, web, App, HttpResponse};",
+    "fn main() { let _ = App::new(); }",
+    "fn legacy(cfg: &mut web::ServiceConfig) { cfg.service(old); }",
+    "#[get(\"/old\")]",
+    "async fn old() -> HttpResponse { HttpResponse::Ok().finish() }",
+  ].join("\n") }]);
+  assert.equal(r.summary.routes.length, 0);
+  assert.deepEqual(r.coverage.map((c) => `${c.line}:${c.reason}`), ["4:mount_unresolved"]);
+});
+
+test("rust hostile input: many functions and many router-returning functions stay fast", () => {
+  const cargo = { path: "Cargo.toml", text: "[dependencies]\naxum = \"0.7\"\nactix-web = \"4\"\n" };
+  const fns = "use axum::{routing::get, Router};\n" + Array.from({ length: 20000 }, (_, i) => `fn f${i}() {}\n`).join("") + "fn app() -> Router { Router::new().route(\"/x\", get(f1)) }\n";
+  timed(2000, "20,000 functions", () => mapFiles([cargo, { path: "src/main.rs", text: fns }]));
+  const routers = "use axum::{routing::get, Router};\n" + Array.from({ length: 2000 }, (_, i) => `fn r${i}() -> Router { Router::new().route("/r${i}", get(h)) }\n`).join("") + "async fn h() {}\n";
+  const out = timed(4000, "2,000 router functions", () => mapFiles([cargo, { path: "src/main.rs", text: routers }]));
+  assert.equal(out.summary.routes.length + out.coverage.length >= 2000, true);
+});

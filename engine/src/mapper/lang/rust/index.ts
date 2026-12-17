@@ -196,7 +196,6 @@ export function mapRust(files: RepoFile[]): RsMapResult {
         for (const it of tupleItems(c.rf, op.args[0])) {
           const r = exprRef(c.rf, it);
           if (r.chain && r.chain !== c) consumed.add(r.chain);
-          if (r.fn && routeAttrs(r.fn).length) registered.add(r.fn);
         }
       } else if (c.fw !== "axum" && op.name === "configure" && op.args[0]) {
         const r = exprRef(c.rf, op.args[0]);
@@ -588,7 +587,7 @@ function indexFile(rf: RsFile, byName: Map<string, FnDecl[]>, models: Set<string
 
 /** route attributes of a fn (actix-web macros). */
 function routeAttrs(d: FnDecl): Attr[] {
-  return d.rf.actix || /\bactix_web\b/.test(d.rf.src.masked) ? d.attrs.filter((a) => /^(?:get|post|put|patch|delete|head|options|trace|connect|route)$/.test(a.name) && a.open >= 0) : [];
+  return d.rf.actix ? d.attrs.filter((a) => /^(?:get|post|put|patch|delete|head|options|trace|connect|route)$/.test(a.name) && a.open >= 0) : [];
 }
 
 /** every router chain in a file: constructor-based ones first, then chains on a variable or a call that a router op follows. */

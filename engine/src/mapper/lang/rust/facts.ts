@@ -39,10 +39,11 @@ const SIG = /\bconstruct_event\s*\(|\bverify_(?:signature|webhook\w{0,40}|header
 const DENY = /\bStatusCode::(?:UNAUTHORIZED|FORBIDDEN)\b|\bErrorUnauthorized\b|\bErrorForbidden\b|\bHttpResponse::(?:Unauthorized|Forbidden)\b|\bUnauthorized\b|\bForbidden\b/;
 const ADMIN_CODE = /\b(?:is_admin|is_superuser|is_staff)\b|\bRole::(?:Admin|Owner|SuperAdmin)\b|\brole\b[^;\n{]{0,60}(?:==|!=)\s*"(?:admin|owner|superadmin)"/;
 const APIKEY_CODE = /"x-api-key"|\bapi_key\b|\bAPI_KEY\b|\bApiKey\b/i;
-const SESSION_CODE = /\bauthorization\b|\bAUTHORIZATION\b|\bbearer\b|\bBearer\b|\btoken\b|\bsession\b|\bclaims\b|\bis_authenticated\b|\blogged_in\b|\buser\b/i;
+/** auth-specific reads only (bare `user`, `headers` or `decode` are not): a guard needs one of these AND a 401 / 403. */
+const SESSION_CODE = /\bauthorization\b|\bbearer\b|\btoken\b|\bsession\b|\bclaims\b|\bjwt\b|\bcookie\b|\bis_authenticated\b|\blogged_in\b/i;
 /** anything that MAY be a sign-in check in a handler body: blocks a "none". */
 const AUTHISH_BODY = /\b\w{0,40}(?:auth|Auth|login|Login|session|Session|token|Token|verify|Verify|permission|Permission|role|Role|guard|Guard|protect|Protect|admin|Admin|jwt|Jwt|JWT|claims|Claims|identity|Identity)\w{0,40}\b|\bheaders\b|\bHeaderMap\b|\bcookie\w{0,20}|\bCookie\w{0,20}/;
-const SESSION_CALL = /\b(?:decode|verify_token|verify_jwt|validate_token|authenticate|require_auth|require_user|check_auth|current_user)\s*(?:::\s*<[^<>;{}]{0,80}>\s*)?\(/;
+const SESSION_CALL = /\b(?:verify_token|verify_jwt|validate_token|require_auth|require_user|check_auth|current_user)\s*\(|\bdecode\s*::\s*<\s*[A-Za-z_]{0,40}Claims\w{0,20}\s*>\s*\(/;
 const OK_OR_DENY = /\.ok_or(?:_else)?\s*\([^;]{0,120}\b(?:UNAUTHORIZED|Unauthorized|FORBIDDEN|Forbidden)\b/;
 
 const OWNER = "(?:user|owner|author|created_by|account|tenant|org|organization|workspace)_id";
@@ -139,13 +140,13 @@ export function bodyChecks(masked: string, code: string): "admin" | "api_key" | 
     if (masked[e] !== "{") continue;
     let end = e, d = 0;
     for (; end < masked.length && end < e + 800; end++) { if (masked[end] === "{") d++; else if (masked[end] === "}" && --d === 0) break; }
-    if (!DENY.test(masked.slice(e, end + 1)) && !/\breturn\s+Err\b/.test(masked.slice(e, end + 1))) continue;
+    if (!DENY.test(masked.slice(e, end + 1))) continue;
     const condC = code.slice(s, e);
     if (ADMIN_CODE.test(condC)) put("admin");
     else if (APIKEY_CODE.test(condC)) put("api_key");
     else if (SESSION_CODE.test(condC)) put("session");
   }
-  if (OK_OR_DENY.test(masked) || (SESSION_CALL.test(masked) && /\?|\breturn\s+Err\b/.test(masked))) put("session");
+  if (OK_OR_DENY.test(masked) || (SESSION_CALL.test(masked) && DENY.test(masked))) put("session");
   return out;
 }
 
@@ -153,14 +154,15 @@ export function bodyChecks(masked: string, code: string): "admin" | "api_key" | 
  *  an admin role); reads nothing auth-like and never rejects = clear; anything else = maybe. A body that branches on the
  *  request path or method guards only some routes: maybe. */
 export function classifyGuardBody(masked: string, code: string): WrapKind {
-  const authish = /\b(?:headers?|Authorization|AUTHORIZATION|authorization|bearer|Bearer|cookie\w{0,20}|Cookie\w{0,20}|decode|verify\w{0,20}|jwt|Jwt|JWT|session|Session|token|Token|Identity|claims|Claims|api_key|ApiKey)\b/.test(code);
-  const rejects = DENY.test(masked) || /\bErr\s*\(/.test(masked);
-  if (/\.uri\s*\(\s*\)|\.path\s*\(\s*\)|\.method\s*\(\s*\)|\bmatch_info\s*\(/.test(masked)) return authish || rejects ? "maybe" : "clear";
+  const authish = /\b(?:Authorization|AUTHORIZATION|authorization|bearer|Bearer|cookie\w{0,20}|Cookie\w{0,20}|jwt|Jwt|JWT|session|Session|token|Token|Identity|claims|Claims|api_key|ApiKey|x-api-key)\b/.test(code);
+  const rejects = DENY.test(masked);
+  const mayReject = rejects || /\bErr\s*\(/.test(masked);
+  if (/\.uri\s*\(\s*\)|\.path\s*\(\s*\)|\.method\s*\(\s*\)|\bmatch_info\s*\(/.test(masked)) return authish || mayReject ? "maybe" : "clear";
   if (authish && rejects) {
     if (ADMIN_CODE.test(code)) return "admin";
     if (/"x-api-key"|\bapi_key\b|\bAPI_KEY\b/i.test(code) && !/\bdecode\b|\bjwt\b|\bsession\b/i.test(code)) return "api_key";
     return "session";
   }
-  if (!authish && !rejects) return "clear";
+  if (!authish && !mayReject) return "clear";
   return "maybe";
 }
