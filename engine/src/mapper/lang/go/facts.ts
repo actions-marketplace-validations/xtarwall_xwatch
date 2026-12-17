@@ -49,6 +49,14 @@ const ADMIN_ATTR = /\b(IsAdmin|IsSuperuser|IsStaff|isAdmin|isSuperuser|isStaff)\
 /** a role check by name: admin only when its argument names an admin role (`RequireRole("viewer")` is a sign-in check). */
 const ROLE_CALL = /\b(?:RequireRoles?|requireRoles?|RequireAnyRole|requireAnyRole|HasRole|hasRole)\s*\(/;
 const ROLE_ADMIN_CALL = /\b(?:RequireRoles?|requireRoles?|RequireAnyRole|requireAnyRole|HasRole|hasRole)\s*\(\s*(?:"(?:admin|owner|superadmin|administrator|root)"|[\w.]{0,64}(?:Admin|ADMIN|Owner|OWNER|Superuser|SuperAdmin)\w{0,32}\s*[,)])/;
+const ROLE_ADMIN_AT = new RegExp(ROLE_ADMIN_CALL.source, "y");
+const ROLE_CALL_G = new RegExp(ROLE_CALL.source, "g");
+/** an admin-role call: the call is found in MASKED text (never inside a string or comment), its argument is read from
+ *  `code` at the same offset (masked and code have the same length). */
+function roleAdmin(masked: string, code: string): boolean {
+  for (const x of masked.matchAll(ROLE_CALL_G)) { ROLE_ADMIN_AT.lastIndex = x.index!; if (ROLE_ADMIN_AT.test(code)) return true; }
+  return false;
+}
 const JWT_PARSE = /\bjwt\.Parse\w*\s*\(/;
 const ADMIN_ROLE = /\bRole\s*(==|!=)\s*"(admin|owner|superadmin)"|"(admin|owner|superadmin)"\s*(==|!=)\s*[\w.]*Role\b/;
 const APIKEY_NAMED = /\b(RequireAPIKey|requireAPIKey|RequireApiKey|requireApiKey|APIKeyAuth|apiKeyAuth|ApiKeyAuth|VerifyAPIKey|verifyAPIKey|CheckAPIKey|checkAPIKey|ValidateAPIKey|validateAPIKey)\b|\bkeyauth\.New\s*\(|\bmiddleware\.KeyAuth\w*\s*\(/;
@@ -90,7 +98,7 @@ export interface WrapPart { sig: boolean; admin: boolean; apikey: boolean; sessi
 export function goWrapPart(posMasked: string, posCode: string, weak: string, clear: string): WrapPart {
   return {
     sig: SIG.test(posMasked),
-    admin: ADMIN_NAMED.test(posMasked) || ROLE_ADMIN_CALL.test(posCode),
+    admin: ADMIN_NAMED.test(posMasked) || roleAdmin(posMasked, posCode),
     apikey: APIKEY_NAMED.test(posMasked),
     session: SESSION_NAMED.test(posMasked) || ROLE_CALL.test(posMasked),
     authish: AUTHISH_WRAP.test(posMasked),
@@ -116,10 +124,12 @@ function bodyPart(h: GoHandler): BodyPart {
   const stripeImported = h.imports.some((p) => /^github\.com\/stripe\/stripe-go(\/|$)/.test(p));
   const b: BodyPart = {
     sig: SIG.test(masked),
-    admin: ADMIN_NAMED.test(masked) || ROLE_ADMIN_CALL.test(code) || inCheck(masked, code, (m, c) => ADMIN_ATTR.test(m) || ADMIN_ROLE.test(c) || ROLE_ADMIN_CALL.test(c)),
+    // in a handler body a role call counts only as the condition of an `if` that denies (a call whose result is
+    // ignored, or role text in a string, gates nothing)
+    admin: ADMIN_NAMED.test(masked) || inCheck(masked, code, (m, c) => ADMIN_ATTR.test(m) || ADMIN_ROLE.test(c) || roleAdmin(m, c)),
     apikey: APIKEY_NAMED.test(masked) || inCheck(masked, code, (_m, c) => /"x-api-key"/i.test(c)),
     // a parsed token counts only when its error / validity decides a denial; an ignored error is not a check
-    session: SESSION_NAMED.test(masked) || ROLE_CALL.test(masked)
+    session: SESSION_NAMED.test(masked) || inCheck(masked, code, (m) => ROLE_CALL.test(m))
       || (JWT_PARSE.test(masked) && inCheck(masked, code, (m) => /\berr\b|\.Valid\b/.test(m)))
       || (ids.size > 0 && inCheck(masked, code, (m) => hasId(m))),
     authish: AUTHISH_BODY.test(masked) || ADMIN_ATTR.test(masked) || ROLE_CALL.test(masked) || JWT_PARSE.test(masked),

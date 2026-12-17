@@ -131,6 +131,17 @@ test("H8: name-only guards: a path-skipping AuthMiddleware, a fiber Use with a n
   assert.deepEqual(c.found, ["DELETE /notes/{id} unknown", "DELETE /notes2/{id} session"]);
 });
 
+test("merge gate: an admin-role call counts only in masked text and, in a handler body, only as a denying condition", () => {
+  const { found } = run({ "go.mod": CHI, "main.go": `${HDR}func main() {\n\tr := chi.NewRouter()\n\tr.Get("/a", a)\n\tr.Get("/b", b)\n\tr.Get("/c", c)\n\tr.Get("/d", d)\n\thttp.ListenAndServe(":3000", r)\n}\n`
+    + `func a(w http.ResponseWriter, r *http.Request) { w.Write([]byte("RequireRole(\\"admin\\")")) }\n`
+    + `func b(w http.ResponseWriter, r *http.Request) { // HasRole("admin")\n\tw.Write(nil) }\n`
+    + `func c(w http.ResponseWriter, r *http.Request) { RequireRole("admin"); w.Write(nil) }\n`
+    + `func d(w http.ResponseWriter, r *http.Request) { if !u.HasRole("admin") { w.WriteHeader(403); return }; w.Write(nil) }\n` });
+  assert.ok(!found.some((f) => / admin$/.test(f) && !f.startsWith("GET /d ")), found.join(" | "));
+  assert.ok(found.includes("GET /d admin"), found.join(" | "));
+  assert.ok(found.includes("GET /a none") && found.includes("GET /b none"), found.join(" | "));
+});
+
 /* ---------- mediums and lows ---------- */
 test("M15: RequireRole is admin only for an admin role", () => {
   const { found } = run({ "go.mod": CHI, "main.go": `${HDR}func main() {\n\tr := chi.NewRouter()\n\tr.With(RequireRole("viewer")).Get("/reports", rep)\n\tr.With(RequireRole("admin")).Get("/admin/reports", rep)\n\thttp.ListenAndServe(":3000", r)\n}\nfunc rep(w http.ResponseWriter, r *http.Request) { w.Write(nil) }\n` });
