@@ -1,0 +1,14 @@
+controllers:
+    resource:
+        path: ../src/Controller/
+        namespace: App\Controller
+    type: attribute
+
+health: # @route  safe: a YAML route, nothing sensitive (HEAD listed)
+    path: /health
+    controller: App\Controller\HealthController::check
+    methods: GET|HEAD
+
+legacy_feed: # @route  no methods: answers every method (listed)
+    path: /feed
+    controller: App\Controller\HealthController::feed

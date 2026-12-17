@@ -1,0 +1,8 @@
+security:
+    firewalls:
+        main:
+            lazy: true
+    access_control:
+        - { path: ^/admin, roles: ROLE_ADMIN }
+        - { path: ^/account, roles: ROLE_USER }
+        - { path: ^/login, roles: PUBLIC_ACCESS }

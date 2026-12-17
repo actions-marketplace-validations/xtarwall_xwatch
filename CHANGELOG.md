@@ -23,6 +23,17 @@
   cloud credentials; the upload is one line of your own cloud CLI (README, setup shown for, not tested). Proven
   results keep their severity; everything else is the lowest level of each format, labelled "detected, not proven";
   `--only-proven` keeps the strict mode. Stable ids, so re-imports update instead of duplicating.
+- **Reads PHP apps: Laravel and Symfony.** Tested patterns: Laravel `routes/web.php` / `api.php` (default `/api`
+  prefix), route files loaded from `bootstrap/app.php` or a service provider and `require`d route files;
+  `Route::get/post/put/patch/delete/match/view`, `Route::group([...])`, `Route::prefix()->middleware()->controller()->group()`,
+  `->middleware()` / `->withoutMiddleware()` on a route, `Route::resource` / `apiResource` / `singleton` with
+  `only` / `except`; controller middleware (constructor `$this->middleware()->only()/except()` and Laravel 11
+  `HasMiddleware`); FormRequest parameters, implicit model binding. Symfony `#[Route]` attributes with a class-level
+  prefix, `#[IsGranted]`, `#[CurrentUser]`, YAML route files and `security.yaml` `access_control` (literal `^/path`
+  rules only). Not understood, and listed under coverage instead: docblock `@Route` annotations, routes with no
+  `methods` (they answer every method), `Route::any` / `redirect` / `fallback`, route files nobody loads, regex
+  `access_control` paths, Slim / Lumen / CodeIgniter and plain PHP front controllers. Summary schema unchanged
+  (framework `unknown`).
 
 ## 0.2.4 (17 Dec 2026)
 
