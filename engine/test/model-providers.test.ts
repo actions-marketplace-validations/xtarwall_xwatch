@@ -111,6 +111,25 @@ test("user endpoints: https, or http only to loopback; no userinfo, query or fra
   assert.throws(() => checkUserEndpoint("https://r.openai.azure.com/openai", "X", { originOnly: true }));
 });
 
+test("XW-MODEL fix (MEDIUM): the backslash / '@' host trick is refused before parsing; host and path must be as written", () => {
+  // "\\" in this source = ONE real backslash in the URL (WHATWG reads it as "/": the key would go to evil.com)
+  const bad = [
+    "https://evil.com\\@good.com/v1", "https://good.com@evil.com", "https://good.com%40evil.com/v1",
+    "https://h.example/a/%2e%2e/b", "https://h.example/a/.%2E/b", "https://h.example/a%2fb", "https://h.example/v1/\\..\\..\\secret",
+    "http://127.0.0.1\t/v1", "http://127.0.0.1:1234/\nv1", "https://h.example/v 1", "https://h.example/v1\u0000",
+    "https://h.example:443/v1", "http://127.1:1234/v1", "https://h.example/v1/\u00fc",
+  ];
+  for (const b of bad) {
+    assert.throws(() => checkUserEndpoint(b, "XWATCH_MODEL_BASE_URL"), (e: Error) => /XWATCH_MODEL_BASE_URL/.test(e.message) && !/evil|good\.com|h\.example/.test(e.message), JSON.stringify(b));
+  }
+  assert.equal(checkUserEndpoint("https://API.Example.com/v1", "X").url, "https://api.example.com/v1");
+  assert.equal(checkUserEndpoint("https://r.openai.azure.com", "X", { originOnly: true }).url, "https://r.openai.azure.com");
+  // localhost is never resolved: rewritten to 127.0.0.1, and the result passes the check again (adapters re-check it)
+  const lh = checkUserEndpoint("http://localhost:11434/v1", "X");
+  assert.deepEqual(lh, { url: "http://127.0.0.1:11434/v1", loopback: true });
+  assert.deepEqual(checkUserEndpoint(lh.url, "X"), lh);
+});
+
 test("azure-openai: deployment path + api-version, api-key header (or Entra bearer), no model or temperature in the body", async () => {
   const s = await fake((_q, _b, res) => json(res, 200, CHAT_OK));
   try {
