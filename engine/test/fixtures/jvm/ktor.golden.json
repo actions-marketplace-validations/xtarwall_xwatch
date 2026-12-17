@@ -1,0 +1,205 @@
+{
+  "summary": {
+    "app": {
+      "framework": "unknown",
+      "frameworkMajor": 0,
+      "auth": "session",
+      "authProvider": "custom",
+      "dataStore": "postgres",
+      "deployHint": "unknown"
+    },
+    "routes": [
+      {
+        "h": "r1",
+        "method": "GET",
+        "shape": [],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r2",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:other"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [
+          "ai_call"
+        ],
+        "validatesInput": "no",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r3",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:other"
+        ],
+        "guard": "session",
+        "ownerCheck": "unknown",
+        "touches": [
+          "ai_call"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "yes",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r4",
+        "method": "GET",
+        "shape": [
+          "lit:other",
+          "lit:other",
+          "param"
+        ],
+        "guard": "none",
+        "ownerCheck": "no",
+        "touches": [
+          "personal_data"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r5",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "param",
+          "lit:billing"
+        ],
+        "guard": "session",
+        "ownerCheck": "no",
+        "touches": [
+          "money"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "no",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r6",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "param",
+          "lit:other"
+        ],
+        "guard": "session",
+        "ownerCheck": "yes",
+        "touches": [
+          "money"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "yes",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r7",
+        "method": "DELETE",
+        "shape": [
+          "lit:other",
+          "lit:admin",
+          "lit:other",
+          "param"
+        ],
+        "guard": "admin",
+        "ownerCheck": "unknown",
+        "touches": [
+          "personal_data",
+          "admin"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      }
+    ],
+    "deps": [
+      "stripe",
+      "openai",
+      "pg"
+    ]
+  },
+  "handles": {
+    "r1": {
+      "file": "src/main/kotlin/com/example/Application.kt",
+      "line": 28,
+      "method": "GET",
+      "path": "/"
+    },
+    "r2": {
+      "file": "src/main/kotlin/com/example/Application.kt",
+      "line": 33,
+      "method": "POST",
+      "path": "/api/ask"
+    },
+    "r3": {
+      "file": "src/main/kotlin/com/example/Application.kt",
+      "line": 41,
+      "method": "POST",
+      "path": "/api/ask-member"
+    },
+    "r4": {
+      "file": "src/main/kotlin/com/example/Application.kt",
+      "line": 51,
+      "method": "GET",
+      "path": "/api/profiles/:pid"
+    },
+    "r5": {
+      "file": "src/main/kotlin/com/example/Routes.kt",
+      "line": 19,
+      "method": "POST",
+      "path": "/api/orders/:id/refund"
+    },
+    "r6": {
+      "file": "src/main/kotlin/com/example/Routes.kt",
+      "line": 26,
+      "method": "POST",
+      "path": "/api/orders/:id/cancel"
+    },
+    "r7": {
+      "file": "src/main/kotlin/com/example/Routes.kt",
+      "line": 41,
+      "method": "DELETE",
+      "path": "/api/admin/users/:uid"
+    }
+  },
+  "coverage": [
+    {
+      "file": "src/main/kotlin/com/example/Application.kt",
+      "line": 56,
+      "reason": "unsupported_method",
+      "method": "WEBSOCKET"
+    },
+    {
+      "file": "src/main/kotlin/com/example/Application.kt",
+      "line": 59,
+      "reason": "dynamic_path",
+      "method": "GET"
+    },
+    {
+      "file": "src/main/kotlin/com/example/Routes.kt",
+      "line": 51,
+      "reason": "mount_unresolved",
+      "method": "GET"
+    }
+  ]
+}

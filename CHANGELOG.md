@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Reads Java and Kotlin apps: Spring Boot / Spring MVC (with Spring Security) and Ktor.** `xwatch check` finds the
+  routes of a Spring controller app (`@RestController` / `@Controller` with `@GetMapping`, `@PostMapping`,
+  `@RequestMapping` and class-level prefixes, in Java or Kotlin) or a Ktor app (`routing { }`, `route()`,
+  `authenticate { }`, `rateLimit { }`, `fun Route.x()` extensions), reads Spring Security's `authorizeHttpRequests` URL
+  rules and `@PreAuthorize` / `@Secured` / `@RolesAllowed`, and checks the routes the same way as JavaScript, TypeScript
+  and Python apps. Dependencies come from `pom.xml`, `build.gradle(.kts)` and Gradle version catalogs. Routes it cannot
+  read (a constant path, a method-less `@RequestMapping`, HEAD, web sockets, type-safe Ktor resources, an extension
+  nobody calls) are listed under coverage. The summary sent to the brain is unchanged (schema v1, framework `unknown`).
+
 ## 0.2.4 (17 Dec 2026)
 
 - **Reads Python apps: FastAPI, Flask, Django, DRF.** `xwatch check` now finds the routes of a Python web app on its
