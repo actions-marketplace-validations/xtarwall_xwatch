@@ -1,0 +1,147 @@
+/**
+ * C# source text for the mapper, in the same shape as the JS helper (../../source.ts), so `lineAt` and `literalAt`
+ * work unchanged. One linear pass with an explicit stack (no recursion, no parsing library):
+ *
+ *   • `code`   = the file with `//` and `/* *\/` comments blanked (same length, newlines kept);
+ *   • `masked` = `code` with every string and char body blanked to "x" (prefixes and quotes kept), so regexes over it
+ *                never match inside text: regular "…", verbatim @"…" ("" escapes), interpolated $"…{expr}…" (holes may
+ *                hold strings of their own), raw """…""" (any quote run, $$-interpolation) and 'c' chars;
+ *   • `literals` = each outermost string literal: offsets (from its first `$` / `@`), value, and `hasExpr` when it
+ *                has an interpolation hole (its value is never a plain path).
+ *
+ * Values read back from `literals` (route templates, policy names) stay in the local handle map; they never enter
+ * the summary.
+ */
+import type { Literal, Source } from "../../source.ts";
+
+interface StrCtx { kind: "str"; verbatim: boolean; raw: number; dollars: number }
+interface HoleCtx { kind: "hole"; depth: number }
+
+export function prepareCs(text: string): Source {
+  const n = text.length;
+  const code = text.split("");
+  const masked = text.split("");
+  const literals: Literal[] = [];
+  const lineStarts = [0];
+  for (let k = 0; k < n; k++) if (text[k] === "\n") lineStarts.push(k + 1);
+  const blank = (a: number, b: number, both: boolean) => {
+    for (let k = a; k < b && k < n; k++) if (text[k] !== "\n") { masked[k] = both ? " " : "x"; if (both) code[k] = " "; }
+  };
+  /** a string opener at `q` (a `"`), with its `$` / `@` prefix starting at `p`. */
+  const opener = (p: number, q: number): { ctx: StrCtx; len: number } => {
+    const pre = text.slice(p, q);
+    const dollars = (pre.match(/\$/g) ?? []).length;
+    let quotes = 0;
+    while (q + quotes < n && text[q + quotes] === '"') quotes++;
+    if (quotes >= 3) return { ctx: { kind: "str", verbatim: false, raw: quotes, dollars }, len: q - p + quotes };
+    return { ctx: { kind: "str", verbatim: pre.includes("@"), raw: 0, dollars }, len: q - p + 1 };
+  };
+  const prefixStart = (q: number) => {
+    let p = q;
+    while (p > 0 && q - p < 12 && (text[p - 1] === "$" || text[p - 1] === "@")) p--;
+    return p;
+  };
+  /** past a char literal at `i` ('a', '\n', 'A', '"'), or i + 1 when it is not one. */
+  const charEnd = (i: number) => {
+    if (text[i + 1] === "\\") { for (let k = i + 2; k < n && k < i + 12; k++) if (text[k] === "'") return k + 1; return i + 1; }
+    return text[i + 2] === "'" && text[i + 1] !== "\n" ? i + 3 : i + 1;
+  };
+
+  let i = 0;
+  while (i < n) {
+    const c = text[i];
+    if (c === "/" && text[i + 1] === "/") { let e = i; while (e < n && text[e] !== "\n") e++; blank(i, e, true); i = e; continue; }
+    if (c === "/" && text[i + 1] === "*") { const e = text.indexOf("*/", i + 2); const end = e < 0 ? n : e + 2; blank(i, end, true); i = end; continue; }
+    if (c === "'") { const e = charEnd(i); if (e > i + 1) blank(i + 1, e - 1, false); i = e; continue; }
+    if (c !== '"') { i++; continue; }
+
+    // an outermost string literal: walk it (and any strings nested in its holes) with an explicit stack
+    const start = prefixStart(i);
+    const first = opener(start, i);
+    const stack: (StrCtx | HoleCtx)[] = [first.ctx];
+    let j = start + first.len;
+    const bodyStart = j;
+    let hasExpr = false;
+    let bodyEnd = n;
+    while (j < n && stack.length) {
+      const top = stack[stack.length - 1];
+      const d = text[j];
+      if (top.kind === "str") {
+        if (top.raw) {
+          if (d === '"' && text.startsWith('"'.repeat(top.raw), j)) { stack.pop(); j += top.raw; if (!stack.length) bodyEnd = j - top.raw; continue; }
+          if (top.dollars && d === "{" && text.startsWith("{".repeat(top.dollars), j)) { stack.push({ kind: "hole", depth: 0 }); hasExpr = true; j += top.dollars; continue; }
+          j++; continue;
+        }
+        if (top.verbatim) {
+          if (d === '"') { if (text[j + 1] === '"') { j += 2; continue; } stack.pop(); if (!stack.length) bodyEnd = j; j++; continue; }
+        } else {
+          if (d === "\\") { j += 2; continue; }
+          if (d === '"') { stack.pop(); if (!stack.length) bodyEnd = j; j++; continue; }
+          if (d === "\n") { stack.pop(); if (!stack.length) bodyEnd = j; continue; } // unterminated: ends at the line
+        }
+        if (top.dollars && d === "{") { if (text[j + 1] === "{") { j += 2; continue; } stack.push({ kind: "hole", depth: 0 }); hasExpr = true; j++; continue; }
+        j++; continue;
+      }
+      // inside an interpolation hole: code, with brackets and nested strings / chars
+      if (d === "{") { top.depth++; j++; continue; }
+      if (d === "}") { if (top.depth === 0) stack.pop(); else top.depth--; j++; continue; }
+      if (d === "'") { j = charEnd(j); continue; }
+      if (d === '"') { const p = prefixStart(j); const o = opener(p, j); stack.push(o.ctx); j = p + o.len; continue; }
+      j++;
+    }
+    const end = Math.min(j, n);
+    if (stack.length) bodyEnd = end;
+    blank(bodyStart, bodyEnd, false);
+    let value = text.slice(bodyStart, bodyEnd);
+    if (first.ctx.verbatim) value = value.replace(/""/g, '"');
+    else if (!first.ctx.raw) value = value.replace(/\\(.)/g, (_m, x: string) => (x === "n" ? "\n" : x === "t" ? "\t" : x));
+    literals.push({ start, end, quote: '"', value, hasExpr });
+    i = end;
+  }
+  return { code: code.join(""), masked: masked.join(""), literals, lineStarts };
+}
+
+/** Matching brackets of masked text in one pass: pair[k] = index of the partner of the bracket at k, or -1. Linear,
+ *  so unclosed brackets in hostile input never cost more than one scan. */
+export function bracketTable(masked: string): Int32Array {
+  const pair = new Int32Array(masked.length).fill(-1);
+  const stack: number[] = [];
+  const open: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+  for (let k = 0; k < masked.length; k++) {
+    const c = masked[k];
+    if (c === "(" || c === "[" || c === "{") stack.push(k);
+    else if (c === ")" || c === "]" || c === "}") {
+      // drop unmatched openers of another kind (a stray "(" must not swallow the rest of the file)
+      let s = stack.length - 1;
+      while (s >= 0 && masked[stack[s]] !== open[c] && stack.length - s < 64) s--;
+      if (s >= 0 && masked[stack[s]] === open[c]) { const o = stack[s]; stack.length = s; pair[o] = k; pair[k] = o; }
+    }
+  }
+  return pair;
+}
+
+/** Split [open+1, close) of a bracketed span at depth-0 commas (using the bracket table). */
+export function splitTop(masked: string, pair: Int32Array, open: number): { start: number; end: number }[] | null {
+  const close = pair[open];
+  if (close < 0) return null;
+  const out: { start: number; end: number }[] = [];
+  let start = open + 1;
+  for (let k = open + 1; k < close; k++) {
+    const c = masked[k];
+    if ((c === "(" || c === "[" || c === "{") && pair[k] > k) { k = pair[k]; continue; }
+    if (c === ",") { out.push({ start, end: k }); start = k + 1; }
+  }
+  if (masked.slice(start, close).trim() !== "") out.push({ start, end: close });
+  return out;
+}
+
+/** Index of the first non-space character at or after k. */
+export function skipWs(s: string, k: number): number {
+  while (k < s.length && /\s/.test(s[k])) k++;
+  return k;
+}
+/** Index just past the last non-space character before k. */
+export function skipWsBack(s: string, k: number): number {
+  while (k > 0 && /\s/.test(s[k - 1])) k--;
+  return k;
+}

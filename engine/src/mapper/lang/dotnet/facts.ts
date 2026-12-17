@@ -1,0 +1,240 @@
+/**
+ * Per-route facts for ASP.NET Core handlers: the same enums as the JS extractor (../../facts.ts), with C# patterns.
+ * The default is "unknown"; "none" / "no" is said only when the pattern is unambiguous, because the brain's rules are
+ * judged at 0 false positives (a guessed "none" becomes a false finding downstream).
+ *
+ * Inputs are comment-free code (`*Code`, strings kept) and the same text with strings blanked (`*Masked`). Nothing
+ * matched is ever copied out.
+ */
+import type { Method, Segment, Touch, Tri, AuthKind } from "../../summary-v1.ts";
+import { TOUCHES } from "../../summary-v1.ts";
+import type { HandlerFacts } from "../../facts.ts";
+
+export interface NetHandler {
+  method: Method;
+  shape: Segment[];
+  segments: string[];
+  /** the handler: an action's attributes + signature + body, or a minimal-API lambda / method. */
+  code: string;
+  masked: string;
+  /** everything wrapped around it that may give a positive guard: controller (and base) attributes, the endpoint's
+   *  convention chain (`.RequireAuthorization()`), its route groups and their chains. */
+  wrapCode: string;
+  wrapMasked: string;
+  /** masked text that may only BLOCK a "none", never give a guard: auth-like middleware and global filters. */
+  weakMasked: string;
+  /** an app-wide sign-in requirement covers this route (a fallback policy, a global AuthorizeFilter, MapControllers()
+   *  .RequireAuthorization()). [AllowAnonymous] still opts out. */
+  globalGuard: boolean;
+  /** the base controller could not be read: its attributes may guard the route. */
+  baseUnknown: boolean;
+  /** a controller with [ApiController] (DataAnnotations on its DTOs are checked by the framework). */
+  apiController: boolean;
+  /** false when the body lives somewhere not read (a method group that could not be resolved). */
+  bodyKnown: boolean;
+  /** route parameter names (local only). */
+  params: string[];
+  /** DTO types that carry validation attributes. */
+  validated: ReadonlySet<string>;
+  /** authorization policy names whose definition requires a role / admin. */
+  adminPolicies: ReadonlySet<string>;
+}
+
+export interface NetSignals {
+  globalRateLimit: boolean;
+  rateLimitAnywhere: boolean;
+  /** minimal-API validation is switched on (`builder.Services.AddValidation()`, .NET 10). */
+  minimalValidation: boolean;
+  supabaseData: boolean;
+}
+
+const SIG = /\bEventUtility\s*\.\s*(ConstructEvent|ValidateSignature)\w*\s*\(|\bFixedTimeEquals\s*\(|\bVerify(Signature|Webhook\w*|Header)\s*\(|\bValidateSignature\s*\(|\bWebhook\s*\.\s*Verify\s*\(|\bRequestValidator\s*\(\s*[\w.]+\s*\)\s*\.\s*Validate\s*\(/;
+const ADMIN_NAMED = /\b(RequireAdmin|AdminOnly|AdminRequired|RequiresAdmin|AdminFilter|IsAdminFilter)\b/;
+const APIKEY_NAMED = /\b\w*(ApiKey|APIKey)\w*(Filter|Attribute|Auth\w*|Required|Guard)\b|\[\s*(?:[\w.]+\s*,\s*)*(ApiKey|RequireApiKey)\b/;
+const ALLOW_ANON = /\[\s*(?:[\w.]+(?:\([^\]]*\))?\s*,\s*)*AllowAnonymous\b|\.\s*AllowAnonymous\s*\(/;
+const AUTHORIZE = /\[\s*(?:[\w.]+(?:\([^\]]*\))?\s*,\s*)*Authorize\b|\.\s*RequireAuthorization\s*\(/;
+/** Anything that MAY be a sign-in check: blocks a "none". */
+const AUTHISH_WRAP = /\b\w*(Auth|auth|Login|login|Session|session|Token|token|Verify|verify|Permission|permission|Role|role|Guard|guard|Protect|protect|Admin|admin|Jwt|JWT|jwt|User|Claim|claim|Policy|policy|Bearer|ApiKey|APIKey|apiKey|Secret|secret|Signature|signature|Identity)\w*\b/;
+const AUTHISH_BODY = /(?<![.\w])User\b|\b(ClaimsPrincipal|IsInRole|IsAuthenticated|Claims|FindFirst\w*|GetUserId\w*|GetUserAsync|AuthenticateAsync|Authorization|AuthorizeAsync|IAuthorizationService|SignInManager|UserManager|Session)\b|\.\s*Headers\b|\bRequest\s*\.\s*Cookies\b|\b\w*(Verify|Validate)(Token|ApiKey|Signature|Jwt)\w*\s*\(|\b\w*(ApiKey|apiKey|Jwt|jwt|AccessToken|accessToken|BearerToken|AuthToken|authToken)\w*\b/;
+/** after an if header: the branch denies (Unauthorized, Forbid, a 401 / 403, a throw, a challenge). */
+const DENY = /\b(Unauthorized|Forbid|Challenge)\s*\(|\bResults\s*\.\s*(Unauthorized|Forbid|Challenge|StatusCode)\s*\(|\bTypedResults\s*\.\s*(Unauthorized|Forbid|Challenge)\s*\(|\bStatusCode\s*\(\s*40[13]\b|\bStatus40[13]\w*|\bthrow\b/;
+const ADMIN_ATTR = /\bIsInRole\s*\(|\bHasClaim\s*\(|\bIsAdmin\b|\bIsSuperUser\b/;
+const ADMIN_STR = /admin|owner|superuser|superadmin|staff/i;
+const SESSION_ATTR = /\bIdentity\s*\??\s*\.\s*IsAuthenticated\b/;
+
+const OWNER_KEY = "(?:UserId|OwnerId|AuthorId|CreatedBy(?:Id)?|AccountId|TenantId|OrgId|OrganizationId|WorkspaceId|CustomerId|MemberId)";
+const OWNER_MENTION = /\b(UserId|OwnerId|AuthorId|CreatedBy|CreatedById|AccountId|TenantId|OrgId|OrganizationId|WorkspaceId)\b|\bUser\s*\.\s*(FindFirst\w*|Identity|Claims|GetUserId)\b|\bHttpContext\s*\.\s*User\b|\bClaimTypes\b|\bGetUserId\w*\s*\(/;
+const DB_BY_ID = /\.\s*(Find|FindAsync|FirstOrDefault|FirstOrDefaultAsync|SingleOrDefault|SingleOrDefaultAsync|First|FirstAsync|Single|SingleAsync|Where|Remove|ExecuteDelete|ExecuteDeleteAsync|ExecuteUpdate|ExecuteUpdateAsync)\s*\(|\b(Query|QueryAsync|QueryFirst\w*|QuerySingle\w*|Execute|ExecuteAsync|ExecuteScalar\w*|FromSql\w*|ExecuteSql\w*)\s*[<(]/;
+
+const MONEY = /\bStripe\b|\bPaymentIntent\w*|\b(Charge|Refund|Subscription|Invoice|Payout|Transfer)Service\b|\b(Charge|Refund|PaymentIntent)CreateOptions\b|\bCheckout\b|\bPaddle\b/;
+const CREDITS = /\b(credits?|credit_?balance|creditBalance|balance|quota|remaining_?credits|tokens_?remaining)\b/i;
+const AI = /\bChatClient\b|\bCompleteChat\w*\s*\(|\bGetChatCompletions?\w*\s*\(|\bOpenAIClient\b|\bAnthropicClient\b|\bGetClaudeMessage\w*\s*\(|\.\s*Messages\s*\.\s*Create\w*\s*\(|\bIChatClient\b|\bInvokePrompt\w*\s*\(|\bGenerateContent\w*\s*\(|api\.openai\.com|api\.anthropic\.com/;
+const PERSONAL = /\b(Email|Emails|EmailAddress|PhoneNumber|Phone|Address|DateOfBirth|Dob|Ssn|Birthday|FullName|FirstName|LastName|Profile)\b/i;
+const PERSONAL_SEGMENT = /^(users?|accounts?|customers?|profiles?|members?|people|persons?|contacts?|patients?|employees?|clients?|students?)$/;
+const PERSONAL_MODEL = /\.\s*(Users|Accounts|Customers|Profiles|Members|People|Persons|Contacts|Patients|Employees|Students)\b|\bUserManager\b/;
+const CREDS = /\b(Password|PasswordHash|HashPassword|VerifyHashedPassword|PasswordHasher|BCrypt|Argon2|ApiKey|ApiKeys|ClientSecret|Secret|ResetToken|RefreshToken|PrivateKey)\b/i;
+const UPLOAD = /\bIFormFile\w*\b|\bRequest\s*\.\s*Form\s*\.\s*Files\b|\bMultipartReader\b|\bPutObjectAsync\s*\(|\bBlobClient\b|\bUploadAsync\s*\(/;
+
+const VALIDATES = /\bMiniValidator\s*\.\s*TryValidate\s*\(|\bModelState\s*\.\s*IsValid\b|\.\s*Validate(Async)?\s*\(|\bTryValidateModel\s*\(|\bValidator\s*\.\s*(TryValidateObject|ValidateObject)\s*\(|\bWithParameterValidation\s*\(|\bAddEndpointFilter\s*<\s*\w*Validat\w*|\bIValidator\s*</;
+const RAW_INPUT = /\b[Rr]equest\s*\.\s*(Body|Form|Query)\b|\bReadFromJsonAsync\s*<\s*(JsonElement|JsonDocument|JsonNode|JsonObject|dynamic|object|Dictionary)\b|\bJson(Document|Node)\s*\.\s*Parse\s*\(/;
+const RAW_PARAM = /\b(JsonElement|JsonDocument|JsonNode|JsonObject|dynamic|ExpandoObject|Dictionary\s*<\s*string\s*,\s*object\??\s*>)\s+\w+\s*[,)=]/;
+const RATE = /\bRequireRateLimiting\s*\(|\bEnableRateLimiting\b/;
+const IDEMP = /idempoten|\bProcessedEvents?\b|\bAlreadyProcessed\b|\bIsDuplicate\b|\bDedup\w*|ON CONFLICT/i;
+
+export const NET_RATE_ANYWHERE = /\bAddRateLimiter\s*\(|\bRequireRateLimiting\s*\(|\bEnableRateLimiting\b|\bIpRateLimit\w*|\bClientRateLimit\w*/;
+export const NET_GLOBAL_RATE = /\bGlobalLimiter\s*=|\bUseIpRateLimiting\s*\(|\bUseClientRateLimiting\s*\(/;
+
+/** DTO types with DataAnnotations: classes / records whose members or parameters carry validation attributes. */
+export function validatedTypes(masked: string): string[] {
+  const out: string[] = [];
+  for (const m of masked.matchAll(/\b(class|record|struct)\s+(\w+)/g)) {
+    const slice = masked.slice(m.index!, m.index! + 4000);
+    const open = slice.search(/[{;]/);
+    const head = open < 0 ? slice : slice.slice(0, open);
+    let body = "";
+    if (open >= 0 && slice[open] === "{") { const close = slice.indexOf("}", open); body = slice.slice(open, close < 0 ? slice.length : close); }
+    if (/\[\s*(?:\w+\s*:\s*)?(?:[\w.]+(?:\([^\]]*?\))?\s*,\s*)*(Required|StringLength|Range|EmailAddress|MaxLength|MinLength|RegularExpression|Phone|Url|CreditCard|Compare|Length|AllowedValues|DeniedValues|Base64String)\b/.test(head + body)) out.push(m[2]);
+  }
+  return out;
+}
+
+export function netHandlerFacts(h: NetHandler, sig: NetSignals): HandlerFacts {
+  const scan = h.code + "\n" + h.wrapCode;
+  const maskedScan = h.masked + "\n" + h.wrapMasked;
+  const tags = new Set(h.shape.filter((s) => s.startsWith("lit:")).map((s) => s.slice(4)));
+  const anon = ALLOW_ANON.test(maskedScan);
+  const weakBlocks = /\S/.test(h.weakMasked) && (AUTHISH_WRAP.test(h.weakMasked) || DENY.test(h.weakMasked));
+  // [AllowAnonymous] wins over [Authorize] wherever either sits: attribute-given guards count only without it
+  const attrCode = anon ? "" : h.wrapCode + "\n" + attrsOf(h.code);
+  const attrMasked = anon ? "" : h.wrapMasked + "\n" + attrsOf(h.masked);
+
+  let guard: AuthKind = "unknown";
+  if (SIG.test(h.masked)) guard = "signature";
+  else if (ADMIN_NAMED.test(attrMasked) || adminAttr(attrMasked, attrCode, h.adminPolicies)
+    || inCheck(h.masked, h.code, (m, c) => (ADMIN_ATTR.test(m) && (ADMIN_STR.test(c) || /\bIsAdmin\b/.test(m))))) guard = "admin";
+  else if (APIKEY_NAMED.test(attrMasked) || inCheck(h.masked, h.code, (m, c) => /(["'])x-api-key\1/i.test(c) || /\bapi_?key\b/i.test(m))) guard = "api_key";
+  else if (AUTHORIZE.test(attrMasked) || (!anon && h.globalGuard) || inCheck(h.masked, h.code, (m) => SESSION_ATTR.test(m))) guard = "session";
+  else if (anon && h.bodyKnown && !AUTHISH_BODY.test(h.masked) && !weakBlocks) guard = "none";
+  else if (h.bodyKnown && !h.globalGuard && !h.baseUnknown && !AUTHISH_WRAP.test(h.wrapMasked) && !AUTHISH_WRAP.test(attrsOf(h.masked))
+    && !weakBlocks && !AUTHISH_BODY.test(h.masked)) guard = "none";
+
+  const t = new Set<Touch>();
+  if (MONEY.test(h.masked) || tags.has("billing")) t.add("money");
+  if (CREDITS.test(h.masked)) t.add("credits");
+  if (AI.test(h.code)) t.add("ai_call");
+  const dbAccess = DB_BY_ID.test(h.masked);
+  const personalPath = h.segments.some((seg) => !/^[:{*]/.test(seg) && seg.toLowerCase().split(/[-_.~]+/).some((w) => PERSONAL_SEGMENT.test(w)));
+  if (PERSONAL.test(h.masked) || PERSONAL_MODEL.test(h.masked) || (dbAccess && personalPath)) t.add("personal_data");
+  if (CREDS.test(h.masked)) t.add("credentials");
+  if (guard === "admin" || tags.has("admin")) t.add("admin");
+  if (UPLOAD.test(h.masked) || tags.has("upload")) t.add("upload");
+  if (guard === "signature" || tags.has("webhook")) t.add("webhook");
+  const touches = TOUCHES.filter((x) => t.has(x));
+
+  let ownerCheck: Tri = "unknown";
+  const paramRead = h.params.some((p) => new RegExp(`\\b${p}\\b`, "i").test(bodyOf(h.masked)));
+  if (ownerScoped(h.masked, identities(h.masked))) ownerCheck = "yes";
+  else if (OWNER_MENTION.test(h.masked)) ownerCheck = "unknown";
+  else if (h.bodyKnown && paramRead && dbAccess && !(sig.supabaseData && /\.\s*From\s*</.test(h.masked))
+    && guard !== "signature" && guard !== "api_key" && guard !== "admin") ownerCheck = "no";
+
+  let validatesInput: Tri = "unknown";
+  const sigText = signatureOf(h.masked);
+  const dtoParam = [...sigText.matchAll(/\b([A-Z]\w*)\s*\??\s+\w+\s*[,)=]/g)].some((m) => h.validated.has(m[1]));
+  if (VALIDATES.test(scan) || (dtoParam && (h.apiController || sig.minimalValidation))) validatesInput = "yes";
+  else if (h.bodyKnown && (RAW_INPUT.test(h.masked) || RAW_PARAM.test(sigText))) validatesInput = "no";
+
+  let rateLimited: Tri = "unknown";
+  if (sig.globalRateLimit || RATE.test(maskedScan)) rateLimited = "yes";
+  else if (!sig.rateLimitAnywhere) rateLimited = "no";
+
+  let idempotency: Tri = "unknown";
+  if (IDEMP.test(scan)) idempotency = "yes";
+  else if (h.bodyKnown && h.method === "POST" && (t.has("money") || t.has("credits") || t.has("webhook"))) idempotency = "no";
+
+  return { guard, ownerCheck, touches, validatesInput, rateLimited, idempotency, clientOnlyCheck: "unknown" };
+}
+
+/** The leading `[...]` attribute lists of a handler (an action's or a lambda's). */
+export function attrsOf(text: string): string {
+  const out: string[] = [];
+  let k = 0;
+  for (let guardN = 0; guardN < 64; guardN++) {
+    while (k < text.length && /\s/.test(text[k])) k++;
+    if (text[k] !== "[") break;
+    let d = 0, e = k;
+    for (; e < text.length && e < k + 2000; e++) { if (text[e] === "[") d++; else if (text[e] === "]" && --d === 0) break; }
+    out.push(text.slice(k, e + 1));
+    k = e + 1;
+  }
+  return out.join("\n");
+}
+
+/** Roles = "Admin", Policy = "AdminOnly", RequireRole(...), RequireAuthorization("AdminPolicy") or a policy whose
+ *  definition requires a role. */
+function adminAttr(masked: string, code: string, adminPolicies: ReadonlySet<string>): boolean {
+  if (/\bRequireRole\s*\(/.test(masked)) return true;
+  for (const m of code.matchAll(/\b(Roles|Policy)\s*=\s*"([^"\n]{1,200})"/g)) if (m[1] === "Roles" || ADMIN_STR.test(m[2]) || adminPolicies.has(m[2])) return true;
+  for (const m of code.matchAll(/\b(?:Authorize|RequireAuthorization)\s*\(\s*"([^"\n]{1,200})"/g)) if (ADMIN_STR.test(m[1]) || adminPolicies.has(m[1])) return true;
+  return false;
+}
+
+/** The handler's parameter list: the first top-level (...) after its attributes. */
+export function signatureOf(masked: string): string {
+  const a = attrsOf(masked).length;
+  const rest = masked.slice(0, Math.min(masked.length, 4000));
+  let k = rest.indexOf("(", a > 0 ? Math.min(a, rest.length) : 0);
+  if (k < 0) return "";
+  const s = k;
+  for (let d = 0; k < rest.length; k++) {
+    if (rest[k] === "(") d++;
+    else if (rest[k] === ")" && --d === 0) return rest.slice(s, k + 1);
+  }
+  return rest.slice(s);
+}
+
+/** The text after the parameter list (the body), so a parameter's declaration is not read as its use. */
+function bodyOf(masked: string): string {
+  const s = signatureOf(masked);
+  const at = s ? masked.indexOf(s) + s.length : 0;
+  return masked.slice(at);
+}
+
+/** Signed-in identity expressions: `User`, `HttpContext.User`, ClaimsPrincipal parameters and locals read from them. */
+function identities(masked: string): string[] {
+  const ids = ["User", "HttpContext\\s*\\.\\s*User"];
+  for (const m of masked.matchAll(/\bClaimsPrincipal\s+(\w{1,64})\b/g)) ids.push(m[1]);
+  for (const m of masked.matchAll(/\b(?:var|string|int|long|Guid|string\?|int\?|Guid\?)\s+(\w{1,64})\s*=\s*([^;\n]{0,300})/g)) {
+    if (/\bUser\b|\bClaimTypes\s*\.\s*NameIdentifier\b|\bGetUserId\w*\s*\(|\bFindFirst\w*\s*\(|\bGetUserAsync\s*\(/.test(m[2])) ids.push(m[1]);
+  }
+  return [...new Set(ids)];
+}
+
+/** An owner key compared to / assigned from a signed-in identity. */
+export function ownerScoped(masked: string, ids: string[]): boolean {
+  const ID = `(?:${ids.join("|")})(?![\\w])(?:\\s*\\.\\s*(?:Id|UserId|FindFirstValue\\s*\\([^()\\n]{0,200}\\)|GetUserId\\s*\\(\\s*\\)))?`;
+  const re = new RegExp([
+    `\\.\\s*${OWNER_KEY}\\s*(?:==|!=)\\s*${ID}(?![\\w.(\\[])`,
+    `${ID}\\s*(?:==|!=)\\s*[\\w.]*\\.\\s*${OWNER_KEY}\\b`,
+    `\\b${OWNER_KEY}\\s*=(?!=)\\s*${ID}(?![\\w.(\\[])`,
+  ].join("|"));
+  return re.test(masked);
+}
+
+/**
+ * A real check in masked text: an `if (...)` whose condition `hit`s and whose branch (the next statement or block,
+ * bounded) denies. `code` is the same text with strings kept, for conditions that need a string value.
+ */
+export function inCheck(masked: string, code: string, hit: (condMasked: string, condCode: string) => boolean): boolean {
+  for (const m of masked.matchAll(/\bif\s*\(/g)) {
+    const s = m.index! + m[0].length;
+    let e = s;
+    for (let d = 1; e < masked.length && e < s + 600; e++) {
+      if (masked[e] === "(") d++;
+      else if (masked[e] === ")" && --d === 0) break;
+    }
+    if (!hit(masked.slice(s, e), code.slice(s, e))) continue;
+    if (DENY.test(masked.slice(e, e + 300))) return true;
+  }
+  return false;
+}
