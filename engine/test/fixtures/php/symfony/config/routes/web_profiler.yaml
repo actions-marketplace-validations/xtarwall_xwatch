@@ -1,0 +1,4 @@
+when@dev:
+    web_profiler_wdt: # dev-only (when@dev): not a production route, so neither mapped nor listed
+        resource: '@WebProfilerBundle/Resources/config/routing/wdt.xml'
+        prefix: /_wdt
