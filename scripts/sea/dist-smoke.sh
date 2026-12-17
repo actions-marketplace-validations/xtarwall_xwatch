@@ -10,7 +10,7 @@
 # Env:
 #   XW_NO_NODE=1        fail if `node` is on PATH (proves a binary runs without Node).
 #   XW_OUT_IN_CMD=path  where <command> sees <workdir>/out (default <workdir>/out); SARIF must sit outside the repo.
-#   XW_SKIP_CHECK=1     skip `check` (Windows today: see release-binaries.yml).
+#   XW_SKIP_CHECK=1     skip `check` (debugging only; no workflow sets it).
 #   XW_REPO_IN_CMD=path where <command> sees the fixture repo (passed as --repo; default: no --repo, uses cwd).
 # Exit 0 only if every step passed. A scan exit of 0 or 1 counts as a run (1 = a Confirmed finding); 2 fails.
 set -euo pipefail
@@ -48,6 +48,11 @@ XW_CMD=("$@")
 
 v="$( ( cd "$work/repo-js" && "${XW_CMD[@]}" --version ) )" || fail "--version exited non-zero"
 echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+' || fail "--version printed '$v'"
+# the packaged version must be this checkout's package.json version (sed, not node: the binary smoke has no node)
+want="$(sed -n 's/^  "version": *"\([^"]*\)".*/\1/p' "$here/package.json" | head -1)"
+[ -n "$want" ] || fail "could not read the version from package.json"
+got="$(printf '%s\n' "$v" | head -1 | awk '{print $1}' | tr -d '\r')"
+[ "$got" = "$want" ] || fail "--version printed '$got', package.json says '$want'"
 echo "ok: --version = $v"
 
 for r in repo-js repo-py; do

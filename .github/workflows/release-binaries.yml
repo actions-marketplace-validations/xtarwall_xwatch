@@ -3,7 +3,8 @@
 #
 #   pull_request (these paths)  build on every platform and smoke each binary with node REMOVED from PATH:
 #                               --version, check (JS + Python fixtures), scan --sarif, one MCP initialize. Nothing is published.
-#   push of a tag v*            the same, then attest and upload the files to that tag's GitHub Release.
+#   push of a tag v*            the same, then attest and upload the files to that tag's GitHub Release. An asset that
+#                               is already on the release is never replaced: the job fails instead (no --clobber).
 #   workflow_dispatch           build + smoke only. (Available once this file is on main.)
 name: Release binaries
 on:
@@ -64,11 +65,11 @@ jobs:
           home="$RUNNER_TEMP/home"; mkdir -p "$home"
           if [ "$RUNNER_OS" = "Windows" ]; then
             # Git Bash: /usr/bin is Git's own tools; keep the Windows system folders, never Node's.
-            # XW_SKIP_CHECK: `check` stops on Windows today because the install file's owner-only test reads POSIX mode
-            # bits (engine/src/brain/identity.ts), which Windows does not have; that is an engine follow-up, not packaging.
+            # XWATCH_HOME sits under the user profile, where Windows keeps files owner-only through the folder's access
+            # list (engine/src/util/private-file.ts); check runs here like everywhere else.
             export MSYS_NO_PATHCONV=0
             env -i PATH="$(dirname "$g"):/usr/bin:/c/Windows/System32:/c/Windows" SYSTEMROOT="$SYSTEMROOT" WINDIR="$WINDIR" \
-              TEMP="$TEMP" TMP="$TMP" USERPROFILE="$USERPROFILE" XW_SKIP_CHECK=1 HOME="$home" XWATCH_HOME="$(cygpath -w "$home/.xwatch")" XW_NO_NODE=1 \
+              TEMP="$TEMP" TMP="$TMP" USERPROFILE="$USERPROFILE" HOME="$home" XWATCH_HOME="$USERPROFILE\\.xwatch-smoke-$GITHUB_RUN_ID" XW_NO_NODE=1 \
               bash scripts/sea/dist-smoke.sh "$RUNNER_TEMP/smoke" "$exe"
           else
             env -i PATH="$gb:/usr/bin:/bin" HOME="$home" XWATCH_HOME="$home/.xwatch" XW_NO_NODE=1 \
@@ -111,14 +112,24 @@ jobs:
           v="$(node -p 'require("./package.json").version')"
           [ "${GITHUB_REF_NAME}" = "v$v" ] || { echo "::error::tag ${GITHUB_REF_NAME} does not match package.json $v"; exit 1; }
           cp LICENSE NOTICE dist-bin/
-          cd dist-bin && sha256sum xwatch-* > SHA256SUMS && cat SHA256SUMS
+          cd dist-bin && sha256sum xwatch-* LICENSE NOTICE > SHA256SUMS && cat SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist-bin/xwatch-*
+          # every uploaded file, SHA256SUMS included, so a swapped checksum list has provenance to fail against
+          subject-path: |
+            dist-bin/xwatch-*
+            dist-bin/SHA256SUMS
+            dist-bin/LICENSE
+            dist-bin/NOTICE
       - name: Upload to the GitHub Release of this tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null || { echo "::error::no GitHub Release for $GITHUB_REF_NAME yet; create it, then re-run this job"; exit 1; }
-          gh release upload "$GITHUB_REF_NAME" dist-bin/* --clobber --repo "$GITHUB_REPOSITORY"
+          # never replace a published file: users pin these checksums (turn on immutable releases in the repo settings)
+          have="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for f in dist-bin/*; do
+            if printf '%s\n' "$have" | grep -qxF "$(basename "$f")"; then echo "::error::$(basename "$f") is already on release $GITHUB_REF_NAME; refusing to replace it"; exit 1; fi
+          done
+          gh release upload "$GITHUB_REF_NAME" dist-bin/* --repo "$GITHUB_REPOSITORY"

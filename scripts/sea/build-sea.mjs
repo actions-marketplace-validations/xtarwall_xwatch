@@ -17,10 +17,13 @@ import { mkdirSync, writeFileSync, readFileSync, statSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { checkClientVersion } from "../build-dist.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const argOut = process.argv.indexOf("--out");
 const out = resolve(argOut > 0 ? process.argv[argOut + 1] : join(root, "build", "sea"));
+// The same release guard as npm and the image: the version must be one the brain accepts (CLIENT_VERSIONS).
+checkClientVersion(root);
 const major = Number(process.versions.node.split(".")[0]);
 if (major < 26) {
   console.error(`build-sea: Node ${process.versions.node} is too old; use Node 26 or newer (node --build-sea, ESM main)`);

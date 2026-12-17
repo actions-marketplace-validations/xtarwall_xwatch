@@ -14,8 +14,8 @@
  *     points out of the root is dropped), and capped in count and length.
  */
 import { execFile } from "node:child_process";
-import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { lstat, realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 export class RepoRefusal extends Error {
   readonly code: string;
@@ -61,6 +61,32 @@ const SAFE_GIT = [
   `--attr-source=${EMPTY_TREE}`, "--no-pager",
 ];
 
+/**
+ * Opt-in for CI containers whose user does not own the checkout (the clone was made by root, the scan runs as the
+ * image's uid 10001): XWATCH_TRUST_REPO_OWNER=1 adds `-c safe.directory=<that checkout's top>` to every git call, so
+ * git's "dubious ownership" guard is lifted for that one folder and nothing else. Command-line config is a protected
+ * scope for safe.directory; system and global config stay off. Lifting the guard does not reopen code execution:
+ * hooks and fsmonitor are off (SAFE_GIT), diffs pass --no-ext-diff --no-textconv, attributes come from the empty tree,
+ * and checkRepoConfig refuses repo config that could run a program. The top is found the way git finds it (the
+ * nearest folder with a .git entry above the realpath of `cwd`); resolveRepo then checks git agrees.
+ */
+export const TRUST_ENV = "XWATCH_TRUST_REPO_OWNER";
+export async function trustedTop(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
+  if (env[TRUST_ENV] !== "1") return null;
+  let d: string;
+  try { d = await realpath(cwd); } catch { return null; }
+  for (;;) {
+    try { await lstat(join(d, ".git")); return d; } catch { /* keep walking */ }
+    const up = dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+}
+export async function safeDirectoryArgs(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
+  const top = await trustedTop(cwd, env);
+  return top ? ["-c", `safe.directory=${top}`] : [];
+}
+
 let versionOk: Promise<void> | null = null;
 /** --attr-source needs git >= 2.40: fail closed on anything older or unparseable. */
 export function checkGitVersion(): Promise<void> {
@@ -99,7 +125,7 @@ export async function checkRepoConfig(top: string): Promise<void> {
     for (const f of ["config", "config.worktree"]) {
       let keys: string;
       try {
-        keys = await gitRaw(["config", "--no-includes", "--file", join(d, f), "--name-only", "--list"]);
+        keys = await gitRaw([...(await safeDirectoryArgs(top)), "config", "--no-includes", "--file", join(d, f), "--name-only", "--list"]);
       } catch { continue; } // file absent
       const bad = keys.split("\n").map((k) => k.trim()).filter((k) => RISKY_CONFIG.test(k));
       if (bad.length > 0) {
@@ -109,9 +135,10 @@ export async function checkRepoConfig(top: string): Promise<void> {
   }
 }
 
-export function git(cwd: string, args: string[]): Promise<string> {
+export async function git(cwd: string, args: string[]): Promise<string> {
+  const trust = await safeDirectoryArgs(cwd);
   return new Promise((resolve, reject) => {
-    execFile("git", [...SAFE_GIT, "-C", cwd, ...args], { env: gitEnv(), timeout: 15_000, maxBuffer: 8 * 1024 * 1024, encoding: "utf8" }, (err, stdout, stderr) => {
+    execFile("git", [...SAFE_GIT, ...trust, "-C", cwd, ...args], { env: gitEnv(), timeout: 15_000, maxBuffer: 8 * 1024 * 1024, encoding: "utf8" }, (err, stdout, stderr) => {
       if (err) {
         // keep the message short; git's stderr can echo repo-controlled text.
         const first = String(stderr || err.message).split("\n")[0].slice(0, 160);
@@ -171,6 +198,10 @@ export async function resolveRepo(repoPath: unknown, allowedRoots: string[] = []
     throw new RepoRefusal("not_a_repo", "repoPath is not inside a git work tree");
   }
   if (!within(top, root)) throw new RepoRefusal("not_a_repo", "repoPath is not inside its git work tree");
+  const trusted = await trustedTop(root);
+  if (trusted !== null && trusted !== top) {
+    throw new RepoRefusal("not_a_repo", `${TRUST_ENV}: the checkout git reports is not the one that was trusted; refusing`);
+  }
   // before any diff / ls-files (the calls that could reach a filter or driver).
   await checkRepoConfig(top);
   return { root, top };
