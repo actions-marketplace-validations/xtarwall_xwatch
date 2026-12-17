@@ -11,10 +11,13 @@ import { open, rename, unlink, lstat, mkdir, chmod } from "node:fs/promises";
 import { constants as FS } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, basename, join } from "node:path";
+import { assertNothingAt, type PlatformSeam } from "./private-file.ts";
 
-export async function writeFileAtomic(file: string, body: string | Uint8Array, mode: number): Promise<void> {
+export async function writeFileAtomic(file: string, body: string | Uint8Array, mode: number, seam?: PlatformSeam): Promise<void> {
   const tmp = join(dirname(file), `.${basename(file)}.${randomBytes(8).toString("hex")}.tmp`);
-  const fh = await open(tmp, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | FS.O_NOFOLLOW, mode);
+  // Windows has no O_NOFOLLOW (the constant is undefined): refuse anything already at the fresh temp name first.
+  await assertNothingAt(tmp, seam);
+  const fh = await open(tmp, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | (FS.O_NOFOLLOW ?? 0), mode);
   try {
     await fh.writeFile(body);
   } catch (e) {

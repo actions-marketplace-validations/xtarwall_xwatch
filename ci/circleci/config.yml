@@ -1,0 +1,32 @@
+# XWatch on CircleCI: scan a change. SETUP SHOWN FOR CircleCI (not yet run there). An orb may follow.
+# Runs the image from a machine executor as the machine's own user, so it owns the checkout. Pin the image by the
+# digest printed in the XWatch release notes. Exit 1 = a Confirmed finding; 2 = error.
+version: 2.1
+jobs:
+  xwatch:
+    machine:
+      image: ubuntu-2404:current
+    environment:
+      XWATCH_IMAGE: ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
+      XWATCH_BASE_BRANCH: main
+    steps:
+      - checkout
+      - run:
+          name: XWatch scan
+          command: |
+            set -euo pipefail
+            mkdir -p /tmp/xwatch
+            git fetch --quiet origin "+refs/heads/$XWATCH_BASE_BRANCH:refs/remotes/origin/$XWATCH_BASE_BRANCH"
+            [ "$(git merge-base "origin/$XWATCH_BASE_BRANCH" HEAD)" != "$(git rev-parse HEAD)" ] || { echo "origin/$XWATCH_BASE_BRANCH already contains HEAD; nothing to scan"; exit 2; }
+            docker run --rm --read-only --tmpfs /tmp --network none --user "$(id -u):$(id -g)" \
+              -v "$PWD:/repo" -v /tmp/xwatch:/out -w /repo "$XWATCH_IMAGE" \
+              scan --base "origin/$XWATCH_BASE_BRANCH" --sarif /out/xwatch.sarif --comment /out/xwatch.md --fail-on confirmed
+      - store_artifacts:
+          path: /tmp/xwatch
+workflows:
+  xwatch:
+    jobs:
+      - xwatch:
+          filters:
+            branches:
+              ignore: main   # the base branch itself has nothing to compare against (keep in step with XWATCH_BASE_BRANCH)

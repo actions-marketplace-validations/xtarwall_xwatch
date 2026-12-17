@@ -1,0 +1,19 @@
+# Only what the Dockerfile copies goes into the build context.
+*
+!package.json
+!package-lock.json
+!jsr.json
+!bin/
+!engine/src/
+!scripts/build-dist.mjs
+!scripts/gen-version.mjs
+!README.md
+!LICENSE
+!NOTICE
+!SECURITY.md
+!CONSENT.md
+!CHANGELOG.md
+**/.env
+**/.env.*
+**/*.pem
+**/*.key

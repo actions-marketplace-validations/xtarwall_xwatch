@@ -11,11 +11,11 @@
  * issued pair and `loadOrCreateInstall` stops minting locally.
  */
 import { createHash, createHmac, createPrivateKey, generateKeyPairSync, randomBytes, sign as edSign } from "node:crypto";
-import { open, lstat } from "node:fs/promises";
-import { constants as FS } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { git } from "../mcp/repo.ts";
 import { ensurePrivateDir, writeFileAtomic } from "../util/safe-write.ts";
+import { openNoFollow, privateModeProblem, type PlatformSeam } from "../util/private-file.ts";
 
 export interface InstallIdentity {
   /** = installIdFor(pub): the brain derives the same id from the public key it stores. */
@@ -81,10 +81,10 @@ export async function rootCommit(top: string): Promise<string> {
 }
 
 /** v1 files (no key pair yet) are upgraded in place: the secret is kept, so repo tags stay the same. */
-export async function readInstall(file: string): Promise<(Omit<InstallIdentity, "pub" | "key"> & Partial<InstallIdentity>) | null> {
+export async function readInstall(file: string, seam?: PlatformSeam): Promise<(Omit<InstallIdentity, "pub" | "key"> & Partial<InstallIdentity>) | null> {
   let fh;
   try {
-    fh = await open(file, FS.O_RDONLY | FS.O_NOFOLLOW);
+    fh = await openNoFollow(file, seam);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return null;
@@ -94,7 +94,8 @@ export async function readInstall(file: string): Promise<(Omit<InstallIdentity, 
   try {
     const st = await fh.stat();
     if (!st.isFile()) throw new IdentityError("install.json is not a regular file");
-    if ((st.mode & 0o077) !== 0) throw new IdentityError("install.json is readable by other users; run: chmod 600 on it");
+    const why = privateModeProblem(st.mode, file, seam);
+    if (why) throw new IdentityError(`install.json ${why}`);
     if (st.size > 4096) throw new IdentityError("install.json is malformed");
     let x: unknown;
     try { x = JSON.parse(await fh.readFile("utf8")); } catch { throw new IdentityError("install.json is malformed"); }

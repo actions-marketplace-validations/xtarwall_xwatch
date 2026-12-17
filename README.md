@@ -98,6 +98,45 @@ claude mcp add xwatch --scope user -e DH_MCP_ALLOWED_ROOTS="$HOME/code" -- npx -
 
 Every variable is in [Environment](#environment) below.
 
+## Run it anywhere (no Node needed)
+
+Starting with the next release, every version also ships in two forms that need no Node.js on the machine:
+
+- **Container image** `ghcr.io/xtarwall/xwatch:<version>` (and `:0`), for Linux x64 and arm64. It runs as a non-root
+  user, works with a read-only root file system, and needs no network for `check` or `scan`:
+
+  ```bash
+  docker run --rm --read-only --tmpfs /tmp --network none --user "$(id -u):$(id -g)" -v "$PWD:/repo" ghcr.io/xtarwall/xwatch:0 check
+  ```
+
+  The user inside the container must own the folder you mount (XWatch runs git with no global git config), hence
+  `--user "$(id -u):$(id -g)"`. Where a CI cannot do that (its clone belongs to another user), `XWATCH_TRUST_REPO_OWNER=1`
+  trusts that one checkout instead; the [`ci/`](ci/) setups show both. For a coding agent on a machine without Node, the MCP server runs the same way:
+
+  ```bash
+  docker run -i --rm --user "$(id -u):$(id -g)" -v "$HOME/code:$HOME/code" -e DH_MCP_ALLOWED_ROOTS="$HOME/code" ghcr.io/xtarwall/xwatch:0 mcp
+  ```
+
+- **One executable file** per platform on each [GitHub Release](https://github.com/xtarwall/xwatch/releases):
+  `xwatch-linux-x64`, `xwatch-linux-arm64`, `xwatch-darwin-arm64`, `xwatch-darwin-x64`, `xwatch-windows-x64.exe`,
+  with `SHA256SUMS`. git 2.40 or newer is still needed for `scan`. Verify a file before you run it
+  (`gh attestation verify <file> --repo xtarwall/xwatch`, or `sha256sum -c SHA256SUMS --ignore-missing`). The macOS
+  files are signed ad hoc, not notarized: a copy downloaded through a browser is held back by Gatekeeper, so download
+  with `curl -LO`, or, after verifying, run `xattr -d com.apple.quarantine xwatch-darwin-*` once. The Windows `.exe` is
+  not Authenticode-signed, so SmartScreen asks once before its first run. On Windows the files XWatch keeps are private
+  through your user profile's permissions, and XWatch warns when `XWATCH_HOME` points outside the profile.
+  `DH_CANDIDATES` (the expert path) needs the npm package or the image: a single executable cannot load a module from disk.
+
+Both carry a GitHub build provenance attestation: `gh attestation verify <file> --repo xtarwall/xwatch` (for the image,
+`oci://ghcr.io/xtarwall/xwatch:<version>@sha256:<digest>`). Every code change in this repository builds both and runs them on
+test apps (`check`, `scan` and an MCP handshake), the binaries with Node removed from the path. A release pushes the
+image only after the exact bytes it pushes have passed the same tests.
+
+**Other CI systems.** [`ci/`](ci/) has ready-to-copy setups that run the image, pinned by digest, for GitLab CI,
+Bitbucket Pipelines, Azure Pipelines, AWS CodeBuild, Google Cloud Build, Jenkins and CircleCI. They are setups shown
+for those systems, checked against each one's published schema where one exists; the GitHub Action below is the one that runs on every
+pull request here.
+
 ## How XWatch works
 
 XWatch has two parts. The client in this repository is open source; its brain is a free Xtarwall service.
@@ -302,7 +341,7 @@ the vendor-neutral key.
 
 | Variable | Meaning |
 |---|---|
-| `DH_CANDIDATES` | Absolute path to a module that `export default`s your candidate list (needs `DH_TARGET`). For the shape, see [the test fixture](https://github.com/xtarwall/xwatch/blob/main/engine/test/mcp-candidates.fixture.ts). Expert path. Without it, `xwatch check` maps the app itself (zero-config) and a change scan lists the changed files. |
+| `DH_CANDIDATES` | Absolute path to a module that `export default`s your candidate list (needs `DH_TARGET`). For the shape, see [the test fixture](https://github.com/xtarwall/xwatch/blob/main/engine/test/mcp-candidates.fixture.ts). Expert path; not in the single executable files (use the npm package or the image). Without it, `xwatch check` maps the app itself (zero-config) and a change scan lists the changed files. |
 | `DH_TARGET` | The scope target your grants name. Shown only as a sha256 prefix. |
 | `DH_GRANTS` | Absolute path to a JSON array of `{orgId, target, tier, expiresAt}` scope grants. |
 | `DH_MCP_ACTIVE_CONSENT` | Set to the exact `DH_TARGET` to allow active tests on it. |
@@ -312,6 +351,7 @@ the vendor-neutral key.
 | `DH_MCP_LEDGER_DIR` | Absolute directory (outside the repo) to also write each run's sealed chain. |
 | `DH_MCP_ALLOWED_ROOTS` | `:`-separated absolute folders that may be scanned. |
 | `XWATCH_NO_TIPS` | Set to `1` to hide the closing "When you need more" block of the check report (CLI and MCP). |
+| `XWATCH_TRUST_REPO_OWNER` | Set to `1` in a CI container whose user does not own the checkout: git's "dubious ownership" guard is lifted for that one checkout (`-c safe.directory=<its top>`); hooks, fsmonitor, external diff and filter drivers stay off. Leave it unset everywhere else. |
 
 A `.ts` module in `DH_CANDIDATES` is loaded by your own Node, so it needs a Node that strips types for files outside
 `node_modules` (22.18+ or 23.6+ by default); a `.js` or `.mjs` module works everywhere.

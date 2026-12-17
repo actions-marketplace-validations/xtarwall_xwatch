@@ -1,0 +1,34 @@
+# XWatch on AWS CodeBuild (also usable as a CodePipeline test action). SETUP SHOWN FOR AWS CodeBuild (not yet run there).
+# Project environment: custom image ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
+# (pin the digest printed in the XWatch release notes; for a private copy, mirror it into Amazon ECR).
+# For pull-request webhook builds from GitHub, GitHub Enterprise or Bitbucket (they set CODEBUILD_WEBHOOK_BASE_REF).
+# Exit 1 = a Confirmed finding; 2 = error.
+#
+# Who runs what: only the base-branch fetch runs as root (pre_build); the scan runs as the image's non-root user
+# (xwatch, uid 10001) and trusts this one checkout (XWATCH_TRUST_REPO_OWNER=1: hooks, fsmonitor, external diff and
+# filter drivers stay off).
+# Credentials: git-credential-helper is "no", so CodeBuild's source credentials are not handed to the build. Turn it on
+# only for a private source, and only where builds of pull requests from forks are off. Give the project's service role
+# no secrets and only what this build needs: pull the image, write its logs and the artifacts bucket.
+version: 0.2
+run-as: xwatch
+env:
+  git-credential-helper: no
+  variables:
+    XWATCH_TRUST_REPO_OWNER: "1"
+phases:
+  pre_build:
+    run-as: root
+    commands:
+      - 'if [ -f "$(git rev-parse --git-dir)/shallow" ]; then git fetch --quiet --unshallow origin; fi'
+      - 'test -n "$CODEBUILD_WEBHOOK_BASE_REF" || { echo "not a pull request build (CODEBUILD_WEBHOOK_BASE_REF is unset)"; exit 2; }'
+      - 'git fetch --quiet origin "+$CODEBUILD_WEBHOOK_BASE_REF:refs/remotes/origin/xwatch-base"'
+      - '[ "$(git merge-base origin/xwatch-base HEAD)" != "$(git rev-parse HEAD)" ] || { echo "the base already contains HEAD; nothing to scan"; exit 2; }'
+  build:
+    commands:
+      - xwatch --version
+      - mkdir -p /tmp/xwatch-out && xwatch scan --base origin/xwatch-base --sarif /tmp/xwatch-out/xwatch.sarif --comment /tmp/xwatch-out/xwatch.md --fail-on confirmed
+artifacts:
+  base-directory: /tmp/xwatch-out
+  files:
+    - "**/*"

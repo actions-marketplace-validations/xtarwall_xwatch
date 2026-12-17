@@ -1,0 +1,27 @@
+# XWatch on Azure Pipelines: scan each pull request's change. SETUP SHOWN FOR Azure Pipelines (not yet run there).
+# Runs the image from a script step on a Microsoft-hosted Ubuntu agent (Docker is preinstalled), as the agent's own
+# user so it owns the checkout. Pin the image by the digest printed in the XWatch release notes.
+# Exit 1 = a Confirmed finding; 2 = error.
+trigger: none
+pr:
+  branches:
+    include: ["*"]
+pool:
+  vmImage: ubuntu-latest
+variables:
+  XWATCH_IMAGE: ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
+steps:
+  - checkout: self
+    fetchDepth: "0"
+  - script: |
+      set -uo pipefail
+      out="$(Agent.TempDirectory)/xwatch"; mkdir -p "$out"
+      base="origin/${SYSTEM_PULLREQUEST_TARGETBRANCH#refs/heads/}"
+      [ "$(git merge-base "$base" HEAD)" != "$(git rev-parse HEAD)" ] || { echo "$base already contains HEAD; nothing to scan"; exit 2; }
+      docker run --rm --read-only --tmpfs /tmp --network none --user "$(id -u):$(id -g)" \
+        -v "$(Build.SourcesDirectory):/repo" -v "$out:/out" -w /repo "$(XWATCH_IMAGE)" \
+        scan --base "$base" --sarif /out/xwatch.sarif --comment /out/xwatch.md --fail-on confirmed
+    displayName: XWatch scan
+  - publish: $(Agent.TempDirectory)/xwatch
+    artifact: xwatch
+    condition: always()
