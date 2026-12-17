@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.5 (17 December 2026)
+
 - **Reads Java and Kotlin apps: Spring Boot / Spring MVC (with Spring Security) and Ktor.** `xwatch check` finds the
   routes of a Spring controller app (`@RestController` / `@Controller` with `@GetMapping`, `@PostMapping`,
   `@RequestMapping` and class-level prefixes, in Java or Kotlin) or a Ktor app (`routing { }`, `route()`,
@@ -59,8 +61,8 @@
 - **Reads infrastructure as code** (Terraform, CloudFormation and SAM, CDK output, ARM, Bicep, Kubernetes, Helm values) and shows every local finding with its fix in `xwatch check`, `xwatch scan` (SARIF `note`, "detected, not proven"; `--only-proven` keeps the strict mode) and `--json`. Nothing about infrastructure is sent: the brain summary is unchanged (schema v1). New dependency: `yaml` 2.8.4 (zero dependencies, pinned).
 - **Reads infrastructure as code** (Terraform, CloudFormation and SAM, CDK output, ARM, Bicep, Kubernetes, Helm values) and shows every local finding with its fix in `xwatch check`, `xwatch scan` (terminal and `--json`; SARIF stays proven-only unless you pass `--include-detected` / Action input `include-detected: "true"`, which writes them as `note`, "detected, not proven"; `--only-proven` leaves them out everywhere). The GitHub Action now installs its pinned dependencies with `npm ci --omit=dev --ignore-scripts`. Nothing about infrastructure is sent: the brain summary is unchanged (schema v1). New dependency: `yaml` 2.8.4 (zero dependencies, pinned).
 - **Runs without Node.** A container image (`ghcr.io/xtarwall/xwatch`, non-root, read-only-root friendly) and one
-  executable file per platform (Linux, macOS, Windows), both with build provenance attestations, are built from the next
-  release on. The image is pushed only after the exact pushed bytes pass the smoke tests; released files and image
+  executable file per platform (Linux, macOS, Windows), both with build provenance attestations, are built from 0.2.5
+  on. The image is pushed only after the exact pushed bytes pass the smoke tests; released files and image
   versions are never replaced. `ci/` has setups for GitLab CI, Bitbucket Pipelines, Azure Pipelines, AWS CodeBuild, Google Cloud Build,
   Jenkins and CircleCI (setup shown for; not yet run in those systems). They run the scan as a non-root user.
 - **`xwatch check` works on Windows.** The owner-only test on `install.json` and `consent.json` no longer reads Unix
@@ -68,6 +70,8 @@
   outside the profile, and a link is refused with an explicit check (Windows has no O_NOFOLLOW).
 - **`XWATCH_TRUST_REPO_OWNER=1`** (opt-in) lets a CI container whose user does not own the checkout scan it, by trusting
   that one checkout (`-c safe.directory`), with hooks, fsmonitor, external diff and filter drivers still off.
+- Wire version `0.2.5`; the build refuses a version the brain's list lacks, so the free brain must accept `0.2.5`
+  before this version is published. The brain summary is otherwise unchanged (schema v1). Also on JSR.
 
 ## 0.2.4 (17 Dec 2026)
 
