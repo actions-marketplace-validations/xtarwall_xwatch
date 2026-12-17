@@ -5,8 +5,15 @@
  * standard GitHub code scanning, Azure DevOps and most dashboards ingest, and
  * every SARIF `result` they show becomes an ALERT. So the "no exploit, no alert"
  * rule has to hold here too: ONLY Confirmed findings — the ones with an executed,
- * digest-verified proof — become SARIF results. Suspected / No-issue / Not-assessed
+ * digest-verified proof — become `error` results. Suspected / No-issue / Not-assessed
  * are never emitted as results; a reader is never shown an alert we can't prove.
+ *
+ * The one exception, opt-in by the caller (PLAN 2.4; `xwatch scan --include-detected`,
+ * off by default, so the default SARIF stays proven-only): settings detected on the machine
+ * (infrastructure as code, `opts.detected`) are written at the LOWEST level, `note`,
+ * each message opening "Detected, not proven", with no security-severity, so they
+ * never read as a proven alert, and the run's `discipline` property then says
+ * "detected-notes-included".
  *
  * Each result carries the proof digest as a partialFingerprint, so the same
  * confirmed exploit dedupes across runs instead of re-alerting. Pure function,
@@ -42,6 +49,36 @@ export interface SarifOptions {
    *  category (e.g. `xtarwall/<candidateId>/`, built by `sarifCategory`). A changing or shared category
    *  makes alerts never resolve, or wrongly marks un-reassessed ones "fixed". */
   category?: string;
+  /** local, unproven findings to write as `note` results (engine/src/iac toDetectedNotes). */
+  detected?: readonly DetectedNoteIn[];
+}
+
+/** structurally the same as engine/src/iac DetectedNote (kept here so the report module imports nothing from iac). */
+export interface DetectedNoteIn { ruleId: string; title: string; cwe: string; fix: string[]; uri: string; startLine: number; resource: string; detail?: string }
+
+function detectedRules(notes: readonly DetectedNoteIn[]): Json[] {
+  const byId = new Map<string, DetectedNoteIn>();
+  for (const n of notes) if (!byId.has(n.ruleId)) byId.set(n.ruleId, n);
+  return [...byId.values()].map((n) => ({
+    id: n.ruleId,
+    name: n.ruleId.replace(/[^A-Za-z0-9]+/g, ""),
+    shortDescription: { text: `${n.title} (detected, not proven)` },
+    fullDescription: { text: `${n.title} Detected by reading files on the machine; nothing was attacked or proven.` },
+    help: { text: `Fix: ${n.fix.join(" ")}` },
+    defaultConfiguration: { level: "note" },
+    properties: { tags: ["security", "detected-not-proven", "infrastructure-as-code", n.cwe] },
+  }));
+}
+
+function detectedResult(n: DetectedNoteIn): Json {
+  return {
+    ruleId: n.ruleId,
+    level: "note",
+    message: { text: `Detected, not proven: ${n.title}${n.detail ? ` (${n.detail})` : ""} Resource: ${n.resource}. Fix: ${n.fix.join(" ")}` },
+    locations: [{ physicalLocation: { artifactLocation: { uri: n.uri }, region: { startLine: Math.max(1, n.startLine) } }, logicalLocations: [{ name: n.resource, kind: "resource" }] }],
+    partialFingerprints: { xwDetectedId: createHash("sha256").update(`${n.ruleId}\n${n.uri}\n${n.resource}\n${n.detail ?? ""}`).digest("hex") },
+    properties: { proven: false, detection: "local", cwe: n.cwe },
+  };
 }
 
 type Json = Record<string, unknown>;
@@ -151,18 +188,20 @@ export function toSarif(findings: readonly Finding[], opts: SarifOptions = {}): 
             name: "XWatch",
             informationUri: opts.informationUri ?? "https://github.com/xtarwall/xwatch",
             version: opts.toolVersion ?? PACKAGE_VERSION,
-            rules: buildRules(confirmed),
+            rules: [...buildRules(confirmed), ...detectedRules(opts.detected ?? [])],
           },
         },
         // stable per-category identity so GitHub resolves fixed alerts and never
         // overwrites another category's analysis (see SarifOptions.category).
         ...(opts.category ? { automationDetails: { id: opts.category } } : {}),
-        results: confirmed.map((f) => buildResult(f, opts)),
-        // every result we emit is proof-backed; record that as a run property.
+        results: [...confirmed.map((f) => buildResult(f, opts)), ...(opts.detected ?? []).map(detectedResult)],
+        // every error result we emit is proof-backed; record that as a run property, and say so when the caller
+        // opted in to detected notes (they are `note` level, never proven).
         properties: {
-          discipline: "no-exploit-no-alert",
+          discipline: opts.detected && opts.detected.length ? "no-exploit-no-alert; detected-notes-included" : "no-exploit-no-alert",
           confirmed: confirmed.length,
           assessed: findings.length,
+          ...(opts.detected && opts.detected.length ? { detectedNotProven: opts.detected.length } : {}),
         },
       },
     ],

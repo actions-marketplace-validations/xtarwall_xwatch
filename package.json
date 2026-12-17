@@ -50,7 +50,8 @@
     "test": "node --experimental-strip-types --test engine/test/*.test.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "yaml": "2.8.4"
   },
   "devDependencies": {
     "ajv": "8.17.1"

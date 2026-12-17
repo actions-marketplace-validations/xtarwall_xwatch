@@ -1,0 +1,16 @@
+{
+  "Resources": {
+    "DbCluster": { "Type": "AWS::RDS::DBCluster", "Properties": { "Engine": "aurora-postgresql" } },
+    "AdminRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "Policies": [{ "PolicyName": "all", "PolicyDocument": { "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*" }] } }]
+      }
+    },
+    "OpenIngress": { "Type": "AWS::EC2::SecurityGroupIngress", "Properties": { "IpProtocol": "-1", "CidrIp": "0.0.0.0/0" } },
+    "Task": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Properties": { "ContainerDefinitions": [{ "Name": "app", "Environment": [{ "Name": "ADMIN_PASSWORD", "Value": "Canary-Adm1n-Pass" }] }] }
+    }
+  }
+}

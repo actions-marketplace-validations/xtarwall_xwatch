@@ -129,6 +129,53 @@ Ask your coding agent to "add XDefend to this app" (the `xtarwall_add_xdefend` t
 
 XDefend guards JavaScript servers: it has ready-made middleware for Express-style servers (Express, Connect, `node:http`) and a fetch handler for Cloudflare Workers, and any other framework calls the guard's public `decide()` from a hook or middleware (the steps do this for Fastify and Hono on those runtimes). Next.js is not a documented XDefend runtime: the steps say so, use its middleware (`proxy.ts` from Next.js 16) and list what that setup misses. For a framework XWatch does not recognise, it says so instead of guessing.
 
+## Infrastructure as code (read on your machine, shown in full)
+
+`xwatch check` and `xwatch scan` also read the infrastructure files in your repository and show every finding with
+its fix, free. Nothing about your infrastructure is sent anywhere: the summary sent to the free brain is exactly the
+same with or without these files.
+
+**What is read:** Terraform (`.tf`), CloudFormation (YAML / JSON, SAM included), CDK output (`cdk.out/*.template.json`),
+ARM JSON, Bicep, Kubernetes manifests and Helm `values.yaml`. Folders named `test`, `tests`, `fixtures`, `testdata`,
+`node_modules`, `vendor`, `.terraform` and `.github` are skipped.
+
+**What is found.** Each kind below has a planted fixture and a safe twin in the tests for every format it applies to (Terraform on AWS, Google Cloud and Azure; CloudFormation; CDK output; ARM; Bicep; Kubernetes; Helm values). Some resource types in the examples are checked by the same code but not yet planted in a fixture of their own: EFS, Redshift and ElastiCache encryption, `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule`, Cloud Functions, App Service settings, classic Front Door and CloudFormation API Gateway stages.
+
+| Finding | Examples of what triggers it |
+|---|---|
+| Public storage | S3 public ACL, a bucket policy open to `*`, the public access block turned off; GCS `allUsers` / `allAuthenticatedUsers`; Azure blob public access, public containers |
+| Unencrypted data | RDS instance or cluster without storage encryption, EBS / EFS / Redshift / ElastiCache encryption turned off, Azure SQL transparent data encryption off |
+| Admin or database port open to the internet | `0.0.0.0/0`, `::/0`, `*` or `Internet` on SSH, RDP, WinRM, VNC, MySQL, Postgres, SQL Server, Oracle, MongoDB, Redis, Elasticsearch and similar ports (security groups, GCP firewalls, Cloud SQL authorised networks, Azure NSGs) |
+| `*` on `*` permissions | AWS IAM policies (inline, managed, policy documents), Azure role definitions with `actions: ["*"]` |
+| Public entry with no WAF | internet-facing AWS application load balancers and API Gateway stages with no WAF association, Azure Application Gateway without WAF, Front Door with no security policy, GCP external backend services without a Cloud Armor policy |
+| Plain secrets in environment settings | Lambda, ECS, Cloud Run, Cloud Functions, App Service / Function apps, Container Apps, Kubernetes and Helm env values that look like a secret (by shape: provider key formats, or a literal under a name such as `*_PASSWORD` / `*_TOKEN` / `*_SECRET`). The value is never printed: the report says only where it is |
+| Kubernetes | privileged containers, `hostPath` volumes, containers that may run as root, namespaces with workloads and no NetworkPolicy, Ingress without TLS |
+
+**Detected, not proven.** These come from reading files, so they are never Confirmed: the terminal marks them
+`[detected]`, SARIF writes them at the `note` level with the message "Detected, not proven" (never warning or error),
+and they never change `scan`'s exit code. **SARIF stays proven-only by default** ("no exploit, no alert"): every
+SARIF result becomes a code-scanning alert, so the detected notes go into SARIF only when you opt in with
+`xwatch scan --include-detected` (GitHub Action input `include-detected: "true"`, default `"false"`); that run is then
+labelled `detected-notes-included`. Without the opt-in they are still shown in full in the terminal, `--json` and
+`xwatch check`. `xwatch scan --only-proven` leaves them out everywhere (SARIF, `--json` and the terminal) and wins over
+`--include-detected`. In CI the terminal prints counts per finding and the fix (no file names); file and line are in
+`--json`, `xwatch check` and, when opted in, `--sarif`. The GitHub Action installs XWatch's own pinned dependencies
+(`npm ci --omit=dev --ignore-scripts`, lockfile integrity checked), so every format is read there too; the YAML reader
+is loaded only from XWatch's own folder, never from a `node_modules` higher up on the runner.
+
+**Paths:** `.tf` and `.bicep` files are read first, then JSON / YAML whose head looks like infrastructure (other JSON
+and YAML never count against the caps). `test/` and `tests/` folders are read (`environments/test` is real
+infrastructure); fixture, generated and build-output folders (`fixtures`, `__fixtures__`, `__tests__`, `testdata`,
+`dist`, `build`, `coverage`) are skipped and listed as not read, one line per folder. Every cap (files, listing,
+size, findings) is listed, never silent.
+
+**Listed as not understood, never guessed:** Helm `templates/` (not rendered), Pulumi programs (`Pulumi.yaml` is noted;
+the program code is read by the language packs, not as infrastructure), Terraform JSON (`.tf.json`), module calls
+(Terraform and Bicep modules are not followed), expressions and references (variables, functions, `!Ref`, ARM
+`[parameters()]`) which are never evaluated, and files too large, too deep or unparsable. A missing WAF or
+NetworkPolicy is only reported when nothing that could hold it was left unread. Not yet read: Google Cloud IAM
+wildcards (Google Cloud has no `*` permission), CloudFront, Pulumi YAML resources.
+
 ## What it doesn't cover yet
 
 XWatch is not the full engine: no hosted checks on every push, no live protection, and its findings output is redacted (no proof-of-concept, only a digest prefix). The harness behind the numbers above and the ledger verifier are not public yet. None of those results come from a customer's app. [All stated gaps](https://xtarwall.com/#not-yet).
