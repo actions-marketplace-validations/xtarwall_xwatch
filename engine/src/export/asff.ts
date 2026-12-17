@@ -23,7 +23,12 @@ export interface AsffOptions {
 
 export const ASFF_BATCH = 100;
 const LABEL: Record<Sev, string> = { critical: "CRITICAL", high: "HIGH", medium: "MEDIUM", low: "LOW", info: "INFORMATIONAL" };
-const cut = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n - 1) + "…");
+/** Cut to at most n characters by CODE POINT (never half of a surrogate pair, which is not valid UTF-8 text and can
+ *  make BatchImportFindings refuse the finding). */
+export const cut = (s: string, n: number): string => {
+  const cps = [...s];
+  return cps.length <= n ? s : cps.slice(0, n - 1).join("") + "…";
+};
 
 export function asffProductArn(o: Pick<AsffOptions, "partition" | "region" | "account" | "productArn">): string {
   return o.productArn ?? `arn:${o.partition}:securityhub:${o.region}:${o.account}:product/${o.account}/default`;

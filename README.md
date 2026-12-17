@@ -292,13 +292,17 @@ xwatch check --format sarif,asff,ocsf,scc,sentinel --out "$RUNNER_TEMP/xwatch" \
 |---|---|---|
 | `sarif` | `xwatch.sarif` (SARIF 2.1.0) | GitHub code scanning and other tools that read SARIF |
 | `asff` | `xwatch-asff-001.json`, `-002.json`, … (≤100 findings each) | AWS Security Hub (`BatchImportFindings`) |
-| `ocsf` | `xwatch.ocsf.json` (OCSF 1.10.0 Detection Finding, class 2004) | Amazon Security Lake and other OCSF tools |
+| `ocsf` | `xwatch.ocsf.json` (OCSF 1.10.0 Detection Finding, class 2004, a JSON array) | OCSF tools (Amazon Security Lake takes OCSF as Parquet: convert first) |
 | `scc` | `xwatch.scc.json` (one `findings.patch` body per finding) | Google Security Command Center |
-| `sentinel` | `xwatch.sentinel.json` (rows for the Logs Ingestion API) | Microsoft Sentinel / Azure Monitor Log Analytics |
+| `sentinel` | `xwatch-sentinel-001.json`, `-002.json`, … (rows for the Logs Ingestion API, each file under its 1 MB limit) | Microsoft Sentinel / Azure Monitor Log Analytics |
 
 What goes in: exactly what the terminal shows for that run, nothing hidden and nothing more. For `check`, every
 finding with its fix steps, file and line; for `scan`, the Confirmed findings (the terminal shows the others as counts).
-No file contents, code, secrets, proof-of-concept or captured evidence go into any export.
+No file contents, code, secrets, proof-of-concept or captured evidence go into any export. Exports also carry, as
+labels, where each result came from (`origin`: local check, offline public check or brain), the repo id below and, for
+proven results, the proof's sha256 digest. Routes listed as "Not assessed" are not exported. `scan --sarif` and
+`scan --format sarif` write the same code-scanning run, so use one (`--format sarif` supersedes `--sarif`); giving both is
+refused.
 
 How sure each result is, in every format:
 
@@ -310,10 +314,22 @@ How sure each result is, in every format:
 
 Each finding has a stable id built from the repo, the rule and where it is (not the line number or the wording), so a
 re-import updates the same finding instead of adding a copy. The repo part comes from `--repo-id` (or
-`XWATCH_REPO_ID`), else the CI's repository name, else the repo's first commit; set `--repo-id` in a shallow clone.
+`XWATCH_REPO_ID`), else the CI's repository name **only when the scanned folder is the CI's own checkout** (on Azure
+Pipelines with the organisation and project too), else the repo's first commit. Set `--repo-id` in a shallow clone,
+and when one workflow scans several checkouts. Two findings with the same rule at the same file and route are numbered
+in line order, so adding a third one above them moves the numbers (no copies appear; an alert's history can move to its
+neighbour).
+
+**Fixed results are not closed yet.** XWatch keeps no state between runs: a finding that is gone is simply not written
+again. GitHub code scanning closes it by itself; AWS Security Hub and Google SCC keep it `ACTIVE` until you archive it
+there (planned: remember the previous ids in `--out` and write `ARCHIVED` / `INACTIVE` for the ones that vanished).
+For the same reason `CreatedAt` (ASFF) and `eventTime` (SCC) are the time of this run, not the first time it was seen.
+`--out` must be yours and not writable by other users (an existing shared directory such as `/tmp/x` with mode 0777 is
+refused, so nobody else can add a file the upload loop would send; Windows has no such check).
 `--out` must be outside the scanned repo, like `--sarif`. Cloud ids are never guessed: ASFF needs `--asff-account` and
-`--asff-region` (or `XWATCH_ASFF_ACCOUNT` and `XWATCH_ASFF_REGION` / `AWS_REGION`; `--asff-partition` for `aws-cn` and
-`aws-us-gov`; `--asff-product-arn` for your own product ARN), SCC needs `--scc-source` (or `XWATCH_SCC_SOURCE`;
+`--asff-region` (or `XWATCH_ASFF_ACCOUNT` and `XWATCH_ASFF_REGION` / `AWS_REGION`; the partition follows the region,
+`aws-cn`, `aws-us-gov` and `aws-eusc` included, and a `--asff-partition` that does not match it is refused;
+`--asff-product-arn` for your own product ARN, in the same partition and region), SCC needs `--scc-source` (or `XWATCH_SCC_SOURCE`;
 `--scc-resource` to attach findings to one resource).
 
 The uploads below are **setup shown for** each cloud, not tested by us (we have no accounts there yet):
@@ -329,9 +345,10 @@ jq -c '.[]' "$OUT/xwatch.scc.json" | while read -r f; do
     -d "$(jq -c .finding <<<"$f")"; done
 
 # Microsoft Sentinel / Log Analytics (a DCR with stream Custom-XWatchFindings; columns below)
-az rest --method post --resource https://monitor.azure.com --headers Content-Type=application/json \
-  --url "$DCE_URL/dataCollectionRules/$DCR_IMMUTABLE_ID/streams/Custom-XWatchFindings?api-version=2023-01-01" \
-  --body "@$OUT/xwatch.sentinel.json"
+for f in "$OUT"/xwatch-sentinel-*.json; do [ -e "$f" ] || continue
+  az rest --method post --resource https://monitor.azure.com --headers Content-Type=application/json \
+    --url "$DCE_URL/dataCollectionRules/$DCR_IMMUTABLE_ID/streams/Custom-XWatchFindings?api-version=2023-01-01" \
+    --body "@$f"; done
 
 # GitHub code scanning: upload xwatch.sarif with github/codeql-action/upload-sarif (see GitHub Action below)
 ```

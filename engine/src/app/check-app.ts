@@ -265,6 +265,13 @@ export const PLAIN: Escapers = { text: plainSafe, code: plainSafe };
 
 const NA_SHOWN = 50;
 
+/** THE findings the terminal shows for this run. renderReport and every export (`xwatch check --format`) read this
+ *  one function, so a future trim of the free terminal can never silently leave the exports wider (his 17 Dec 2026
+ *  pick: an export carries exactly what the terminal shows; the free-tier line is his call). */
+export function shownFindings(r: Pick<AppCheckResult, "findings">): readonly ReportFinding[] {
+  return r.findings;
+}
+
 export function renderReport(r: AppCheckResult, esc: Escapers = PLAIN): string {
   const L: string[] = ["XWatch: checking your app (no attacks are run)", ""];
   const p = r.picture;
@@ -281,11 +288,12 @@ export function renderReport(r: AppCheckResult, esc: Escapers = PLAIN): string {
     else if (r.offlineWhy === "consent" && r.consent === "off") L.push("   Why offline: the free Xtarwall brain is off on this machine (`xwatch brain allow` turns it on).");
   }
   L.push("");
-  const n = (s: Severity) => r.findings.filter((f) => f.sev === s).length;
+  const shown = shownFindings(r);
+  const n = (s: Severity) => shown.filter((f) => f.sev === s).length;
   const counts = SEV_ORDER.filter((s) => n(s) > 0).map((s) => `${n(s)} ${s}`).join(", ");
-  L.push(`3. Suspected weak spots: ${r.findings.length}${counts ? `  (${counts})` : ""}`);
-  if (r.findings.length === 0) L.push("   None found by these checks. That is not proof there are none (see what was not assessed).");
-  for (const f of r.findings) {
+  L.push(`3. Suspected weak spots: ${shown.length}${counts ? `  (${counts})` : ""}`);
+  if (shown.length === 0) L.push("   None found by these checks. That is not proof there are none (see what was not assessed).");
+  for (const f of shown) {
     L.push(`   [${f.sev}]  ${esc.code(`${f.method} ${f.path}`)}   ${esc.code(`${f.file}:${f.line}`)}`);
     L.push(`           ${esc.text(f.title)} (${f.cwe})`);
     L.push("           Fix:");

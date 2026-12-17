@@ -77,6 +77,9 @@ export function parseScanArgs(argv: readonly string[], cwd: string, env: { [k: s
   const path = (k: string) => { const v = seen.get(k) as string | undefined; return v === undefined ? undefined : resolve(cwd, v); };
   let exp: ExportArgs | undefined;
   try { exp = exportArgsFrom(seen, cwd, env); } catch (e) { if (e instanceof ExportArgsError) throw new ScanUsageError(e.message); throw e; }
+  // both would be tool XWatch, category xwatch/: GitHub refuses two such runs in one upload, and in two uploads one
+  // replaces the other. Pick one (--format sarif supersedes --sarif).
+  if (exp?.formats.includes("sarif") && seen.has("--sarif")) throw new ScanUsageError("--sarif and --format sarif write the same code-scanning run: use one (--format sarif supersedes --sarif)");
   return {
     ...(exp ? { export: exp } : {}),
     repo: path("--repo") ?? resolve(cwd),

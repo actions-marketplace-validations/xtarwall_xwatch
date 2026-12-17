@@ -2,7 +2,8 @@
  * The export flags shared by `xwatch scan` and `xwatch check`, checked before anything is mapped, scanned or sent:
  *
  *   --format <sarif|asff|ocsf|scc|sentinel>[,…]  --out <dir>  [--only-proven]  [--repo-id <id>]
- *   ASFF:  --asff-account <12 digits> --asff-region <region> [--asff-partition aws|aws-cn|aws-us-gov] [--asff-product-arn <arn>]
+ *   ASFF:  --asff-account <12 digits> --asff-region <region> [--asff-partition aws|aws-cn|aws-us-gov|aws-eusc] [--asff-product-arn <arn>]
+ *          (the partition defaults to the one the region belongs to, and a mismatch is refused)
  *          (or XWATCH_ASFF_ACCOUNT, XWATCH_ASFF_REGION / AWS_REGION / AWS_DEFAULT_REGION, XWATCH_ASFF_PARTITION)
  *   SCC:   --scc-source organizations/<o>/sources/<s> [--scc-resource <full resource name>]  (or XWATCH_SCC_SOURCE)
  *
@@ -31,9 +32,18 @@ export interface ExportArgs {
   scc?: { source: string; resource?: string };
 }
 
-const PARTITIONS = new Set(["aws", "aws-cn", "aws-us-gov"]);
-const REGION_RE = /^[a-z]{2}(-gov|-iso[a-z]?)?-[a-z]+-\d{1,2}$/;
-const ARN_RE = /^arn:aws(-cn|-us-gov)?:securityhub:[a-z0-9-]+:\d{12}:product\/[A-Za-z0-9_./-]{1,200}$/;
+const PARTITIONS = new Set(["aws", "aws-cn", "aws-us-gov", "aws-eusc"]);
+const REGION_RE = /^(?:[a-z]{2}(?:-gov|-iso[a-z]?)?|eusc-[a-z]{2})-[a-z]+-\d{1,2}$/;
+const ARN_RE = /^arn:(aws(?:-cn|-us-gov|-eusc)?):securityhub:([a-z0-9-]+):\d{12}:product\/[A-Za-z0-9_./-]{1,200}$/;
+
+/** The partition a region belongs to; undefined for partitions XWatch does not write for (the ISO ones). */
+export function partitionOf(region: string): string | undefined {
+  if (/-iso[a-z]?-/.test(region)) return undefined;
+  if (region.startsWith("cn-")) return "aws-cn";
+  if (region.startsWith("us-gov-")) return "aws-us-gov";
+  if (region.startsWith("eusc-")) return "aws-eusc";
+  return "aws";
+}
 const REPO_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:@/+-]{0,199}$/;
 
 type Seen = ReadonlyMap<string, string | true>;
@@ -60,12 +70,19 @@ export function exportArgsFrom(seen: Seen, cwd: string, env: Env): ExportArgs | 
   if (formats.includes("asff")) {
     const account = v("--asff-account") ?? env.XWATCH_ASFF_ACCOUNT;
     const region = v("--asff-region") ?? env.XWATCH_ASFF_REGION ?? env.AWS_REGION ?? env.AWS_DEFAULT_REGION;
-    const partition = v("--asff-partition") ?? env.XWATCH_ASFF_PARTITION ?? "aws";
     const productArn = v("--asff-product-arn") ?? env.XWATCH_ASFF_PRODUCT_ARN;
     if (!account || !/^\d{12}$/.test(account)) throw new ExportArgsError("asff needs your 12-digit AWS account id: --asff-account or XWATCH_ASFF_ACCOUNT (never guessed)");
     if (!region || !REGION_RE.test(region)) throw new ExportArgsError("asff needs the Security Hub region: --asff-region, XWATCH_ASFF_REGION or AWS_REGION (never guessed)");
-    if (!PARTITIONS.has(partition)) throw new ExportArgsError("--asff-partition must be aws, aws-cn or aws-us-gov");
-    if (productArn !== undefined && !ARN_RE.test(productArn)) throw new ExportArgsError("--asff-product-arn is not a Security Hub product ARN");
+    const regionPartition = partitionOf(region);
+    if (!regionPartition) throw new ExportArgsError("asff: the AWS ISO partitions are not supported");
+    const partition = v("--asff-partition") ?? env.XWATCH_ASFF_PARTITION ?? regionPartition;
+    if (!PARTITIONS.has(partition)) throw new ExportArgsError("--asff-partition must be aws, aws-cn, aws-us-gov or aws-eusc");
+    if (partition !== regionPartition) throw new ExportArgsError(`--asff-partition ${partition} does not match region ${region} (it is in ${regionPartition})`);
+    if (productArn !== undefined) {
+      const m = ARN_RE.exec(productArn);
+      if (!m) throw new ExportArgsError("--asff-product-arn is not a Security Hub product ARN");
+      if (m[1] !== partition || m[2] !== region) throw new ExportArgsError(`--asff-product-arn must be in partition ${partition} and region ${region} (Security Hub imports into that region only)`);
+    }
     r.asff = { account, region, partition, ...(productArn ? { productArn } : {}) };
   } else if (seen.has("--asff-account") || seen.has("--asff-region") || seen.has("--asff-partition") || seen.has("--asff-product-arn")) {
     throw new ExportArgsError("the --asff-* flags need --format asff");

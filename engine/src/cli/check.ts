@@ -19,7 +19,7 @@ import { resolve } from "node:path";
 import { RepoRefusal, resolveRepo, within } from "../mcp/repo.ts";
 import { buildSummary, type AppMapper } from "../brain/payload.ts";
 import { createAppMapper } from "../mapper/adapter.ts";
-import { runAppCheck, renderReport, PLAIN, type AppCheckDeps } from "../app/check-app.ts";
+import { runAppCheck, renderReport, shownFindings, PLAIN, type AppCheckDeps } from "../app/check-app.ts";
 import type { BrainEndpoint, FetchLike } from "../brain/client.ts";
 import { loadOrCreateInstall, repoTagFor, rootCommit } from "../brain/identity.ts";
 import { xwatchHome, assertOutsideRepos } from "../brain/sent-log.ts";
@@ -113,7 +113,7 @@ export async function runCheck(argv: readonly string[], env: { [k: string]: stri
       io.stdout(renderReport(r, PLAIN));
       if (args.export) {
         const repoId = await exportRepoId(args.export, repo.top, env, (l) => io.stderr(`xwatch check: note: ${l}\n`));
-        const written = await writeExports(fromCheck(r.findings, { repoId }), args.export, { repoTop: repo.top, repoId, toolVersion: PACKAGE_VERSION, sarifCategory: "xwatch-check/", now: seams.now ? new Date(seams.now()) : undefined });
+        const written = await writeExports(fromCheck(shownFindings(r), { repoId }), args.export, { repoTop: repo.top, repoId, toolVersion: PACKAGE_VERSION, sarifCategory: "xwatch-check/", now: seams.now ? new Date(seams.now()) : undefined });
         io.stderr(`xwatch check: wrote ${written.length} export file(s): ${written.join(", ") || "none (no findings for ASFF)"}\n`);
       }
       return 0;

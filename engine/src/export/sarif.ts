@@ -19,9 +19,17 @@ export interface ExportSarifOptions {
   category?: string;
 }
 
+/** Rule ids are limited to [A-Za-z0-9_.-] (anything else becomes "_"), so a proven rule id never holds a "/" and can
+ *  never equal an unproven `<rule>/detected` id: the two namespaces stay apart by construction. */
+const ruleSafe = (s: string) => s.replace(/[^A-Za-z0-9_.-]/g, "_") || "_";
+
 export function sarifRuleId(f: ExportFinding): string {
-  return f.proven ? f.ruleId : `${f.ruleId}/detected`;
+  return f.proven ? ruleSafe(f.ruleId) : `${ruleSafe(f.ruleId)}/detected`;
 }
+
+/** A repo-relative path as a SARIF artifact URI: each segment percent-encoded (RFC 3986), so "#", "%", spaces and
+ *  Next.js "[id]" segments are read as the file name, never as a fragment or an escape. */
+export const sarifUri = (path: string): string => path.split("/").map(encodeURIComponent).join("/");
 
 function rule(f: ExportFinding): Json {
   const id = sarifRuleId(f);
@@ -47,7 +55,7 @@ function rule(f: ExportFinding): Json {
 
 function location(f: ExportFinding): Json {
   const l = f.location;
-  const uri = l.file ?? `xwatch/${l.resource ?? "app"}`;
+  const uri = l.file ? sarifUri(l.file) : `xwatch/${encodeURIComponent(l.resource ?? "app")}`;
   const logical = [l.method, l.route].filter(Boolean).join(" ") || l.resource;
   return {
     physicalLocation: { artifactLocation: { uri }, ...(l.line ? { region: { startLine: l.line } } : {}) },

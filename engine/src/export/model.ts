@@ -90,13 +90,41 @@ const SEVS: readonly Sev[] = ["critical", "high", "medium", "low", "info"];
 const t = (s: string | undefined): string => plainSafe(s ?? "");
 const hex = (s: string) => createHash("sha256").update(s).digest("hex");
 
-/** Map a confirmed finding's CVSS-ish severity text to a bucket; no usable text = high (as the SARIF export: 8.0). */
+/** The 0-10 score in a severity text, if any. A CVSS vector ("CVSS:3.1/AV:N/…") is removed first, so its version
+ *  number is never read as the score. */
+export function severityScore(text: string | undefined): number | undefined {
+  const s = String(text ?? "").replace(/CVSS:\d+(?:\.\d+)?(?:\/[A-Za-z]+:[A-Za-z]+)*/gi, " ");
+  for (const m of s.matchAll(/(?<![\w.])(\d{1,2}(?:\.\d+)?)(?![\w.])/g)) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n >= 0 && n <= 10) return n;
+  }
+  return undefined;
+}
+
+const SEV_WORDS: readonly [RegExp, Sev][] = [
+  [/\bcritical\b/, "critical"], [/\bhigh\b/, "high"], [/\b(medium|moderate)\b/, "medium"], [/\blow\b/, "low"],
+  [/\b(info|informational|none)\b/, "info"],
+];
+const bucket = (n: number): Sev => (n >= 9 ? "critical" : n >= 7 ? "high" : n >= 4 ? "medium" : n > 0 ? "low" : "info");
+const BUCKET_SCORE: Record<Sev, string> = { critical: "9.5", high: "8.0", medium: "5.5", low: "2.0", info: "0.0" };
+
+/** Map a confirmed finding's severity text to a bucket: a severity word first (Informational, None, Moderate
+ *  included), else a 0-10 score anywhere in the text, else high (as the SARIF export: 8.0). */
 export function provenSeverity(f: Pick<Confirmed, "severity">): Sev {
   const s = (f.severity ?? "").toLowerCase();
-  for (const w of SEVS) if (new RegExp(`\\b${w}\\b`).test(s)) return w;
-  const n = Number(securitySeverity(f as Confirmed));
-  if (!Number.isFinite(n)) return "high";
-  return n >= 9 ? "critical" : n >= 7 ? "high" : n >= 4 ? "medium" : n > 0 ? "low" : "info";
+  for (const [re, w] of SEV_WORDS) if (re.test(s)) return w;
+  const n = severityScore(f.severity);
+  return n === undefined ? "high" : bucket(n);
+}
+
+/** The GitHub `security-severity` score, always in step with provenSeverity: the text's own score when it has one
+ *  that falls in the same bucket, else the bucket's score. "8.0" for no usable text, as `scan --sarif` writes. */
+export function provenScore(f: Pick<Confirmed, "severity">): string {
+  const sev = provenSeverity(f);
+  const n = severityScore(f.severity);
+  if (n === undefined || bucket(n) !== sev) return BUCKET_SCORE[sev];
+  const legacy = securitySeverity(f as Confirmed); // the text `scan --sarif` writes, kept when it is the same number
+  return Number(legacy) === n ? legacy : n.toFixed(1);
 }
 
 function cleanLoc(l: ExportLocation): ExportLocation {
@@ -128,7 +156,7 @@ export function fromScan(findings: readonly Finding[], ctx: ExportContext, locat
       fix: f.suggestedPatch ? [t(f.suggestedPatch)] : [],
       level: sev,
       checkSeverity: sev,
-      securitySeverity: securitySeverity(f),
+      securitySeverity: provenScore(f),
       ...(f.moneyDataImpact ? { impact: t(f.moneyDataImpact) } : {}),
       proofDigest: t(f.proof.digest),
       location: loc,
@@ -169,7 +197,9 @@ export function fromLocal(findings: readonly LocalFinding[], ctx: ExportContext)
 }
 
 /** Two findings at the same place with the same rule (e.g. two lines of one handler) get an ordinal, in line order,
- *  so they stay two records. Deterministic for the same input set regardless of input order. */
+ *  so they stay two records. Deterministic for the same input set regardless of input order. Known trade-off (review
+ *  XW-OUT #13, FOLLOW-UP): a new twin added ABOVE the others shifts the ordinals, so record #0 takes the old #1's
+ *  content. No stable, wording-free discriminator exists without line numbers, which would duplicate on every edit. */
 function dedupeIds(list: ExportFinding[]): ExportFinding[] {
   const sorted = [...list].sort((a, b) => a.id.localeCompare(b.id) || (a.location.line ?? 0) - (b.location.line ?? 0) || a.title.localeCompare(b.title));
   const seen = new Map<string, number>();
