@@ -86,7 +86,12 @@ export function parseScanArgs(argv: readonly string[], cwd: string, env: { [k: s
   }
   const path = (k: string) => { const v = seen.get(k) as string | undefined; return v === undefined ? undefined : resolve(cwd, v); };
   let exp: ExportArgs | undefined;
-  try { exp = exportArgsFrom(seen, cwd, env); } catch (e) { if (e instanceof ExportArgsError) throw new ScanUsageError(e.message); throw e; }
+  // --only-proven is shared with the IaC strict mode, so on its own it does not ask for an export; any other
+  // export flag does, and exportArgsFrom then also reads --only-proven as the export's strict mode.
+  const asksExport = [...EXPORT_VALUE_FLAGS, ...EXPORT_BOOL_FLAGS.filter((f) => f !== "--only-proven")].some((k) => seen.has(k));
+  if (asksExport) {
+    try { exp = exportArgsFrom(seen, cwd, env); } catch (e) { if (e instanceof ExportArgsError) throw new ScanUsageError(e.message); throw e; }
+  }
   // both would be tool XWatch, category xwatch/: GitHub refuses two such runs in one upload, and in two uploads one
   // replaces the other. Pick one (--format sarif supersedes --sarif).
   if (exp?.formats.includes("sarif") && seen.has("--sarif")) throw new ScanUsageError("--sarif and --format sarif write the same code-scanning run: use one (--format sarif supersedes --sarif)");
