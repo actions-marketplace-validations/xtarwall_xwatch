@@ -18,7 +18,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Install check-jsonschema (pinned with every dependency, by hash)
-        run: python3 -m pip install --user --disable-pip-version-check --require-hashes --only-binary=:all: -r .github/ci-templates-requirements.txt
+        run: |
+          python3 -m pip install --user --disable-pip-version-check --require-hashes --only-binary=:all: -r .github/ci-templates-requirements.txt
       - name: Every YAML template parses
         run: |
           set -euo pipefail
