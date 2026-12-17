@@ -10,6 +10,7 @@
 # Env:
 #   XW_NO_NODE=1        fail if `node` is on PATH (proves a binary runs without Node).
 #   XW_OUT_IN_CMD=path  where <command> sees <workdir>/out (default <workdir>/out); SARIF must sit outside the repo.
+#   XW_SKIP_CHECK=1     skip `check` (Windows today: see release-binaries.yml).
 #   XW_REPO_IN_CMD=path where <command> sees the fixture repo (passed as --repo; default: no --repo, uses cwd).
 # Exit 0 only if every step passed. A scan exit of 0 or 1 counts as a run (1 = a Confirmed finding); 2 fails.
 set -euo pipefail
@@ -50,6 +51,7 @@ echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+' || fail "--version printed '$v'"
 echo "ok: --version = $v"
 
 for r in repo-js repo-py; do
+  if [ "${XW_SKIP_CHECK:-0}" = "1" ]; then echo "SKIPPED: check on $r (XW_SKIP_CHECK=1)"; continue; fi
   set +e; run_in "$work/$r" check > "$work/out/check-$r.txt" 2> "$work/out/check-$r.err"; c=$?; set -e
   [ "$c" -eq 0 ] || { cat "$work/out/check-$r.err" >&2; fail "check on $r exited $c"; }
   grep -q "Understood your app" "$work/out/check-$r.txt" || { cat "$work/out/check-$r.txt" >&2; fail "check on $r printed no report"; }

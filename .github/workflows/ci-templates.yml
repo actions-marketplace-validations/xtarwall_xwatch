@@ -34,7 +34,7 @@ jobs:
           check-jsonschema --help | sed -n '/builtin-schema/,/^  --/p' | head -40
           check-jsonschema --builtin-schema vendor.gitlab-ci ci/gitlab/.gitlab-ci.yml
           check-jsonschema --builtin-schema vendor.bitbucket-pipelines ci/bitbucket/bitbucket-pipelines.yml
-          check-jsonschema --builtin-schema vendor.azure-pipelines ci/azure-pipelines/azure-pipelines.yml
+          check-jsonschema --regex-variant nonunicode --builtin-schema vendor.azure-pipelines ci/azure-pipelines/azure-pipelines.yml
           check-jsonschema --builtin-schema vendor.circle-ci ci/circleci/config.yml
           check-jsonschema --builtin-schema vendor.cloudbuild ci/cloudbuild/cloudbuild.yaml
       - name: Every template pins the image by digest and says "setup shown for"

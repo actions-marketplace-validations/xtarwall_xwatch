@@ -70,7 +70,7 @@ jobs:
           if docker run --rm --entrypoint sh xwatch:smoke -c 'command -v npm || command -v npx || command -v yarn'; then echo "::error::a package manager is left in the image"; exit 1; fi
           docker run --rm --entrypoint sh xwatch:smoke -c 'git --version; node --version; ls /opt/xwatch; ls /opt/xwatch/node_modules | head -50'
           # no secrets or dev dependencies: no key files, no .env, no esbuild (the only dev dependency)
-          if docker run --rm --entrypoint sh xwatch:smoke -c 'find / -xdev \( -name "*.pem" -o -name "*.key" -o -name ".env" -o -name ".env.*" -o -path "*/node_modules/esbuild" \) -not -path "/etc/ssl/*" -not -path "/usr/share/ca-certificates/*" -not -path "/proc/*" 2>/dev/null | grep .'; then echo "::error::secret-looking or dev files in the image"; exit 1; fi
+          if docker run --rm --entrypoint sh xwatch:smoke -c 'find / -xdev \( -name "*.pem" -o -name "*.key" -o -name ".env" -o -name ".env.*" -o -path "*/node_modules/esbuild" \) -not -path "/etc/ssl/*" -not -path "/usr/lib/ssl/*" -not -path "/usr/share/ca-certificates/*" -not -path "/proc/*" 2>/dev/null | grep .'; then echo "::error::secret-looking or dev files in the image"; exit 1; fi
           docker image ls xwatch:smoke
       - name: Smoke as the checkout owner (read-only root, no network, no capabilities)
         run: |
