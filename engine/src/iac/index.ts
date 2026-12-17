@@ -21,7 +21,8 @@ import { parseBicep } from "./bicep.ts";
 import { parseHcl } from "./hcl.ts";
 import { checkTfDir, collectTf, type TfDir } from "./terraform.ts";
 import { checkHelmValues, checkK8sDoc, looksLikeK8s, newNamespaces } from "./k8s.ts";
-import { readYaml, YamlUnreadable } from "./yaml.ts";
+import { loadYamlLib, readYaml, YamlUnreadable } from "./yaml.ts";
+export { loadYamlLib } from "./yaml.ts";
 import { Budget, BudgetExceeded, DepthExceeded, MAX_DEPTH, RULES, bracketDepthOver, fromJson, type IacCoverage, type IacFinding, type IacFormat } from "./model.ts";
 
 export { RULES } from "./model.ts";
@@ -50,6 +51,7 @@ export const IAC_REASONS: Record<string, string> = {
   yaml_unparsed: "the YAML could not be parsed", json_unparsed: "the JSON could not be parsed", hcl_unparsed: "the Terraform could not be parsed",
   bicep_unparsed: "the Bicep could not be parsed", too_deep: "nested deeper than the reader goes", too_many_documents: "too many YAML documents in one file",
   too_complex: "too large or complex to read within the work budget",
+  yaml_reader_unavailable: "the YAML reader is not installed here (run XWatch from npm or after npm ci to read YAML)",
   helm_template_not_rendered: "Helm templates are not rendered (values.yaml is read)",
   pulumi_program_not_read: "Pulumi resources are built by program code; that code is read by the language packs, not as infrastructure",
   terraform_json_not_read: "Terraform JSON syntax (.tf.json) is not read yet",
@@ -68,6 +70,7 @@ export function isIacCandidate(p: string): boolean {
 
 /** Read the repo's IaC files and check them. Never throws for file content; repo refusals come from the caller. */
 export async function scanIac(repo: ResolvedRepo): Promise<IacReport> {
+  await loadYamlLib();
   const out = await git(repo.top, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
   const listed = out.split("\0").filter((s) => s !== "").slice(0, MAX_IAC_LISTED);
   const rootRel = repo.root === repo.top ? "" : repo.root.slice(repo.top.length + 1) + "/";
@@ -124,7 +127,7 @@ function sniff(path: string, text: string, chartDirs: Set<string>): IacFormat | 
   return null;
 }
 
-/** Pure core: check already-read files (tests call this directly). */
+/** Pure core: check already-read files (tests call this directly, after `await loadYamlLib()`). */
 export function scanIacFiles(files: { path: string; text: string }[], skipped: IacCoverage[] = []): IacReport {
   const findings: IacFinding[] = [];
   const notUnderstood: IacCoverage[] = [...skipped];

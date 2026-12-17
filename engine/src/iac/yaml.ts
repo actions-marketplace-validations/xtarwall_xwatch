@@ -3,20 +3,30 @@
  * keys off, small alias cap, YAML 1.2 core schema; the AST is walked directly (never toJS), so a tagged node (`!Ref`,
  * `!GetAtt`, `!Sub` ...) or an alias becomes `unknown` and aliases are never expanded. Document count and depth capped.
  */
-import { parseAllDocuments, LineCounter, isMap, isSeq, isScalar, isAlias, isPair } from "yaml";
+import type * as YamlLib from "yaml";
+
+/** The `yaml` package is loaded on first use, not at import time: the GitHub Action runs XWatch from source with no
+ *  install, so without it the YAML formats are listed as not understood instead of failing the whole run. */
+let lib: typeof YamlLib | null | undefined;
+export async function loadYamlLib(): Promise<boolean> {
+  if (lib === undefined) lib = await import("yaml").catch(() => null);
+  return lib !== null;
+}
 import { Budget, DepthExceeded, MAX_DEPTH, bracketDepthOver, type Value } from "./model.ts";
 
 export const MAX_YAML_DOCS = 200;
 
 export class YamlUnreadable extends Error {
-  readonly reason: "yaml_unparsed" | "too_many_documents" | "too_deep";
-  constructor(reason: "yaml_unparsed" | "too_many_documents" | "too_deep") { super(reason); this.reason = reason; }
+  readonly reason: "yaml_unparsed" | "too_many_documents" | "too_deep" | "yaml_reader_unavailable";
+  constructor(reason: "yaml_unparsed" | "too_many_documents" | "too_deep" | "yaml_reader_unavailable") { super(reason); this.reason = reason; }
 }
 
 const STD_TAG = /^tag:yaml\.org,2002:(str|int|float|bool|null|map|seq)$/;
 
 /** Parse every document; returns one Value per document (null contents skipped). */
 export function readYaml(text: string, budget: Budget): Value[] {
+  if (!lib) throw new YamlUnreadable("yaml_reader_unavailable");
+  const { parseAllDocuments, LineCounter } = lib;
   if (bracketDepthOver(text, MAX_DEPTH)) throw new YamlUnreadable("too_deep");
   // a cheap document-count pre-check (the separator at a line start), before the parser does any work
   let seps = 0;
@@ -41,12 +51,13 @@ export function readYaml(text: string, budget: Budget): Value[] {
   return out;
 }
 
-function lineAt(node: unknown, lc: LineCounter): number {
+function lineAt(node: unknown, lc: YamlLib.LineCounter): number {
   const r = (node as { range?: [number, number, number] }).range;
   return r ? lc.linePos(r[0]).line : 0;
 }
 
-function toValue(node: unknown, lc: LineCounter, budget: Budget, depth: number): Value {
+function toValue(node: unknown, lc: YamlLib.LineCounter, budget: Budget, depth: number): Value {
+  const { isMap, isSeq, isScalar, isAlias, isPair } = lib!;
   budget.spend();
   if (depth > MAX_DEPTH) throw new DepthExceeded("depth");
   const line = lineAt(node, lc);

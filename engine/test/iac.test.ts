@@ -4,19 +4,21 @@
  * values are never echoed (canary); the brain payload is byte-identical with and without IaC files (leak test);
  * every reader stays linear on hostile input (timing) and turns an unreadable file into coverage, never a throw.
  */
-import { test, after } from "node:test";
+import { test, after, before } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { scanIacFiles, toDetectedNotes, findingText, isIacCandidate } from "../src/iac/index.ts";
+import { scanIacFiles, toDetectedNotes, findingText, isIacCandidate, loadYamlLib } from "../src/iac/index.ts";
 import { secretShaped } from "../src/iac/model.ts";
 import { runCheck } from "../src/cli/check.ts";
 import { runScan } from "../src/cli/scan.ts";
 import { runAppCheck, renderReport, PLAIN } from "../src/app/check-app.ts";
 import { toSarifString } from "../src/report/sarif.ts";
+
+before(async () => { assert.equal(await loadYamlLib(), true); });
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIX = join(HERE, "fixtures", "iac");
