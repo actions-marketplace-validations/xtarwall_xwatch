@@ -1,0 +1,21 @@
+# XWatch on AWS CodeBuild (also usable as a CodePipeline test action). SETUP SHOWN FOR AWS CodeBuild (not yet run there).
+# Project environment: custom image ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
+# (pin the digest printed in the XWatch release notes; for a private copy, mirror it into Amazon ECR).
+# Webhook builds from GitHub, GitHub Enterprise or Bitbucket pull requests set CODEBUILD_WEBHOOK_BASE_REF.
+# Exit 1 = a Confirmed finding; 2 = error.
+version: 0.2
+run-as: root   # the build user must own the source (XWatch runs git with no global config)
+env:
+  git-credential-helper: yes
+phases:
+  build:
+    commands:
+      - xwatch --version
+      - BASE="${CODEBUILD_WEBHOOK_BASE_REF:-refs/heads/main}"; git fetch origin "$BASE" && xwatch scan --base FETCH_HEAD --sarif /tmp/xwatch.sarif --comment /tmp/xwatch.md --fail-on confirmed
+  post_build:
+    commands:
+      - mkdir -p /tmp/xwatch-out && cp /tmp/xwatch.sarif /tmp/xwatch.md /tmp/xwatch-out/ || true
+artifacts:
+  base-directory: /tmp/xwatch-out
+  files:
+    - "**/*"

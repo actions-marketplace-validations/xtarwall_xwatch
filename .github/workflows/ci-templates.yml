@@ -1,0 +1,47 @@
+# Checks the CI templates in ci/ offline: every YAML file parses, and each one is validated against that CI's own
+# published schema where check-jsonschema vendors one. No template runs here (that is what "setup shown for" means).
+name: CI templates
+on:
+  pull_request:
+    paths:
+      - ci/**
+      - .github/workflows/ci-templates.yml
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install check-jsonschema (pinned)
+        run: python3 -m pip install --user --disable-pip-version-check "check-jsonschema==0.39.0"
+      - name: Every YAML template parses
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, sys, yaml
+          files = sorted(glob.glob("ci/**/*.yml", recursive=True) + glob.glob("ci/**/*.yaml", recursive=True) + glob.glob("ci/**/.gitlab-ci.yml", recursive=True))
+          assert files, "no templates"
+          for f in sorted(set(files)):
+              yaml.safe_load(open(f)); print("parses:", f)
+          PY
+      - name: Validate against each CI's schema (vendored, offline)
+        run: |
+          set -euo pipefail
+          check-jsonschema --help | sed -n '/builtin-schema/,/^  --/p' | head -40
+          check-jsonschema --builtin-schema vendor.gitlab-ci ci/gitlab/.gitlab-ci.yml
+          check-jsonschema --builtin-schema vendor.bitbucket-pipelines ci/bitbucket/bitbucket-pipelines.yml
+          check-jsonschema --builtin-schema vendor.azure-pipelines ci/azure-pipelines/azure-pipelines.yml
+          check-jsonschema --builtin-schema vendor.circle-ci ci/circleci/config.yml
+          check-jsonschema --builtin-schema vendor.cloudbuild ci/cloudbuild/cloudbuild.yaml
+      - name: Every template pins the image by digest and says "setup shown for"
+        run: |
+          set -euo pipefail
+          for f in ci/gitlab/.gitlab-ci.yml ci/bitbucket/bitbucket-pipelines.yml ci/azure-pipelines/azure-pipelines.yml ci/codebuild/buildspec.yml ci/cloudbuild/cloudbuild.yaml ci/jenkins/Jenkinsfile ci/circleci/config.yml; do
+            grep -q 'ghcr.io/xtarwall/xwatch:0@sha256:' "$f" || { echo "::error file=$f::image not pinned by digest"; exit 1; }
+            grep -qi 'SETUP SHOWN FOR' "$f" || { echo "::error file=$f::missing the 'setup shown for' label"; exit 1; }
+            echo "ok: $f"
+          done

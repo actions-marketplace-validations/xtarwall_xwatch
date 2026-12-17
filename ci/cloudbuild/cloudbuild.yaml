@@ -1,0 +1,20 @@
+# XWatch on Google Cloud Build: scan a pull request's change. SETUP SHOWN FOR Google Cloud Build (not yet run there).
+# Use with a GitHub pull-request trigger (it sets $_BASE_BRANCH). Pin the image by the digest printed in the XWatch
+# release notes. Exit 1 = a Confirmed finding; 2 = error.
+steps:
+  # The image runs as uid 10001 and XWatch runs git with no global config, so that user must own the checkout.
+  - id: fetch-base
+    name: gcr.io/cloud-builders/git
+    args: ["fetch", "--unshallow", "origin", "$_BASE_BRANCH"]
+    allowFailure: true
+  - id: chown
+    name: gcr.io/cloud-builders/git
+    entrypoint: chown
+    args: ["-R", "10001:10001", "/workspace"]
+  - id: xwatch
+    name: ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
+    args: ["scan", "--base", "origin/$_BASE_BRANCH", "--sarif", "/tmp/xwatch.sarif", "--fail-on", "confirmed"]
+substitutions:
+  _BASE_BRANCH: main
+options:
+  logging: CLOUD_LOGGING_ONLY

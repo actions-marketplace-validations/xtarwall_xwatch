@@ -1,0 +1,21 @@
+# XWatch on Bitbucket Pipelines: scan each pull request's change. SETUP SHOWN FOR Bitbucket Pipelines (not yet run there).
+# Pin the image by the digest printed in the XWatch release notes. Exit 1 = a Confirmed finding; 2 = error.
+pipelines:
+  pull-requests:
+    "**":
+      - step:
+          name: XWatch
+          image:
+            name: ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
+            run-as-user: 0   # the step user must own the clone (XWatch runs git with no global config)
+          clone:
+            depth: full
+          script:
+            - xwatch --version
+            - git fetch origin "$BITBUCKET_PR_DESTINATION_BRANCH"
+            - xwatch scan --base "origin/$BITBUCKET_PR_DESTINATION_BRANCH" --sarif /tmp/xwatch.sarif --comment /tmp/xwatch.md --fail-on confirmed
+          after-script:
+            - cp /tmp/xwatch.sarif /tmp/xwatch.md . || true
+          artifacts:
+            - xwatch.sarif
+            - xwatch.md

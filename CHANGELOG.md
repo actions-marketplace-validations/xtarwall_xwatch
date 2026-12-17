@@ -58,6 +58,10 @@
   only. See "Any other model provider" in the README.
 - **Reads infrastructure as code** (Terraform, CloudFormation and SAM, CDK output, ARM, Bicep, Kubernetes, Helm values) and shows every local finding with its fix in `xwatch check`, `xwatch scan` (SARIF `note`, "detected, not proven"; `--only-proven` keeps the strict mode) and `--json`. Nothing about infrastructure is sent: the brain summary is unchanged (schema v1). New dependency: `yaml` 2.8.4 (zero dependencies, pinned).
 - **Reads infrastructure as code** (Terraform, CloudFormation and SAM, CDK output, ARM, Bicep, Kubernetes, Helm values) and shows every local finding with its fix in `xwatch check`, `xwatch scan` (terminal and `--json`; SARIF stays proven-only unless you pass `--include-detected` / Action input `include-detected: "true"`, which writes them as `note`, "detected, not proven"; `--only-proven` leaves them out everywhere). The GitHub Action now installs its pinned dependencies with `npm ci --omit=dev --ignore-scripts`. Nothing about infrastructure is sent: the brain summary is unchanged (schema v1). New dependency: `yaml` 2.8.4 (zero dependencies, pinned).
+- **Runs without Node.** A container image (`ghcr.io/xtarwall/xwatch`, non-root, read-only-root friendly) and one
+  executable file per platform (Linux, macOS, Windows), both with build provenance attestations, are built from the next
+  release on. `ci/` has setups for GitLab CI, Bitbucket Pipelines, Azure Pipelines, AWS CodeBuild, Google Cloud Build,
+  Jenkins and CircleCI (setup shown for; not yet run in those systems).
 
 ## 0.2.4 (17 Dec 2026)
 

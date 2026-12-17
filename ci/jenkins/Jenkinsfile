@@ -1,0 +1,29 @@
+// XWatch on Jenkins (Docker Pipeline plugin): scan a change. SETUP SHOWN FOR Jenkins (not yet run there).
+// Jenkins runs the container as the agent's own user, which owns the workspace (XWatch runs git with no global config).
+// Pin the image by the digest printed in the XWatch release notes. Exit 1 = a Confirmed finding; 2 = error.
+pipeline {
+  agent {
+    docker {
+      image 'ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST'
+      args '--entrypoint= --network none'
+    }
+  }
+  environment {
+    XWATCH_HOME = '/tmp/.xwatch'
+  }
+  stages {
+    stage('XWatch') {
+      steps {
+        sh 'xwatch --version'
+        // Multibranch pull requests set CHANGE_TARGET; plain branches compare against main.
+        sh 'git fetch origin "${CHANGE_TARGET:-main}" && xwatch scan --base FETCH_HEAD --sarif "$WORKSPACE@tmp/xwatch.sarif" --comment "$WORKSPACE@tmp/xwatch.md" --fail-on confirmed'
+      }
+      post {
+        always {
+          sh 'cp "$WORKSPACE@tmp/xwatch.sarif" "$WORKSPACE@tmp/xwatch.md" . || true'
+          archiveArtifacts artifacts: 'xwatch.sarif, xwatch.md', allowEmptyArchive: true
+        }
+      }
+    }
+  }
+}

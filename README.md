@@ -98,6 +98,37 @@ claude mcp add xwatch --scope user -e DH_MCP_ALLOWED_ROOTS="$HOME/code" -- npx -
 
 Every variable is in [Environment](#environment) below.
 
+## Run it anywhere (no Node needed)
+
+Starting with the next release, every version also ships in two forms that need no Node.js on the machine:
+
+- **Container image** `ghcr.io/xtarwall/xwatch:<version>` (and `:0`), for Linux x64 and arm64. It runs as a non-root
+  user, works with a read-only root file system, and needs no network for `check` or `scan`:
+
+  ```bash
+  docker run --rm --read-only --tmpfs /tmp --network none --user "$(id -u):$(id -g)" -v "$PWD:/repo" ghcr.io/xtarwall/xwatch:0 check
+  ```
+
+  The user inside the container must own the folder you mount (XWatch runs git with no global git config), hence
+  `--user "$(id -u):$(id -g)"`. For a coding agent on a machine without Node, the MCP server runs the same way:
+
+  ```bash
+  docker run -i --rm --user "$(id -u):$(id -g)" -v "$HOME/code:$HOME/code" -e DH_MCP_ALLOWED_ROOTS="$HOME/code" ghcr.io/xtarwall/xwatch:0 mcp
+  ```
+
+- **One executable file** per platform on each [GitHub Release](https://github.com/xtarwall/xwatch/releases):
+  `xwatch-linux-x64`, `xwatch-linux-arm64`, `xwatch-darwin-arm64`, `xwatch-darwin-x64`, `xwatch-windows-x64.exe`,
+  with `SHA256SUMS`. git 2.40 or newer is still needed for `scan`.
+
+Both carry a GitHub build provenance attestation: `gh attestation verify <file> --repo xtarwall/xwatch` (for the image,
+`oci://ghcr.io/xtarwall/xwatch:<version>@sha256:<digest>`). Every change to this repository builds both and runs them on
+test apps (`check`, `scan` and an MCP handshake), the binaries with Node removed from the path.
+
+**Other CI systems.** [`ci/`](ci/) has ready-to-copy setups that run the image, pinned by digest, for GitLab CI,
+Bitbucket Pipelines, Azure Pipelines, AWS CodeBuild, Google Cloud Build, Jenkins and CircleCI. They are setups shown
+for those systems, checked against each one's published schema; the GitHub Action below is the one that runs on every
+pull request here.
+
 ## How XWatch works
 
 XWatch has two parts. The client in this repository is open source; its brain is a free Xtarwall service.

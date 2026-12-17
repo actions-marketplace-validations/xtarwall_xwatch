@@ -1,0 +1,22 @@
+# XWatch on GitLab CI: scan each merge request's change. SETUP SHOWN FOR GitLab CI (not yet run on gitlab.com).
+# Copy this job into your .gitlab-ci.yml. Pin the image by the digest printed in the XWatch release notes
+# (Release image workflow, "XWatch image" summary). Exit 1 = a Confirmed finding (proven exploit); 2 = error.
+xwatch:
+  stage: test
+  image:
+    name: ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
+    entrypoint: [""]
+    docker:
+      user: "0"   # the job user must own the checkout (XWatch runs git with no global config, so no safe.directory)
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - xwatch --version
+    - xwatch scan --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --sarif /tmp/xwatch.sarif --comment /tmp/xwatch.md --fail-on confirmed; code=$?; cp /tmp/xwatch.sarif /tmp/xwatch.md . 2>/dev/null; exit $code
+  artifacts:
+    when: always
+    paths:
+      - xwatch.sarif
+      - xwatch.md

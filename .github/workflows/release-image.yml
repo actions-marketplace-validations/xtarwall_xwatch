@@ -1,0 +1,145 @@
+# XWatch container image: ghcr.io/xtarwall/xwatch:<version> and :0, for CI systems and machines without Node.
+#
+#   pull_request (these paths)  build the image for linux/amd64 and linux/arm64 on native runners and smoke it
+#                               (non-root, read-only root, no network): check, scan, mcp. Nothing is pushed.
+#   push of a tag v*            the same smoke, then build both platforms, push to GHCR, attach a build provenance
+#                               attestation, and print the digest (the CI templates in ci/ pin the image by it).
+#   workflow_dispatch           build + smoke; pushes only when `push` is ticked. (Available once this file is on main.)
+#
+# pull_request only, never pull_request_target. The write permissions live on the publish job alone.
+name: Release image
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push the image to GHCR (unticked = build and smoke only)
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - package.json
+      - package-lock.json
+      - bin/**
+      - engine/src/**
+      - engine/test/fixtures/**
+      - scripts/build-dist.mjs
+      - scripts/gen-version.mjs
+      - scripts/sea/dist-smoke.sh
+      - .github/workflows/release-image.yml
+permissions:
+  contents: read
+concurrency:
+  group: xwatch-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  IMAGE: ghcr.io/xtarwall/xwatch
+jobs:
+  build:
+    name: build + smoke (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux/amd64, runner: ubuntu-latest }
+          - { platform: linux/arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: xwatch:smoke
+      - name: Image facts (user, no package manager, no secrets)
+        run: |
+          set -euo pipefail
+          user="$(docker image inspect -f '{{.Config.User}}' xwatch:smoke)"
+          echo "configured user: $user"; [ "$user" = "10001:10001" ] || { echo "::error::image user is '$user'"; exit 1; }
+          [ "$(docker run --rm --entrypoint id xwatch:smoke -u)" = "10001" ] || { echo "::error::default run is not uid 10001"; exit 1; }
+          if docker run --rm --entrypoint sh xwatch:smoke -c 'command -v npm || command -v npx || command -v yarn'; then echo "::error::a package manager is left in the image"; exit 1; fi
+          docker run --rm --entrypoint sh xwatch:smoke -c 'git --version; node --version; ls /opt/xwatch; ls /opt/xwatch/node_modules | head -50'
+          # no secrets or dev dependencies: no key files, no .env, no esbuild (the only dev dependency)
+          if docker run --rm --entrypoint sh xwatch:smoke -c 'find / -xdev \( -name "*.pem" -o -name "*.key" -o -name ".env" -o -name ".env.*" -o -path "*/node_modules/esbuild" \) -not -path "/etc/ssl/*" -not -path "/usr/share/ca-certificates/*" -not -path "/proc/*" 2>/dev/null | grep .'; then echo "::error::secret-looking or dev files in the image"; exit 1; fi
+          docker image ls xwatch:smoke
+      - name: Smoke as the checkout owner (read-only root, no network, no capabilities)
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/smoke"; mkdir -p "$W"
+          cat > "$RUNNER_TEMP/xw-docker" <<SH
+          #!/usr/bin/env bash
+          exec docker run --rm -i --read-only --tmpfs /tmp --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" -v "$W:$W" -w "\$PWD" xwatch:smoke "\$@"
+          SH
+          chmod +x "$RUNNER_TEMP/xw-docker"
+          scripts/sea/dist-smoke.sh "$W" "$RUNNER_TEMP/xw-docker"
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write        # attach the digest file to the tag's GitHub Release, when the release exists
+      packages: write        # push to ghcr.io/xtarwall/xwatch
+      id-token: write        # sign the build provenance attestation
+      attestations: write    # store the attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version (the tag must match package.json)
+        id: v
+        run: |
+          set -euo pipefail
+          v="$(node -p 'require("./package.json").version')"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$v" ]; then echo "::error::tag ${GITHUB_REF_NAME} does not match package.json $v"; exit 1; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "major=${v%%.*}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push (linux/amd64, linux/arm64)
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.v.outputs.version }}
+            ${{ env.IMAGE }}:${{ steps.v.outputs.major }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Print the digest (paste it into the ci/ templates)
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          VERSION: ${{ steps.v.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          line="$IMAGE:$VERSION@$DIGEST"
+          { echo "### XWatch image"; echo; echo '```'; echo "$line"; echo '```'; echo; echo "Verify: \`gh attestation verify oci://$line --repo $GITHUB_REPOSITORY\`"; } >> "$GITHUB_STEP_SUMMARY"
+          echo "$line" > xwatch-image-digest.txt
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" xwatch-image-digest.txt --clobber --repo "$GITHUB_REPOSITORY"
+          fi

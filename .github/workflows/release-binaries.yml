@@ -1,0 +1,122 @@
+# XWatch as single executable files (Node single-executable applications, Node 26 LTS inside): run it with no Node
+# installed. One file per platform, SHA256SUMS, and a build provenance attestation for every file.
+#
+#   pull_request (these paths)  build on every platform and smoke each binary with node REMOVED from PATH:
+#                               --version, check (JS + Python fixtures), scan --sarif, one MCP initialize. Nothing is published.
+#   push of a tag v*            the same, then attest and upload the files to that tag's GitHub Release.
+#   workflow_dispatch           build + smoke only. (Available once this file is on main.)
+name: Release binaries
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - package.json
+      - package-lock.json
+      - bin/**
+      - engine/src/**
+      - engine/test/fixtures/**
+      - scripts/sea/**
+      - .github/workflows/release-binaries.yml
+permissions:
+  contents: read
+concurrency:
+  group: xwatch-binaries-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  NODE_VERSION: "26.15.0"
+jobs:
+  build:
+    name: build + smoke (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-latest }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: darwin-arm64, runner: macos-15 }
+          - { target: darwin-x64, runner: macos-15-intel }
+          - { target: windows-x64, runner: windows-latest }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build the single executable
+        run: node scripts/sea/build-sea.mjs --out build/sea
+      - name: Smoke with no node on PATH
+        run: |
+          set -euo pipefail
+          exe="$(ls build/sea/xwatch-${{ matrix.target }}* | head -1)"
+          exe="$PWD/$exe"
+          # git only (XWatch needs >= 2.40), in a folder of its own, so nothing else from the tool cache is on PATH
+          gb="$RUNNER_TEMP/gitbin"; mkdir -p "$gb"; g="$(command -v git)"; ln -sf "$g" "$gb/git" 2>/dev/null || cp "$g" "$gb/"
+          "$gb/git" --version
+          home="$RUNNER_TEMP/home"; mkdir -p "$home"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # Git Bash: /usr/bin is Git's own tools; keep the Windows system folders, never Node's
+            export MSYS_NO_PATHCONV=0
+            env -i PATH="$(dirname "$g"):/usr/bin:/c/Windows/System32:/c/Windows" SYSTEMROOT="$SYSTEMROOT" WINDIR="$WINDIR" \
+              TEMP="$TEMP" TMP="$TMP" USERPROFILE="$USERPROFILE" HOME="$home" XWATCH_HOME="$(cygpath -w "$home/.xwatch")" XW_NO_NODE=1 \
+              bash scripts/sea/dist-smoke.sh "$RUNNER_TEMP/smoke" "$exe"
+          else
+            env -i PATH="$gb:/usr/bin:/bin" HOME="$home" XWATCH_HOME="$home/.xwatch" XW_NO_NODE=1 \
+              bash scripts/sea/dist-smoke.sh "$RUNNER_TEMP/smoke" "$exe"
+          fi
+          ls -l "$exe"
+      - name: Collect the binary
+        run: |
+          set -euo pipefail
+          mkdir -p upload
+          cp build/sea/xwatch-${{ matrix.target }}* upload/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xwatch-${{ matrix.target }}
+          path: upload/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write        # upload to the tag's GitHub Release
+      id-token: write        # sign the attestations
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: xwatch-*
+          path: dist-bin
+          merge-multiple: true
+      - name: Checksums and licence files
+        run: |
+          set -euo pipefail
+          v="$(node -p 'require("./package.json").version')"
+          [ "${GITHUB_REF_NAME}" = "v$v" ] || { echo "::error::tag ${GITHUB_REF_NAME} does not match package.json $v"; exit 1; }
+          cp LICENSE NOTICE dist-bin/
+          cd dist-bin && sha256sum xwatch-* > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist-bin/xwatch-*
+      - name: Upload to the GitHub Release of this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null || { echo "::error::no GitHub Release for $GITHUB_REF_NAME yet; create it, then re-run this job"; exit 1; }
+          gh release upload "$GITHUB_REF_NAME" dist-bin/* --clobber --repo "$GITHUB_REPOSITORY"
