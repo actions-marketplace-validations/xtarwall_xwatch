@@ -43,6 +43,15 @@
   sign-in (`[Authorize]`, `[AllowAnonymous]`, `RequireAuthorization()`, a fallback policy) and their money, AI and
   customer-data touches. NuGet packages in `*.csproj` count toward the same dependency tags. The summary sent to the
   brain is unchanged (schema v1, framework `unknown`); routes it cannot follow are listed under coverage.
+- **Reads Ruby apps: Rails and Sinatra.** `xwatch check` finds a Rails app's routes from `config/routes.rb` (and the
+  files it `draw`s: `resources` / `resource` with `only:` / `except:`, nesting, `member` / `collection`, `namespace`,
+  `scope`, verb routes, `root`) and reads each controller's callback chain (`before_action` / `skip_before_action` with
+  `only:` / `except:`, concerns, Devise `authenticate_*!`, Pundit and CanCanCan calls); Sinatra routes, `before`
+  filters and helpers. Devise routes are `framework_owned`; `mount`, `via: :all`, interpolated paths and anything not
+  read exactly are listed under coverage, never guessed. Gems count toward the existing dependency tags (schema v1,
+  framework `unknown`). A filter's body decides whether it guards (a stub named like a guard does not; a guard called under
+  `if` / `unless`, or a `before_action` inside an `if`, is never certain); controllers resolve only inside their own
+  Rails app; Sinatra subclasses, `Sinatra.new` apps and `config.ru` `map` blocks are read or listed.
 
 ## 0.2.4 (17 Dec 2026)
 

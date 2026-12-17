@@ -1,0 +1,25 @@
+GEM
+  remote: https://rubygems.org/
+  specs:
+    anthropic (0.3.2)
+    devise (4.9.4)
+    pg (1.5.9)
+    pundit (2.4.0)
+    rails (8.0.1)
+    ruby-openai (7.3.1)
+    stripe (13.2.0)
+
+PLATFORMS
+  ruby
+
+DEPENDENCIES
+  acme-internal-gem!
+  devise
+  pg (~> 1.5)
+  pundit
+  rails (~> 8.0.1)
+  ruby-openai
+  stripe
+
+BUNDLED WITH
+   2.5.23

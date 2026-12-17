@@ -22,7 +22,8 @@ import { mapPython } from "./lang/python/index.ts";
 import { mapJvm } from "./lang/jvm/index.ts";
 import { mapGo } from "./lang/go/index.ts";
 import { mapDotnet } from "./lang/dotnet/index.ts";
-import { CODE_EXT, PY_ONLY, JVM_ONLY, GO_ONLY, PHP_ONLY, RS_ONLY, NET_ONLY } from "./files.ts";
+import { mapRuby } from "./lang/ruby/index.ts";
+import { CODE_EXT, PY_ONLY, JVM_ONLY, GO_ONLY, PHP_ONLY, RS_ONLY, NET_ONLY, RB_ONLY } from "./files.ts";
 import { mapPhp } from "./lang/php/index.ts";
 import { runPack } from "./lang/pack.ts";
 import { mapRust } from "./lang/rust/index.ts";
@@ -59,7 +60,7 @@ function skippedToCoverage(s: SkippedFile): CoverageEntry {
 export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): MapResult {
   // the JS finders see only JS / TS and their manifests; a language pack reads its own files (a Next.js or Express app
   // next to a Python backend keeps exactly the facts it had alone)
-  const files = allFiles.filter((f) => !PY_ONLY.test(f.path) && !JVM_ONLY.test(f.path) && !GO_ONLY.test(f.path) && !PHP_ONLY.test(f.path) && !RS_ONLY.test(f.path) && !NET_ONLY.test(f.path));
+  const files = allFiles.filter((f) => !PY_ONLY.test(f.path) && !JVM_ONLY.test(f.path) && !GO_ONLY.test(f.path) && !PHP_ONLY.test(f.path) && !RS_ONLY.test(f.path) && !NET_ONLY.test(f.path) && !RB_ONLY.test(f.path));
   const cacheMap = new Map<string, Source>();
   const cache = (f: RepoFile) => {
     let s = cacheMap.get(f.path);
@@ -76,8 +77,9 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
   // a pack that throws becomes coverage entries for its own files; JS / Python / other packs are untouched
   const php = runPack("php", allFiles, /\.php$/, () => mapPhp(allFiles));
   const net = runPack("net", allFiles, /\.cs$/, () => mapDotnet(allFiles));
-  // a JS framework wins the app facts; then a Python app's, then a JVM app's, then a Go app's, then a PHP app's, then a Rust app's, then a .NET app's (framework "unknown" on schema v1)
-  const pack = py.app ?? jvm.app ?? go.app ?? php.app ?? rs.app ?? net.app;
+  const rb = runPack("ruby", allFiles, /\.rb$/, () => mapRuby(allFiles));
+  // a JS framework wins the app facts; then a Python app's, then a JVM app's, then a Go app's, then a PHP app's, then a Rust app's, then a .NET app's, then a Ruby app's (framework "unknown" on schema v1)
+  const pack = py.app ?? jvm.app ?? go.app ?? php.app ?? rs.app ?? net.app ?? rb.app;
   const app = jsApp.framework === "unknown" && pack ? {
     ...pack,
     authProvider: pack.authProvider !== "unknown" ? pack.authProvider : jsApp.authProvider,
@@ -85,14 +87,15 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     dataStore: pack.dataStore !== "unknown" ? pack.dataStore : jsApp.dataStore,
     deployHint: pack.deployHint !== "unknown" ? pack.deployHint : jsApp.deployHint,
   } : jsApp;
-  const langTags = [...py.depTags, ...jvm.depTags, ...go.depTags, ...php.depTags, ...rs.depTags, ...net.depTags];
+  // a Ruby pack's tags count only when its app was found (a fastlane / Jekyll Gemfile in a JS repo adds nothing)
+  const langTags = [...py.depTags, ...jvm.depTags, ...go.depTags, ...php.depTags, ...rs.depTags, ...net.depTags, ...(rb.detected ? rb.depTags : [])];
   const deps = [...new Set([...detectDeps(pkg), ...(DEPS as readonly string[]).filter((d) => langTags.includes(d)) as Dep[]])]
     .sort((a, b) => DEPS.indexOf(a) - DEPS.indexOf(b)).slice(0, LIMITS.maxDeps);
 
   const found: FoundRoute[] = [];
   // a skipped .py file is a coverage gap only when a Python app was found (a JS repo's stray script is not a route)
   const uncovered: CoverageEntry[] = skipped.filter((s) => CODE_EXT.test(s.path) && (!s.path.endsWith(".py") || py.detected)
-    && (!/\.(java|kt|kts)$/.test(s.path) || jvm.detected) && (!s.path.endsWith(".go") || go.detected) && (!s.path.endsWith(".php") || php.detected) && (!s.path.endsWith(".rs") || rs.detected) && (!s.path.endsWith(".cs") || net.detected)).map(skippedToCoverage);
+    && (!/\.(java|kt|kts)$/.test(s.path) || jvm.detected) && (!s.path.endsWith(".go") || go.detected) && (!s.path.endsWith(".php") || php.detected) && (!s.path.endsWith(".rs") || rs.detected) && (!s.path.endsWith(".cs") || net.detected) && (!s.path.endsWith(".rb") || rb.detected)).map(skippedToCoverage);
   let nodeSignals = { globalGuard: false, globalRateLimit: false };
   let nextGuard = false;
   if (lay.nextApp || lay.nextPages) {
@@ -125,6 +128,7 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
   found.push(...php.found); uncovered.push(...php.uncovered);
   found.push(...rs.found); uncovered.push(...rs.uncovered);
   found.push(...net.found); uncovered.push(...net.uncovered);
+  found.push(...rb.found); uncovered.push(...rb.uncovered);
 
   const rateDep = [...pkg.deps.keys()].some((k) => /^(@upstash\/ratelimit|express-rate-limit|@fastify\/rate-limit|hono-rate-limiter|rate-limiter-flexible|express-slow-down|limiter)$/.test(k));
   const sig: RepoSignals = {
@@ -182,7 +186,7 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     coverage: uncovered,
     stats: { candidates, summarised: out.summary.routes.length, notUnderstood: uncovered.length, filesRead: allFiles.length, filesSkipped: skipped.length },
     allRoutes: rows.map((x) => ({ method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line, facts: { h: "", method: x.r.method, shape: x.shape, ...x.facts } })),
-    rawDeps: [...new Set([...pkg.deps.keys(), ...py.depTags, ...jvm.depTags, ...go.depTags, ...php.depTags, ...rs.depTags, ...net.depTags])].sort(),
+    rawDeps: [...new Set([...pkg.deps.keys(), ...py.depTags, ...jvm.depTags, ...go.depTags, ...php.depTags, ...rs.depTags, ...net.depTags, ...(rb.detected ? rb.depTags : [])])].sort(),
     localChecks: rows.filter((x) => x.r.bodyKnown && !x.r.lang && buildsSqlFromInput(x.r.code, x.r.masked))
       .map((x) => ({ kind: "sql_concat" as const, method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line })),
   };
