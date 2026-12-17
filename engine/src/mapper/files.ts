@@ -29,13 +29,15 @@ export const MAX_PHP_FILES_READ = 4_000;
 export const MAX_RS_FILES_READ = 4_000;
 /** the .NET pack's own budget (engine/src/mapper/lang/dotnet), for the same reason. */
 export const MAX_NET_FILES_READ = 4_000;
+/** the Ruby pack's own budget (manifests first), for the same reason. */
+export const MAX_RB_FILES_READ = 4_000;
 export const MAX_FILE_BYTES = 512 * 1024;
 
 /** source files of the language packs: JavaScript / TypeScript, Python (engine/src/mapper/lang/python), Java / Kotlin
  *  (engine/src/mapper/lang/jvm), Go (engine/src/mapper/lang/go), PHP (engine/src/mapper/lang/php), Rust (engine/src/mapper/lang/rust)
- *  and C# (engine/src/mapper/lang/dotnet). */
-export const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|py|java|kt|kts|go|php|rs|cs)$/;
-const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?|go\.mod|Cargo\.toml|[^/]+\.csproj)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$|(^|\/)composer\.json$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
+ *  C# (engine/src/mapper/lang/dotnet) and Ruby (engine/src/mapper/lang/ruby). */
+export const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|py|java|kt|kts|go|php|rs|cs|rb)$/;
+const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?|go\.mod|Cargo\.toml|[^/]+\.csproj|Gemfile(\.lock)?|config\.ru)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$|(^|\/)composer\.json$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
 /** denied at any depth: dependencies, virtual environments, tool caches and database migrations. */
 const DENY_ANY = /(^|\/)(node_modules|\.next|\.git|\.turbo|\.output|\.wrangler|\.vercel|\.venv|venv|__pycache__|site-packages|\.tox|\.nox|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.eggs|[^/]+\.egg-info)(\/|$)|(^|\/)migrations\/[^/]+\.py$/;
 /** .NET build output and generated code: denied at any depth, for .NET files only (a JS `bin/cli.js` is still read). */
@@ -76,6 +78,22 @@ export const RS_ONLY = /\.rs$|(^|\/)Cargo\.toml$/;
 const DENY_RS = /(^|\/)(target|tests|benches)\/(.*\/)?([^/]+\.rs|Cargo\.toml)$/;
 /** .NET sources and manifests: read by the .NET pack only (engine/src/mapper/lang/dotnet). */
 export const NET_ONLY = /\.cs$|(^|\/)[^/]+\.csproj$/;
+/** Ruby sources and their manifests (config.ru is Ruby too): read by the Ruby pack only (engine/src/mapper/lang/ruby). */
+export const RB_ONLY = /\.rb$|(^|\/)(Gemfile(\.lock)?|config\.ru)$/;
+/** bundled gems and migrations are denied at any depth for Ruby files; specs, tests, logs and temp files only OUTSIDE an app's `app/`, `config/` or `lib/` folder, so `app/controllers/test/` (a
+ *  `namespace :test`) or `config/routes/test.rb` is still read; `*_spec.rb` / `*_test.rb` at any depth. A JS `test/` folder keeps the old rules. */
+const RB_DENY_ANY = /(^|\/)(vendor|db\/migrate)\//;
+const RB_SOURCE_SEG = /^(app|config|lib)$/;
+const RB_TEST_SEG = /^(tmp|log|spec|test)$/;
+export function rbDenied(p: string): boolean {
+  if (RB_DENY_ANY.test(p) || /_(spec|test)\.rb$/.test(p)) return true;
+  const segs = p.split("/");
+  for (let i = 0; i < segs.length; i++) {
+    if (RB_SOURCE_SEG.test(segs[i]) && i < segs.length - 1) return false;
+    if (i < segs.length - 1 && RB_TEST_SEG.test(segs[i])) return true;
+  }
+  return false;
+}
 const TEST_FILE = /(^|\/)(__tests__|__mocks__)\/|\.(test|spec|stories)\.[a-z]+$|\.d\.ts$|(^|\/)(test_[^/]*|[^/]*_test|conftest|tests)\.py$|(^|\/)tests\/[^/]+\.py$|_test\.go$/;
 /** .NET test projects by folder name; a test project named otherwise is found by its csproj (Microsoft.NET.Test.Sdk /
  *  IsTestProject) in the .NET pack. File names ending in Test(s).cs are read: a route file may be called LabTests.cs. */
@@ -110,7 +128,7 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
     .filter((p) => p.length <= MAX_PATH_LEN && !/[\u0000-\u001f\u007f]/.test(p))
     .filter((p) => within(repo.root, join(repo.top, p)))
     .map((p) => p.slice(rootRel.length))
-    .filter((p) => !DENY_ANY.test(p) && !NET_DENY.test(p) && !DENY_TOP.test(p) && !TEST_FILE.test(p) && !NET_TEST.test(p) && !(JVM_ONLY.test(p) && jvmDenied(p)) && !DENY_GO.test(p) && !DENY_RS.test(p) && (CODE_EXT.test(p) || META_FILE.test(p)))
+    .filter((p) => !DENY_ANY.test(p) && !NET_DENY.test(p) && !DENY_TOP.test(p) && !TEST_FILE.test(p) && !NET_TEST.test(p) && !(JVM_ONLY.test(p) && jvmDenied(p)) && !DENY_GO.test(p) && !DENY_RS.test(p) && !(RB_ONLY.test(p) && rbDenied(p)) && (CODE_EXT.test(p) || META_FILE.test(p)))
     .filter((p) => !(PHP_ONLY.test(p) && PHP_DENY.test(p)));
   const plan = planReads(wanted);
   for (const p of plan.capped) skipped.push({ path: p, reason: "file_cap" });
@@ -140,7 +158,7 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
  * MAX_FILES_READ (the same set as before the Python pack), then Python manifests and sources under their own cap,
  * manifests first. Pure, so the caps are testable without thousands of files.
  */
-export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY_FILES_READ, jvmCap = MAX_JVM_FILES_READ, goCap = MAX_GO_FILES_READ, phpCap = MAX_PHP_FILES_READ, rsCap = MAX_RS_FILES_READ, netCap = MAX_NET_FILES_READ): { read: string[]; capped: string[] } {
+export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY_FILES_READ, jvmCap = MAX_JVM_FILES_READ, goCap = MAX_GO_FILES_READ, phpCap = MAX_PHP_FILES_READ, rsCap = MAX_RS_FILES_READ, netCap = MAX_NET_FILES_READ, rbCap = MAX_RB_FILES_READ): { read: string[]; capped: string[] } {
   const all = [...new Set(wanted)];
   // Go: go.mod first, then sources, under the Go pack's own cap
   const goAll = [...all.filter((p) => GO_ONLY.test(p) && !p.endsWith(".go")).sort(), ...all.filter((p) => p.endsWith(".go")).sort()];
@@ -150,13 +168,15 @@ export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY
   const rsAll = [...all.filter((p) => RS_ONLY.test(p) && !p.endsWith(".rs")).sort(), ...all.filter((p) => p.endsWith(".rs")).sort()];
   // .NET: .csproj first, then sources, under the .NET pack's own cap
   const netAll = [...all.filter((p) => p.endsWith(".csproj")).sort(), ...all.filter((p) => p.endsWith(".cs")).sort()];
-  const uniq = all.filter((p) => !GO_ONLY.test(p) && !PHP_ONLY.test(p) && !RS_ONLY.test(p) && !NET_ONLY.test(p));
+  // Ruby: Gemfile(.lock) / config.ru first, then sources, under the Ruby pack's own cap
+  const rbAll = [...all.filter((p) => RB_ONLY.test(p) && !p.endsWith(".rb")).sort(), ...all.filter((p) => p.endsWith(".rb")).sort()];
+  const uniq = all.filter((p) => !GO_ONLY.test(p) && !PHP_ONLY.test(p) && !RS_ONLY.test(p) && !NET_ONLY.test(p) && !RB_ONLY.test(p));
   const js = uniq.filter((p) => !PY_ONLY.test(p) && !JVM_ONLY.test(p)).sort();
   const jvmAll = [...uniq.filter((p) => JVM_ONLY.test(p) && !/\.(java|kt)$/.test(p)).sort(), ...uniq.filter((p) => /\.(java|kt)$/.test(p)).sort()];
   const pyMeta = uniq.filter((p) => PY_ONLY.test(p) && !p.endsWith(".py")).sort();
   const py = uniq.filter((p) => p.endsWith(".py")).sort();
   const pyAll = [...pyMeta, ...py];
-  return { read: [...js.slice(0, cap), ...pyAll.slice(0, pyCap), ...jvmAll.slice(0, jvmCap), ...goAll.slice(0, goCap), ...php.slice(0, phpCap), ...rsAll.slice(0, rsCap), ...netAll.slice(0, netCap)], capped: [...js.slice(cap), ...pyAll.slice(pyCap), ...jvmAll.slice(jvmCap), ...rsAll.slice(rsCap), ...goAll.slice(goCap), ...php.slice(phpCap), ...netAll.slice(netCap)] };
+  return { read: [...js.slice(0, cap), ...pyAll.slice(0, pyCap), ...jvmAll.slice(0, jvmCap), ...goAll.slice(0, goCap), ...php.slice(0, phpCap), ...rsAll.slice(0, rsCap), ...netAll.slice(0, netCap), ...rbAll.slice(0, rbCap)], capped: [...js.slice(cap), ...pyAll.slice(pyCap), ...jvmAll.slice(jvmCap), ...rsAll.slice(rsCap), ...goAll.slice(goCap), ...php.slice(phpCap), ...netAll.slice(netCap), ...rbAll.slice(rbCap)] };
 }
 
 /** read a resolved, contained path without following a link swapped in after the check; null = over the size cap,

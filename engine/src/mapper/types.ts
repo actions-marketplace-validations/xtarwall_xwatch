@@ -35,7 +35,7 @@ export interface FoundRoute {
   /** set by a language pack that works out its own facts (Python); the JS extractor is used when absent. */
   facts?: HandlerFacts;
   /** the language pack that found it; absent = JavaScript / TypeScript. */
-  lang?: "python" | "jvm" | "go" | "php" | "rust" | "dotnet";
+  lang?: "python" | "jvm" | "go" | "php" | "rust" | "dotnet" | "ruby";
 }
 
 export interface CoverageEntry {
