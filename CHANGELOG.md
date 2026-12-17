@@ -38,6 +38,11 @@
   and tower-http auth layers, extractor guards such as a custom `AuthUser`; actix-web `.wrap`, `HttpAuthentication`,
   `#[protect]`), owner checks, money, AI and customer-data routes. Layer order follows each framework. Routes it cannot
   follow are listed under coverage. Schema v1 unchanged (framework `unknown`); Cargo crates map to existing tags only.
+- **Reads C# apps: ASP.NET Core minimal APIs and controllers.** `xwatch check` finds the routes of an ASP.NET Core app
+  (`MapGet` / `MapPost` / … with `MapGroup` prefixes, and controllers with `[Route]` / `[Http*]` attributes), their
+  sign-in (`[Authorize]`, `[AllowAnonymous]`, `RequireAuthorization()`, a fallback policy) and their money, AI and
+  customer-data touches. NuGet packages in `*.csproj` count toward the same dependency tags. The summary sent to the
+  brain is unchanged (schema v1, framework `unknown`); routes it cannot follow are listed under coverage.
 
 ## 0.2.4 (17 Dec 2026)
 
