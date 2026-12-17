@@ -4,13 +4,60 @@
  * `!GetAtt`, `!Sub` ...) or an alias becomes `unknown` and aliases are never expanded. Document count and depth capped.
  */
 import type * as YamlLib from "yaml";
+import { readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The `yaml` package is loaded on first use, not at import time: the GitHub Action runs XWatch from source with no
  *  install, so without it the YAML formats are listed as not understood instead of failing the whole run. */
 let lib: typeof YamlLib | null | undefined;
 export async function loadYamlLib(): Promise<boolean> {
-  if (lib === undefined) lib = await import("yaml").catch(() => null);
+  if (lib === undefined) lib = await loadPinnedYaml().catch(() => null);
   return lib !== null;
+}
+
+/** The package's own root: the nearest folder upward whose package.json is ours (source and dist sit at different
+ *  depths, so this is walked, not hard-coded). */
+export function findPackageRoot(start: string): string | null {
+  let d = start;
+  for (let k = 0; k < 16; k++) {
+    try { if ((JSON.parse(readFileSync(join(d, "package.json"), "utf8")) as { name?: unknown }).name === "@xtarwall/xwatch") return d; } catch { /* not here */ }
+    const up = dirname(d);
+    if (up === d) return null;
+    d = up;
+  }
+  return null;
+}
+
+/** Is a resolved (realpath) module file inside the package's own tree? Allowed: `<root>/node_modules/`, or, when the
+ *  package itself is installed inside a node_modules folder, that outermost node_modules folder (npm hoists `yaml`
+ *  next to us). A copy planted in a parent folder (a shared runner's `/home/runner/work/node_modules`) is refused
+ *  (REVIEW-XWIAC M7). Pure. */
+export function yamlPathAllowed(resolved: string, root: string): boolean {
+  const own = join(root, "node_modules") + sep;
+  if (resolved.startsWith(own)) return true;
+  const nm = `${sep}node_modules${sep}`;
+  const i = root.indexOf(nm);
+  return i >= 0 && resolved.startsWith(root.slice(0, i) + nm);
+}
+
+/** Resolve `yaml` from the package root only, realpath both sides, and check the tree; null when it is not ours. */
+export function resolvePinnedYaml(root: string): string | null {
+  try {
+    const realRoot = realpathSync(root);
+    const resolved = realpathSync(createRequire(join(realRoot, "package.json")).resolve("yaml"));
+    return yamlPathAllowed(resolved, realRoot) ? resolved : null;
+  } catch { return null; }
+}
+
+async function loadPinnedYaml(): Promise<typeof YamlLib | null> {
+  const root = findPackageRoot(dirname(fileURLToPath(import.meta.url)));
+  const file = root ? resolvePinnedYaml(root) : null;
+  if (!file) return null;
+  const m = (await import(pathToFileURL(file).href)) as typeof YamlLib & { default?: typeof YamlLib };
+  const api = typeof m.parseAllDocuments === "function" ? m : m.default;
+  return api && typeof api.parseAllDocuments === "function" ? api : null;
 }
 import { Budget, DepthExceeded, MAX_DEPTH, bracketDepthOver, type Value } from "./model.ts";
 

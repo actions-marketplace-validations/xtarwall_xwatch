@@ -125,7 +125,7 @@ test("leak test: the payload is byte-identical with and without IaC files", asyn
   // route handles are fresh random ids on every run (by design); everything else must match byte for byte
   const norm = (x: string) => x.replace(/"h":"r[0-9]{1,8}"/g, '"h":"r#"');
   assert.equal(norm(b.out.join("")), norm(a.out.join("")), "IaC files changed the payload");
-  assert.equal(b.out.join("").length, a.out.join("").length);
+  assert.equal(norm(b.out.join("")).length, norm(a.out.join("")).length); // raw length varies with the random handle's digits
   for (const c of CANARIES) assert.ok(!b.out.join("").includes(c) && !b.err.join("").includes(c));
 });
 
@@ -148,12 +148,20 @@ test("xwatch check: the report lists each infra finding with its fix, marked det
   assert.ok(!renderReport(none, PLAIN).includes("Infrastructure as code"));
 });
 
-test("xwatch scan: SARIF notes (never warning/error), counts-only terminal, exit code unchanged, --only-proven strict", async () => {
+test("xwatch scan: SARIF proven-only by default; --include-detected adds notes (never warning/error), counts-only terminal, exit code unchanged, --only-proven strict", async () => {
   const r = repoWithApp("scan"); addIac(r);
-  const sarif = join(tmp, "out.sarif"), sarif2 = join(tmp, "strict.sarif");
+  const sarif = join(tmp, "out.sarif"), sarif2 = join(tmp, "strict.sarif"), sarif0 = join(tmp, "default.sarif");
+  // M6: the default SARIF keeps "no exploit, no alert": no detected notes, the plain discipline label
+  const d0 = cap(r);
+  assert.equal(await runScan(["--sarif", sarif0], {}, d0.io), 0);
+  const log0 = JSON.parse(readFileSync(sarif0, "utf8"));
+  assert.equal(log0.runs[0].results.length, 0);
+  assert.equal(log0.runs[0].properties.discipline, "no-exploit-no-alert");
+  assert.match(d0.out.join(""), /Infrastructure as code: \d+ detected, not proven/, "the terminal still shows them (free full value)");
   const c = cap(r);
-  assert.equal(await runScan(["--sarif", sarif], {}, c.io), 0);
+  assert.equal(await runScan(["--sarif", sarif, "--include-detected"], {}, c.io), 0);
   const log = JSON.parse(readFileSync(sarif, "utf8"));
+  assert.equal(log.runs[0].properties.discipline, "no-exploit-no-alert; detected-notes-included");
   const results = log.runs[0].results;
   assert.ok(results.length >= 40);
   for (const x of results) {
@@ -172,12 +180,13 @@ test("xwatch scan: SARIF notes (never warning/error), counts-only terminal, exit
   const parsed = JSON.parse(j.out.join(""));
   assert.ok(parsed.infra.findings.length >= 40);
   for (const s of CANARIES) assert.ok(!j.out.join("").includes(s));
-  assert.equal(await runScan(["--sarif", sarif2, "--only-proven"], {}, cap(r).io), 0);
+  assert.equal(await runScan(["--sarif", sarif2, "--only-proven", "--include-detected"], {}, cap(r).io), 0);
   assert.equal(JSON.parse(readFileSync(sarif2, "utf8")).runs[0].results.length, 0);
 });
 
 test("fixtures and test folders are not read as the repo's own infrastructure", () => {
   assert.equal(isIacCandidate("engine/test/fixtures/iac/tf-aws-bad/main.tf"), false);
+  assert.equal(isIacCandidate("environments/test/main.tf"), true, "a test environment is real infrastructure (M4)");
   assert.equal(isIacCandidate("infra/main.tf"), true);
   assert.equal(isIacCandidate("package.json"), false);
 });

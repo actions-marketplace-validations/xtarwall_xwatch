@@ -8,10 +8,12 @@
  * digest-verified proof — become `error` results. Suspected / No-issue / Not-assessed
  * are never emitted as results; a reader is never shown an alert we can't prove.
  *
- * The one exception, opt-in by the caller (PLAN 2.4): settings detected on the machine
+ * The one exception, opt-in by the caller (PLAN 2.4; `xwatch scan --include-detected`,
+ * off by default, so the default SARIF stays proven-only): settings detected on the machine
  * (infrastructure as code, `opts.detected`) are written at the LOWEST level, `note`,
  * each message opening "Detected, not proven", with no security-severity, so they
- * never read as a proven alert. `xwatch scan --only-proven` leaves them out.
+ * never read as a proven alert, and the run's `discipline` property then says
+ * "detected-notes-included".
  *
  * Each result carries the proof digest as a partialFingerprint, so the same
  * confirmed exploit dedupes across runs instead of re-alerting. Pure function,
@@ -193,9 +195,10 @@ export function toSarif(findings: readonly Finding[], opts: SarifOptions = {}): 
         // overwrites another category's analysis (see SarifOptions.category).
         ...(opts.category ? { automationDetails: { id: opts.category } } : {}),
         results: [...confirmed.map((f) => buildResult(f, opts)), ...(opts.detected ?? []).map(detectedResult)],
-        // every result we emit is proof-backed; record that as a run property.
+        // every error result we emit is proof-backed; record that as a run property, and say so when the caller
+        // opted in to detected notes (they are `note` level, never proven).
         properties: {
-          discipline: "no-exploit-no-alert",
+          discipline: opts.detected && opts.detected.length ? "no-exploit-no-alert; detected-notes-included" : "no-exploit-no-alert",
           confirmed: confirmed.length,
           assessed: findings.length,
           ...(opts.detected && opts.detected.length ? { detectedNotProven: opts.detected.length } : {}),

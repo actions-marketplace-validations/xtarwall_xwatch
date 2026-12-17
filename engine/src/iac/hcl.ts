@@ -13,6 +13,50 @@ export class HclUnreadable extends Error {}
 const ID_START = /[A-Za-z_]/;
 const ID_CHAR = /[A-Za-z0-9_-]/;
 
+/** Deepest `"${ "${ ... }" }"` nesting read; deeper is a coverage entry. */
+const MAX_TMPL_NEST = 32;
+
+/** A quoted string at src[i] === '"'. Inside `${...}` / `%{...}` braces are counted AND nested quoted strings are
+ *  lexed (they may hold braces and their own `${...}`), so `"${replace(var.x, "{", "")}"` ends where HCL ends it
+ *  (REVIEW-XWIAC M1). A string body never spans lines: a newline outside an interpolation, or the end of the file,
+ *  throws HclUnreadable (a coverage entry), never a silent swallow of the next line. `$${` / `%%{` are literal. */
+function lexQuoted(src: string, i: number, budget: Budget, nest: number): { end: number; v: string; tmpl: boolean } {
+  if (nest > MAX_TMPL_NEST) throw new HclUnreadable("string");
+  const n = src.length;
+  let v = "", tmpl = false;
+  i++;
+  for (;;) {
+    budget.spend();
+    if (i >= n) throw new HclUnreadable("string");
+    const d = src[i]!;
+    if (d === '"') return { end: i + 1, v, tmpl };
+    if (d === "\n") throw new HclUnreadable("string");
+    if (d === "\\" && i + 1 < n) {
+      const e = src[i + 1]!;
+      v += e === "n" ? "\n" : e === "t" ? "\t" : e === "u" ? "" : e;
+      i += 2; continue;
+    }
+    if ((d === "$" || d === "%") && src[i + 1] === d && src[i + 2] === "{") { v += d + "{"; i += 3; continue; } // escaped
+    if ((d === "$" || d === "%") && src[i + 1] === "{") { tmpl = true; i = skipInterp(src, i + 2, budget, nest); continue; }
+    v += d; i++;
+  }
+}
+
+/** From just after `${` to just after its matching `}`: nested quoted strings are lexed, braces counted. */
+function skipInterp(src: string, i: number, budget: Budget, nest: number): number {
+  const n = src.length;
+  let depth = 1;
+  for (;;) {
+    budget.spend();
+    if (i >= n) throw new HclUnreadable("string");
+    const x = src[i]!;
+    if (x === '"') { i = lexQuoted(src, i, budget, nest + 1).end; continue; }
+    if (x === "{") depth++;
+    else if (x === "}") { if (--depth === 0) return i + 1; }
+    i++;
+  }
+}
+
 export function tokenize(src: string, budget: Budget): Tok[] {
   const out: Tok[] = [];
   let i = 0, line = 1;
@@ -31,32 +75,10 @@ export function tokenize(src: string, budget: Budget): Tok[] {
     }
     if (c === '"') {
       const s = i, l0 = line;
-      let v = "", tmpl = false;
-      i++;
-      while (i < n && src[i] !== '"') {
-        const d = src[i]!;
-        if (d === "\n") break; // unterminated on this line
-        if (d === "\\" && i + 1 < n) {
-          const e = src[i + 1]!;
-          v += e === "n" ? "\n" : e === "t" ? "\t" : e === "u" ? "" : e;
-          i += 2; continue;
-        }
-        if ((d === "$" || d === "%") && src[i + 1] === "{") {
-          if (src[i - 1] !== d) tmpl = true; // $${ is an escaped literal
-          // skip to the matching close, counting braces and nested strings simply
-          let depth = 0;
-          for (; i < n; i++) {
-            const x = src[i]!;
-            if (x === "\n") break;
-            if (x === "{") depth++;
-            else if (x === "}") { depth--; if (depth === 0) { i++; break; } }
-          }
-          continue;
-        }
-        v += d; i++;
-      }
-      i++;
-      out.push({ t: tmpl ? "tmpl" : "str", v, line: l0, s, e: Math.min(i, n) });
+      const q = lexQuoted(src, i, budget, 0);
+      for (let j = s; j < q.end; j++) if (src.charCodeAt(j) === 10) line++; // only inside ${...}: a string body never spans lines
+      i = q.end;
+      out.push({ t: q.tmpl ? "tmpl" : "str", v: q.v, line: l0, s, e: i });
       continue;
     }
     if (c === "<" && src[i + 1] === "<" && (src[i + 2] === "-" || ID_START.test(src[i + 2] ?? ""))) {
@@ -237,7 +259,8 @@ class Parser {
       if (this.isP(t, "}")) { this.next(); break; }
       if (this.isP(t, ",")) { this.next(); continue; }
       let key: string | null = null;
-      if (t.t === "id" || t.t === "str") { this.next(); key = t.v; }
+      if (t.t === "id" || t.t === "str" || t.t === "num") { this.next(); key = t.v; }
+      else if (t.t === "tmpl") { this.next(); key = null; } // "${var.p}-x" = ...: the key is not known, the value is read (M3)
       else if (this.isP(t, "(")) { this.rest(t); key = null; }
       else throw new HclUnreadable("object key");
       if (!(this.isP(this.peek(), "=") || this.isP(this.peek(), ":"))) throw new HclUnreadable("object");

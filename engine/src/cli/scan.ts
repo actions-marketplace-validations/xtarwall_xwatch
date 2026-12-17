@@ -7,11 +7,13 @@
  * the repo checks, ref validation and git hardening of repo.ts. This module only parses arguments and writes files.
  *
  *   xwatch scan [--repo <dir>] [--base <ref>] [--sarif <file>] [--comment <file>] [--json]
- *               [--fail-on confirmed|never] [--active] [--only-proven]
+ *               [--fail-on confirmed|never] [--active] [--only-proven] [--include-detected]
  *
  * Infrastructure as code in the repo (engine/src/iac) is read locally too: SARIF carries each finding as a `note`
  * ("detected, not proven", never warning / error), --json carries them in full, and the terminal prints counts per
- * rule with the fix in our own words (never repo text). They never change the exit code. --only-proven leaves them out.
+ * rule with the fix in our own words (never repo text). They never change the exit code. SARIF stays proven-only by
+ * default ("no exploit, no alert"): the notes go into SARIF only with --include-detected (the run is then labelled
+ * "detected notes included"). --only-proven leaves them out everywhere, and wins over --include-detected.
  *
  * Exit codes: 0 ok · 1 a Confirmed finding and --fail-on confirmed (the default) · 2 error or bad arguments.
  *
@@ -32,7 +34,7 @@ import { exportArgsFrom, ExportArgsError, EXPORT_USAGE, EXPORT_VALUE_FLAGS, EXPO
 import { RULES as IAC_RULES, countsByRule, scanIac, toDetectedNotes, type IacReport } from "../iac/index.ts";
 
 export const SCAN_USAGE =
-  "usage: xwatch scan [--repo <dir>] [--base <ref>|auto] [--sarif <file>] [--comment <file>] [--json] [--fail-on confirmed|never] [--active] " + EXPORT_USAGE;
+  "usage: xwatch scan [--repo <dir>] [--base <ref>|auto] [--sarif <file>] [--comment <file>] [--json] [--fail-on confirmed|never] [--active] [--include-detected] " + EXPORT_USAGE;
 
 export class ScanUsageError extends Error {}
 
@@ -45,12 +47,14 @@ export interface ScanCliArgs {
   failOn: "confirmed" | "never";
   active: boolean;
   onlyProven: boolean;
+  /** write the IaC "detected, not proven" notes into SARIF too (off by default: SARIF results become alerts). */
+  includeDetected: boolean;
   /** --format/--out: the export files (engine/src/export). */
   export?: ExportArgs;
 }
 
 const VALUE_FLAGS = new Set<string>(["--repo", "--base", "--sarif", "--comment", "--fail-on", ...EXPORT_VALUE_FLAGS]);
-const BOOL_FLAGS = new Set<string>(["--json", "--active", "--only-proven", ...EXPORT_BOOL_FLAGS]);
+const BOOL_FLAGS = new Set<string>(["--json", "--active", "--only-proven", "--include-detected", ...EXPORT_BOOL_FLAGS]);
 
 /** Parse `scan`'s arguments (argv after the word `scan`). Throws ScanUsageError; never touches the disk or git. */
 export function parseScanArgs(argv: readonly string[], cwd: string, env: { [k: string]: string | undefined } = {}): ScanCliArgs {
@@ -96,6 +100,7 @@ export function parseScanArgs(argv: readonly string[], cwd: string, env: { [k: s
     failOn,
     active: seen.has("--active"),
     onlyProven: seen.has("--only-proven"),
+    includeDetected: seen.has("--include-detected"),
   };
 }
 
@@ -175,7 +180,8 @@ export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo
     const confirmed = r.counts.confirmed;
     // infrastructure as code: local, read-only, never part of the exit code; a failure here never fails the scan
     const infra: IacReport | null = args.onlyProven ? null : await scanIac(resolved).catch(() => null);
-    const detected = infra && infra.findings.length ? toDetectedNotes(infra) : undefined;
+    // SARIF is proven-only unless the caller opts in (REVIEW-XWIAC M6): every SARIF result is an alert in code scanning
+    const detected = args.includeDetected && infra && infra.findings.length ? toDetectedNotes(infra) : undefined;
 
     if (args.sarif) await writeOut(args.sarif, toSarifString(raw, { toolVersion: WATCH_VERSION, category: "xwatch/", ...(detected ? { detected } : {}) }) + "\n");
     if (args.comment) {

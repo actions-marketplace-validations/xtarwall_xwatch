@@ -239,19 +239,33 @@ export function fromJson(x: unknown, budget: Budget, depth = 0, line = 1): Value
   return { k: "unknown", ref: "", line };
 }
 
-/** Best-effort line numbers for JSON: the line of the first `"key"` occurrence at or after `from` (a plain indexOf,
- *  no RegExp from file text). */
-let nlText: string | null = null;
+/** Best-effort line numbers for JSON: the line of the first `"string"` occurrence at or after `from`, else its first
+ *  occurrence anywhere. Every quoted string's offset is indexed ONCE per file (one linear regex pass, no RegExp built
+ *  from file text) and each lookup is a binary search, so key order (Object.entries puts integer-like keys first,
+ *  ascending) can never make the lookups rescan the file (REVIEW-XWIAC H1). */
+let idxText: string | null = null;
+let idxAt = new Map<string, number[]>();
 let nlAt: number[] = [];
-export function jsonLineOf(text: string, needle: string, from = 0): { line: number; at: number } {
-  let at = text.indexOf(needle, from);
-  if (at < 0 && from > 0) at = text.indexOf(needle);
-  if (at < 0) return { line: 1, at: from };
-  if (nlText !== text) { // one pass per file, then a binary search per lookup
-    nlText = text; nlAt = [];
-    for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) nlAt.push(i);
+const QUOTED = /"(?:[^"\\\n]|\\.)*"/g;
+function indexJson(text: string): void {
+  if (idxText === text) return;
+  idxText = text; idxAt = new Map(); nlAt = [];
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) nlAt.push(i);
+  QUOTED.lastIndex = 0;
+  for (let m = QUOTED.exec(text); m !== null; m = QUOTED.exec(text)) {
+    if (m[0].length > 512) continue; // a long value is never a needle (ids and type names are short)
+    const a = idxAt.get(m[0]);
+    if (a) a.push(m.index); else idxAt.set(m[0], [m.index]);
   }
-  let lo = 0, hi = nlAt.length;
+}
+export function jsonLineOf(text: string, needle: string, from = 0): { line: number; at: number } {
+  indexJson(text);
+  const offs = idxAt.get(needle);
+  if (!offs || offs.length === 0) return { line: 1, at: from };
+  let lo = 0, hi = offs.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (offs[m]! < from) lo = m + 1; else hi = m; }
+  const at = lo < offs.length ? offs[lo]! : offs[0]!;
+  lo = 0; hi = nlAt.length;
   while (lo < hi) { const m = (lo + hi) >> 1; if (nlAt[m]! < at) lo = m + 1; else hi = m; }
   return { line: lo + 1, at };
 }

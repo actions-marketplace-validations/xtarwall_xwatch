@@ -5,6 +5,8 @@ export const MAX_FINDINGS_PER_FILE = 200;
 
 export class Ctx {
   findings: IacFinding[] = [];
+  /** hits past MAX_FINDINGS_PER_FILE (listed as one coverage entry, never silently lost). */
+  dropped = 0;
   coverage: IacCoverage[] = [];
   readonly file: string;
   readonly format: IacFormat;
@@ -12,7 +14,7 @@ export class Ctx {
   constructor(file: string, format: IacFormat, budget: Budget) { this.file = file; this.format = format; this.budget = budget; }
   hit(rule: RuleId, line: number, resource: string, detail?: string): void {
     this.budget.spend();
-    if (this.findings.length >= MAX_FINDINGS_PER_FILE) return;
+    if (this.findings.length >= MAX_FINDINGS_PER_FILE) { this.dropped++; return; }
     const resourceShort = resource.slice(0, 160);
     const key = `${rule}\0${line}\0${resourceShort}\0${detail ?? ""}`;
     if (this.findings.some((f) => `${f.rule}\0${f.line}\0${f.resource}\0${f.detail ?? ""}` === key)) return;

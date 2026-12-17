@@ -40,6 +40,10 @@ inputs:
     description: Optional. Spending cap per run in whole cents (DH_RUN_BUDGET_CENTS). Unset means no paid model call.
     required: false
     default: ""
+  include-detected:
+    description: "'true' also writes infrastructure-as-code findings (detected, not proven) into the SARIF upload as note-level results. Default 'false': SARIF stays proven-only (no exploit, no alert); the job log and the JSON summary show them either way."
+    required: false
+    default: "false"
 
 outputs:
   exit-code:
@@ -60,6 +64,11 @@ runs:
       with:
         node-version: "22"
 
+    - name: Install XWatch's pinned dependencies
+      shell: bash
+      # lockfile integrity (sha512) checked by npm ci; no install scripts; only XWatch's own runtime dependencies
+      run: cd "$GITHUB_ACTION_PATH" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error
+
     - name: XWatch scan
       id: scan
       shell: bash
@@ -69,6 +78,7 @@ runs:
         XW_AI_KEY: ${{ inputs.ai-key }}
         XW_AI_PROVIDER: ${{ inputs.ai-provider }}
         XW_BUDGET: ${{ inputs.run-budget-cents }}
+        XW_INCLUDE_DETECTED: ${{ inputs.include-detected }}
       run: |
         set -uo pipefail
         case "$XW_FAIL_ON" in confirmed|never) ;; *) echo "::error::XWatch: fail-on must be 'confirmed' or 'never'"; exit 2 ;; esac
@@ -97,6 +107,7 @@ runs:
         rm -f "$sarif" "$comment" "$summary"
         args=(scan --repo "$GITHUB_WORKSPACE" --sarif "$sarif" --comment "$comment" --json --fail-on "$XW_FAIL_ON")
         if [ -n "$base" ]; then args+=(--base "$base"); fi
+        case "$XW_INCLUDE_DETECTED" in true) args+=(--include-detected) ;; false|"") ;; *) echo "::error::XWatch: include-detected must be 'true' or 'false'"; exit 2 ;; esac
 
         # no workflow commands from anything the scan prints (repo-controlled text must never drive the runner)
         stop="xwatch-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"

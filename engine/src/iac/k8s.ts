@@ -58,7 +58,8 @@ function podSpec(spec: Value, ctx: Ctx, name: string, line: number): void {
     if (isTrue(get(sc, "privileged"))) ctx.hit("XW-K8S-PRIVILEGED", get(sc, "privileged")!.line || line, name, `container ${cname}`);
     const user = num(get(sc, "runAsUser")) ?? num(get(podSc, "runAsUser"));
     const nonRoot = get(sc, "runAsNonRoot") ?? get(podSc, "runAsNonRoot");
-    if (user === 0 || isFalse(nonRoot) || (!isTrue(nonRoot) && !(user !== undefined && user > 0))) ctx.hit("XW-K8S-RUN-AS-ROOT", c.line || line, name, `container ${cname}`);
+    // L3: runAsNonRoot false only means "not enforced"; an explicit non-zero runAsUser is still not root
+    if (user === 0 || (isFalse(nonRoot) && !(user !== undefined && user > 0)) || (!isTrue(nonRoot) && !(user !== undefined && user > 0))) ctx.hit("XW-K8S-RUN-AS-ROOT", c.line || line, name, `container ${cname}`);
     const l = secretInPairs(get(c, "env"));
     if (l) ctx.hit("XW-IAC-PLAIN-SECRET", l, name, `in ${name.split("/")[0]}.containers.env`);
   }
@@ -73,9 +74,10 @@ export function checkHelmValues(root: Value, ctx: Ctx): void {
       const at = path ? `${path}.${k}` : k;
       if (/securityContext$/i.test(k) && x.k === "obj") {
         if (isTrue(get(x, "privileged"))) ctx.hit("XW-K8S-PRIVILEGED", get(x, "privileged")!.line, "values", at);
-        if (num(get(x, "runAsUser")) === 0 || isFalse(get(x, "runAsNonRoot"))) ctx.hit("XW-K8S-RUN-AS-ROOT", x.line, "values", at);
+        const u = num(get(x, "runAsUser"));
+        if (u === 0 || (isFalse(get(x, "runAsNonRoot")) && !(u !== undefined && u > 0))) ctx.hit("XW-K8S-RUN-AS-ROOT", x.line, "values", at);
       }
-      if (k === "hostPath" && x.k !== "null" && !(x.k === "obj" && x.entries.size === 0) && !isFalse(x)) ctx.hit("XW-K8S-HOSTPATH", x.line, "values", at);
+      if (k === "hostPath" && x.k !== "null" && !(x.k === "obj" && x.entries.size === 0) && !(x.k === "str" && x.v.trim() === "") && !isFalse(x)) ctx.hit("XW-K8S-HOSTPATH", x.line, "values", at);
       if ((k === "env" || k === "extraEnv" || k === "extraEnvVars") && x.k === "list") {
         const l = secretInPairs(x);
         if (l) ctx.hit("XW-IAC-PLAIN-SECRET", l, "values", `in values.${at}`);

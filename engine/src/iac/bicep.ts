@@ -5,10 +5,45 @@
  * `unknown`. One linear tokenizer pass, one budget unit per token, nesting capped. `module` calls are not followed.
  */
 import type { ArmResource } from "./arm.ts";
-import { Budget, DepthExceeded, MAX_DEPTH, get, str, type Value } from "./model.ts";
+import { Budget, DepthExceeded, MAX_DEPTH, bracketDepthOver, get, str, type Value } from "./model.ts";
 
 type Tok = { t: "id" | "str" | "tmpl" | "num" | "p" | "nl"; v: string; line: number; s: number; e: number };
 export class BicepUnreadable extends Error {}
+
+const MAX_TMPL_NEST = 32;
+
+/** A '...' string at src[i]. Inside `${...}` braces are counted and nested '...' strings lexed, so
+ *  `'${replace(p, '}', '')}'` ends where Bicep ends it (REVIEW-XWIAC M2). A newline outside an interpolation, or the
+ *  end of the file, throws BicepUnreadable (a coverage entry). Escapes (`\'`, `\\`, `\${`) are read first. */
+function lexQuoted(src: string, i: number, budget: Budget, nest: number): { end: number; v: string; tmpl: boolean } {
+  if (nest > MAX_TMPL_NEST) throw new BicepUnreadable("string");
+  const n = src.length;
+  let v = "", tmpl = false;
+  i++;
+  for (;;) {
+    budget.spend();
+    if (i >= n) throw new BicepUnreadable("string");
+    const d = src[i]!;
+    if (d === "'") return { end: i + 1, v, tmpl };
+    if (d === "\n") throw new BicepUnreadable("string");
+    if (d === "\\" && i + 1 < n) { const e = src[i + 1]!; v += e === "n" ? "\n" : e === "t" ? "\t" : e; i += 2; continue; }
+    if (d === "$" && src[i + 1] === "{") {
+      tmpl = true;
+      let depth = 1; i += 2;
+      for (;;) {
+        budget.spend();
+        if (i >= n) throw new BicepUnreadable("string");
+        const x = src[i]!;
+        if (x === "'") { i = lexQuoted(src, i, budget, nest + 1).end; continue; }
+        if (x === "{") depth++;
+        else if (x === "}") { if (--depth === 0) { i++; break; } }
+        i++;
+      }
+      continue;
+    }
+    v += d; i++;
+  }
+}
 
 function tokenize(src: string, budget: Budget): Tok[] {
   const out: Tok[] = [];
@@ -30,16 +65,11 @@ function tokenize(src: string, budget: Budget): Tok[] {
       i = e + 3; continue;
     }
     if (c === "'") {
-      const s = i; let v = "", tmpl = false; i++;
-      while (i < n && src[i] !== "'") {
-        const d = src[i]!;
-        if (d === "\n") throw new BicepUnreadable("string");
-        if (d === "\\" && i + 1 < n) { const e = src[i + 1]!; v += e === "n" ? "\n" : e === "t" ? "\t" : e; i += 2; continue; }
-        if (d === "$" && src[i + 1] === "{") tmpl = true;
-        v += d; i++;
-      }
-      i++;
-      out.push({ t: tmpl ? "tmpl" : "str", v, line, s, e: Math.min(i, n) });
+      const s = i, l0 = line;
+      const q = lexQuoted(src, i, budget, 0);
+      for (let j = s; j < q.end; j++) if (src.charCodeAt(j) === 10) line++; // only inside ${...}
+      i = q.end;
+      out.push({ t: q.tmpl ? "tmpl" : "str", v: q.v, line: l0, s, e: i });
       continue;
     }
     if (/[A-Za-z_]/.test(c)) { const s = i; while (i < n && /[A-Za-z0-9_]/.test(src[i]!)) i++; out.push({ t: "id", v: src.slice(s, i), line, s, e: i }); continue; }
@@ -57,6 +87,7 @@ class Parser {
   i = 0;
   out: ArmResource[] = [];
   modules = 0;
+  strays = 0;
   readonly toks: Tok[];
   readonly src: string;
   readonly budget: Budget;
@@ -69,7 +100,7 @@ class Parser {
   /** skip to the end of a statement, across balanced brackets. */
   skipStatement() {
     let d = 0;
-    for (;;) { const t = this.peek(); if (!t) return; if (t.t === "nl" && d === 0) return; if (t.t === "p" && OPEN.has(t.v)) d++; if (t.t === "p" && CLOSE.has(t.v)) d--; this.next(); }
+    for (;;) { const t = this.peek(); if (!t) return; if (t.t === "nl" && d === 0) return; if (t.t === "p" && OPEN.has(t.v)) d++; if (t.t === "p" && CLOSE.has(t.v)) { if (d === 0) return; d--; } this.next(); } // never below 0 (M2)
   }
 
   file() {
@@ -80,13 +111,21 @@ class Parser {
       if (!t) break;
       if (t.t === "id" && t.v === "resource" && this.peek(1)?.t === "id" && this.peek(2)?.t === "str") { this.resource("", 0); continue; }
       if (t.t === "id" && t.v === "module") this.modules++;
+      const at = this.i;
       this.skipStatement();
+      if (this.i === at) { this.next(); this.strays++; } // a stray close bracket: step over it, counted (always move on)
     }
   }
 
   /** at `resource sym 'Type@ver' [existing] = [if (...)] {obj} | [for ...: {obj}]` */
+  /** nested child resources, counted apart from object depth (REVIEW-XWIAC L1: object() restarts its own depth). */
+  resDepth = 0;
   resource(parentType: string, depth: number) {
-    if (depth > 8) throw new DepthExceeded("depth");
+    if (depth > 8 || this.resDepth > 8) throw new DepthExceeded("depth");
+    this.resDepth++;
+    try { this.resourceBody(parentType); } finally { this.resDepth--; }
+  }
+  resourceBody(parentType: string) {
     const kw = this.next()!; this.next();
     const typeTok = this.next()!;
     const rawType = typeTok.v.split("@")[0]!;
@@ -101,7 +140,7 @@ class Parser {
       // [for x in xs: { ... }] or [for x in xs: if (...) { ... }]
       this.next();
       let d = 0;
-      while (this.peek() && !(d === 0 && this.isP(this.peek(), ":"))) { const t = this.next()!; if (t.t === "p" && OPEN.has(t.v)) d++; if (t.t === "p" && CLOSE.has(t.v)) d--; }
+      while (this.peek() && !(d === 0 && this.isP(this.peek(), ":"))) { const t = this.next()!; if (t.t === "p" && OPEN.has(t.v)) d++; if (t.t === "p" && CLOSE.has(t.v) && --d < 0) throw new BicepUnreadable("for"); }
       this.next();
       if (this.peek()?.v === "if") { this.next(); if (this.isP(this.peek(), "(")) this.balanced(); }
       if (this.isP(this.peek(), "{")) body = this.object(1, type);
@@ -179,7 +218,7 @@ class Parser {
       if (this.isP(t, "}")) { this.next(); break; }
       if (this.isP(t, ",")) { this.next(); continue; }
       if (t.t === "id" && t.v === "resource" && this.peek(1)?.t === "id" && this.peek(2)?.t === "str") { this.resource(type, depth); continue; }
-      if (t.t !== "id" && t.t !== "str") { this.skipStatement(); continue; }
+      if (t.t !== "id" && t.t !== "str") { const at = this.i; this.skipStatement(); if (this.i === at) throw new BicepUnreadable("object"); continue; }
       this.next();
       if (!this.isP(this.peek(), ":")) { this.skipStatement(); continue; }
       this.next();
@@ -189,8 +228,9 @@ class Parser {
   }
 }
 
-export function parseBicep(src: string, budget: Budget): { resources: ArmResource[]; modules: number } {
+export function parseBicep(src: string, budget: Budget): { resources: ArmResource[]; modules: number; strays: number } {
+  if (bracketDepthOver(src, MAX_DEPTH * 4)) throw new DepthExceeded("depth"); // cheap, before any recursion (L1)
   const p = new Parser(tokenize(src, budget), src, budget);
   p.file();
-  return { resources: p.out, modules: p.modules };
+  return { resources: p.out, modules: p.modules, strays: p.strays };
 }

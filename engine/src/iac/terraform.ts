@@ -27,7 +27,7 @@ export function collectTf(root: Value, ctx: Ctx, dir: TfDir): void {
 const MAX_POLICY_JSON = 256 * 1024;
 
 /** a policy attribute: jsonencode({...}) (an obj), a heredoc / string of JSON, or a reference to a policy document. */
-function policyValue(v: Value | undefined, dir: TfDir, budget: Budget): Value | undefined {
+function policyValue(v: Value | undefined, docs: Map<string, Value>, budget: Budget): Value | undefined {
   if (!v) return undefined;
   if (v.k === "obj") return v;
   if (v.k === "str") {
@@ -36,7 +36,7 @@ function policyValue(v: Value | undefined, dir: TfDir, budget: Budget): Value | 
   }
   if (v.k === "unknown") {
     const m = /^data\.aws_iam_policy_document\.([A-Za-z0-9_-]{1,128})\.json$/.exec(v.ref.trim());
-    if (m) { const d = dir.resources.find((r) => r.kind === "data" && r.type === "aws_iam_policy_document" && r.name === m[1]); if (d) return policyDoc(d.body); }
+    if (m) { const d = docs.get(m[1]!); if (d) return policyDoc(d); } // a Map built once per directory (REVIEW-XWIAC H2)
   }
   return undefined;
 }
@@ -69,8 +69,26 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
   const assoc = dir.resources.filter((r) => r.type === "aws_wafv2_web_acl_association" || r.type === "aws_wafregional_web_acl_association");
   const assocRefs = assoc.map((r) => refText(get(r.body, "resource_arn")) + " " + refText(get(r.body, "resource_id")));
   const wafUnresolved = dir.hasModules || assocRefs.some((t) => !/(aws_lb|aws_alb|aws_api_gateway_stage)\./.test(t));
-  const attached = (r: TfResource) => assocRefs.some((t) => t.includes(`${r.type}.${r.name}.`) || t.includes(`${r.type}.${r.name}[`));
-  const has = (type: string) => dir.resources.some((r) => r.type === type);
+  // Everything the per-resource checks look up is indexed ONCE here, so the loop below stays linear in the directory
+  // (REVIEW-XWIAC H2: a .some / .find per resource was quadratic across a directory's files).
+  const attachedIds = new Set<string>();
+  const ATTACH = /(aws_lb|aws_alb|aws_api_gateway_stage)\.([A-Za-z0-9_-]{1,128})[.[]/g;
+  for (const t of assocRefs) { budget.spend(); ATTACH.lastIndex = 0; for (let m = ATTACH.exec(t); m !== null; m = ATTACH.exec(t)) { budget.spend(); attachedIds.add(`${m[1]}.${m[2]}`); } }
+  const attached = (r: TfResource) => attachedIds.has(`${r.type}.${r.name}`);
+  const types = new Set<string>();
+  const docs = new Map<string, Value>();
+  // L5: a bucket whose separate public access block blocks AND ignores public ACLs is not exposed by its ACL
+  const aclBlocked = new Set<string>();
+  for (const r of dir.resources) {
+    budget.spend();
+    types.add(r.type);
+    if (r.kind === "data" && r.type === "aws_iam_policy_document" && !docs.has(r.name)) docs.set(r.name, r.body);
+    if (r.kind === "resource" && r.type === "aws_s3_bucket_public_access_block" && isTrue(get(r.body, "block_public_acls")) && isTrue(get(r.body, "ignore_public_acls"))) {
+      const m = /^aws_s3_bucket\.([A-Za-z0-9_-]{1,128})\.(id|bucket)$/.exec(refText(get(r.body, "bucket")).trim());
+      if (m) aclBlocked.add(m[1]!);
+    }
+  }
+  const has = (type: string) => types.has(type);
   const noWaf = (r: TfResource, detail: string) => {
     if (attached(r)) return;
     if (wafUnresolved) r.ctx.note(r.line, "waf_not_concluded");
@@ -85,10 +103,13 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
       if (r.type === "aws_iam_policy_document") { const l = wildcardStatementLine(policyDoc(b)); if (l) ctx.hit("XW-IAC-WILDCARD-IAM", l, `data.${id}`); }
       continue;
     }
+    if (a("dynamic") && r.type !== "aws_security_group") ctx.note(r.line, "dynamic_block_not_read");
     switch (r.type) {
       // ---- AWS ----
       case "aws_s3_bucket": case "aws_s3_bucket_acl": {
         const acl = str(a("acl"));
+        const bucketName = r.type === "aws_s3_bucket" ? r.name : (/^aws_s3_bucket\.([A-Za-z0-9_-]{1,128})\.(id|bucket)$/.exec(refText(a("bucket")).trim())?.[1] ?? "");
+        if ((acl === "public-read" || acl === "public-read-write") && aclBlocked.has(bucketName)) { ctx.note(a("acl")!.line, "acl_blocked_by_public_access_block"); break; }
         if (acl === "public-read" || acl === "public-read-write") ctx.hit("XW-IAC-PUBLIC-STORAGE", a("acl")!.line, id, `acl ${acl}`);
         break;
       }
@@ -98,7 +119,7 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
         }
         break;
       case "aws_s3_bucket_policy": {
-        const l = publicPrincipalLine(policyValue(a("policy"), dir, budget));
+        const l = publicPrincipalLine(policyValue(a("policy"), docs, budget));
         if (l) ctx.hit("XW-IAC-PUBLIC-STORAGE", l, id, "bucket policy allows anyone");
         break;
       }
@@ -122,6 +143,11 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
         break;
       case "aws_security_group":
         for (const ing of items(a("ingress"))) awsRule(ing, [...strs(get(ing, "cidr_blocks")), ...strs(get(ing, "ipv6_cidr_blocks"))], str(get(ing, "protocol")), ctx, id);
+        // L6: `dynamic "ingress" { content { ... } }` is read as one instance of the block (its literal values)
+        for (const dyn of items(a("dynamic"))) {
+          if (strs(get(dyn, "__labels"))[0] !== "ingress") continue;
+          for (const ing of items(get(dyn, "content"))) awsRule(ing, [...strs(get(ing, "cidr_blocks")), ...strs(get(ing, "ipv6_cidr_blocks"))], str(get(ing, "protocol")), ctx, id);
+        }
         break;
       case "aws_security_group_rule":
         if (str(a("type")) === "ingress") awsRule(b, [...strs(a("cidr_blocks")), ...strs(a("ipv6_cidr_blocks"))], str(a("protocol")), ctx, id);
@@ -130,12 +156,12 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
         awsRule(b, [...strs(a("cidr_ipv4")), ...strs(a("cidr_ipv6"))], str(a("ip_protocol")), ctx, id);
         break;
       case "aws_iam_policy": case "aws_iam_role_policy": case "aws_iam_user_policy": case "aws_iam_group_policy": {
-        const l = wildcardStatementLine(policyValue(a("policy"), dir, budget));
+        const l = wildcardStatementLine(policyValue(a("policy"), docs, budget));
         if (l) ctx.hit("XW-IAC-WILDCARD-IAM", l, id);
         break;
       }
       case "aws_iam_role":
-        for (const ip of items(a("inline_policy"))) { const l = wildcardStatementLine(policyValue(get(ip, "policy"), dir, budget)); if (l) { ctx.hit("XW-IAC-WILDCARD-IAM", l, id); break; } }
+        for (const ip of items(a("inline_policy"))) { const l = wildcardStatementLine(policyValue(get(ip, "policy"), docs, budget)); if (l) { ctx.hit("XW-IAC-WILDCARD-IAM", l, id); break; } }
         break;
       case "aws_lb": case "aws_alb": {
         const internal = a("internal");

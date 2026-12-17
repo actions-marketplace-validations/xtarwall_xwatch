@@ -153,10 +153,21 @@ ARM JSON, Bicep, Kubernetes manifests and Helm `values.yaml`. Folders named `tes
 
 **Detected, not proven.** These come from reading files, so they are never Confirmed: the terminal marks them
 `[detected]`, SARIF writes them at the `note` level with the message "Detected, not proven" (never warning or error),
-and they never change `scan`'s exit code. `xwatch scan --only-proven` leaves them out of SARIF. In CI the terminal
-prints counts per finding and the fix (no file names); file and line are in `--sarif`, `--json` and `xwatch check`.
-The GitHub Action runs XWatch from source with no install, so there the YAML formats (CloudFormation YAML,
-Kubernetes, Helm values) are listed as not understood; Terraform, Bicep, ARM and JSON templates are read.
+and they never change `scan`'s exit code. **SARIF stays proven-only by default** ("no exploit, no alert"): every
+SARIF result becomes a code-scanning alert, so the detected notes go into SARIF only when you opt in with
+`xwatch scan --include-detected` (GitHub Action input `include-detected: "true"`, default `"false"`); that run is then
+labelled `detected-notes-included`. Without the opt-in they are still shown in full in the terminal, `--json` and
+`xwatch check`. `xwatch scan --only-proven` leaves them out everywhere (SARIF, `--json` and the terminal) and wins over
+`--include-detected`. In CI the terminal prints counts per finding and the fix (no file names); file and line are in
+`--json`, `xwatch check` and, when opted in, `--sarif`. The GitHub Action installs XWatch's own pinned dependencies
+(`npm ci --omit=dev --ignore-scripts`, lockfile integrity checked), so every format is read there too; the YAML reader
+is loaded only from XWatch's own folder, never from a `node_modules` higher up on the runner.
+
+**Paths:** `.tf` and `.bicep` files are read first, then JSON / YAML whose head looks like infrastructure (other JSON
+and YAML never count against the caps). `test/` and `tests/` folders are read (`environments/test` is real
+infrastructure); fixture, generated and build-output folders (`fixtures`, `__fixtures__`, `__tests__`, `testdata`,
+`dist`, `build`, `coverage`) are skipped and listed as not read, one line per folder. Every cap (files, listing,
+size, findings) is listed, never silent.
 
 **Listed as not understood, never guessed:** Helm `templates/` (not rendered), Pulumi programs (`Pulumi.yaml` is noted;
 the program code is read by the language packs, not as infrastructure), Terraform JSON (`.tf.json`), module calls
