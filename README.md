@@ -1,11 +1,34 @@
-# XWatch: open-source app security for coding agents that alerts only on a proven exploit
+<h1 align="center">XWatch: open-source app security that alerts only on a proven exploit</h1>
 
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/xtarwall/xwatch/blob/main/LICENSE)
-[![npm](https://img.shields.io/npm/v/@xtarwall/xwatch)](https://www.npmjs.com/package/@xtarwall/xwatch)
-[![JSR](https://jsr.io/badges/@xtarwall/xwatch)](https://jsr.io/@xtarwall/xwatch)
-[![xtarwall/xwatch MCP server](https://glama.ai/mcp/servers/xtarwall/xwatch/badges/score.svg)](https://glama.ai/mcp/servers/xtarwall/xwatch)
+<p align="center">
+  No exploit, no alert. Runs on your laptop, in any CI, or inside your coding agent.
+</p>
+
+<p align="center">
+  <a href="https://github.com/xtarwall/xwatch/blob/main/LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue"></a>
+  <a href="https://www.npmjs.com/package/@xtarwall/xwatch"><img alt="npm" src="https://img.shields.io/npm/v/@xtarwall/xwatch"></a>
+  <a href="https://jsr.io/@xtarwall/xwatch"><img alt="JSR" src="https://jsr.io/badges/@xtarwall/xwatch"></a>
+  <a href="https://github.com/marketplace/actions/xwatch-by-xtarwall"><img alt="GitHub Marketplace: XWatch by Xtarwall" src="https://img.shields.io/badge/GitHub%20Marketplace-XWatch%20by%20Xtarwall-blue?logo=github"></a>
+  <a href="https://glama.ai/mcp/servers/xtarwall/xwatch"><img alt="xtarwall/xwatch MCP server" src="https://glama.ai/mcp/servers/xtarwall/xwatch/badges/score.svg"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#point-it-at-your-app">Quick start</a> ·
+  <a href="#how-xwatch-works">How it works</a> ·
+  <a href="#github-action">GitHub Action</a> ·
+  <a href="https://xtarwall.com/">xtarwall.com</a>
+</p>
 
 **XWatch is a free, open-source security check for your app and every change you make to it.** Ask your coding agent to check your app, or run `xwatch check`: with no setup and no AI key, XWatch maps your app, finds the weak spots and writes the fix your coding agent can apply. It raises an alert only when a test actually reproduced the problem: no exploit, no alert. Everything else is a Suspected finding, shown with its fix. It runs on your laptop, in CI, or inside any coding agent that can run a local MCP server (setup below for Claude Code, Codex and Cursor). The client is open source; its brain is a free Xtarwall service that receives a coded summary of your app, never your code ([How XWatch works](#how-xwatch-works)).
+
+| At a glance | |
+|---|---|
+| **What it is** | A security check for your app and every change you make to it. It maps the app, finds the weak spots and writes the fix; only a problem a test actually reproduced is an alert. |
+| **Where it runs** | On your laptop (the `xwatch` command), in CI (a [GitHub Action](#github-action) is ready-made) or inside any coding agent that can run a local MCP server (setup shown for Claude Code, Codex and Cursor as examples). It reads JavaScript and TypeScript apps, and from 0.2.4 Python apps (FastAPI, Flask and Django, checked against test apps); more languages and cloud setup files are being added. |
+| **What leaves your machine** | Nothing until you allow it once. Then only a coded summary of your app's map, with a random install id and a repository tag that cannot identify the repository: no code, no file names, no route names. The optional expert path calls the AI provider you choose, with your own key. Details: [How XWatch works](#how-xwatch-works). |
+| **Licence** | AGPL-3.0 for the client in this repository. Its brain is a free Xtarwall service. |
+| **Cost** | Free. The brain has daily limits; over them, XWatch runs its offline checks. |
 
 ## What it does
 
