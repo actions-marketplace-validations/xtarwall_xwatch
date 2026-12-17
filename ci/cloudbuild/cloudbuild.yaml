@@ -1,0 +1,41 @@
+# XWatch on Google Cloud Build: scan a pull request's change. SETUP SHOWN FOR Google Cloud Build (not yet run there).
+# Use with a GitHub pull-request trigger (it sets $_BASE_BRANCH). Pin the image by the digest printed in the XWatch
+# release notes. Exit 1 = a Confirmed finding; 2 = error. Set the artifacts bucket below; Cloud Build uploads artifacts
+# only when the build succeeds, so on a Confirmed finding read the report in the xwatch step's log.
+steps:
+  # Fetch the base branch into origin/<branch> (unshallow first if the trigger cloned shallow). Any failure stops the
+  # build. Stop too when the base already contains HEAD: that would scan nothing and pass.
+  - id: fetch-base
+    name: gcr.io/cloud-builders/git
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        if [ -f .git/shallow ]; then git fetch --quiet --unshallow origin; fi
+        git fetch --quiet origin "+refs/heads/$_BASE_BRANCH:refs/remotes/origin/$_BASE_BRANCH"
+        [ "$$(git merge-base "origin/$_BASE_BRANCH" HEAD)" != "$$(git rev-parse HEAD)" ] || { echo "origin/$_BASE_BRANCH already contains HEAD; nothing to scan"; exit 1; }
+  # The image runs as uid 10001 and XWatch runs git with no global config, so that user must own the checkout.
+  - id: chown
+    name: gcr.io/cloud-builders/git
+    entrypoint: chown
+    args: ["-R", "10001:10001", "/workspace"]
+  # Reports are written outside the repo (/tmp), then copied to /workspace/xwatch-out, the only folder kept between steps.
+  - id: xwatch
+    name: ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
+    entrypoint: sh
+    args:
+      - -c
+      - |
+        code=0
+        xwatch scan --base "origin/$_BASE_BRANCH" --sarif /tmp/xwatch.sarif --comment /tmp/xwatch.md --fail-on confirmed || code=$$?
+        mkdir -p /workspace/xwatch-out && cp /tmp/xwatch.sarif /tmp/xwatch.md /workspace/xwatch-out/ 2>/dev/null || true
+        exit $$code
+substitutions:
+  _BASE_BRANCH: main
+artifacts:
+  objects:
+    location: gs://REPLACE_WITH_YOUR_BUCKET/xwatch/
+    paths: ["xwatch-out/*"]
+options:
+  logging: CLOUD_LOGGING_ONLY

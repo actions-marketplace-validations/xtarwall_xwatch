@@ -18,7 +18,8 @@ import { BrainClient, NO_ANSWER_TEXT, brainEndpoint, type BrainEndpoint, type Fe
 import { METHODS, type Severity, type Summary } from "../brain/schema-v1.ts";
 import { createAppMapper } from "../mapper/adapter.ts";
 import type { CoverageEntry } from "../mapper/types.ts";
-import { RepoRefusal, within } from "../mcp/repo.ts";
+import { RepoRefusal, resolveRepo, within } from "../mcp/repo.ts";
+import { IAC_REASONS, RULES as IAC_RULES, findingText, scanIac, type IacReport } from "../iac/index.ts";
 import { XDEFEND_OFFER } from "../defend/add-xdefend.ts";
 
 export type ConsentAnswer = "allow" | "not_now" | "dismissed";
@@ -37,12 +38,16 @@ export interface AppCheckDeps {
   powBits?: number;
   /** One-line notices for the human (e.g. "setting up your free brain key…"); stderr or the MCP log, never stdout. */
   onNotice?: (line: string) => void;
+  /** Infrastructure as code (engine/src/iac): local only, never sent. false = skip; a function = test seam. */
+  iac?: false | ((repoTop: string) => Promise<IacReport>);
 }
 
 /** A route a local code check flagged (mapper `localChecks`): read from code on this machine, never sent. */
 export interface LocalCheck { kind: "sql_concat"; method: string; path: string; file: string; line: number }
 
-export interface ReportFinding { sev: Severity; cwe: string; title: string; fix: string[]; xguardKind: boolean; method: string; path: string; file: string; line: number }
+/** origin (for exports only; the terminal report does not print it): "local" = a code check on this machine,
+ *  "baseline" = the offline public checks, "brain" = suspected by the free Xtarwall brain. */
+export interface ReportFinding { sev: Severity; cwe: string; title: string; fix: string[]; xguardKind: boolean; method: string; path: string; file: string; line: number; origin?: "local" | "baseline" | "brain" }
 export interface NotAssessed { method: string; path: string; file: string; line: number; reason: string }
 
 export interface AppCheckResult {
@@ -59,6 +64,8 @@ export interface AppCheckResult {
    *  here from this result. Empty when XWATCH_NO_TIPS is set. */
   tips: string[];
   sentLog: string | null;
+  /** Infrastructure as code read on this machine: "detected, not proven", never sent (null = not run or failed). */
+  infra?: IacReport | null;
 }
 
 const SEV_ORDER: Severity[] = ["critical", "high", "medium", "low"];
@@ -112,7 +119,7 @@ export function baselineFindings(s: Summary): { h: string; sev: Severity; cwe: s
 /** Local code checks (public, well-known): they read code on this machine, so they run in both modes and are never sent. */
 export function localFindings(checks: readonly LocalCheck[]): ReportFinding[] {
   return checks.filter((c) => c.kind === "sql_concat").map((c) => ({
-    sev: "high" as const, cwe: "CWE-89", xguardKind: true, method: c.method, path: c.path, file: c.file, line: c.line,
+    sev: "high" as const, cwe: "CWE-89", xguardKind: true, origin: "local" as const, method: c.method, path: c.path, file: c.file, line: c.line,
     title: "This route builds its database query by joining request input into the SQL text, so a caller may be able to change the query (SQL injection).",
     fix: [
       "Pass request values as query parameters ($1 or ?) with the values in a separate array, never joined into the SQL text.",
@@ -173,6 +180,8 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
   const mapper = deps.mapper ?? createAppMapper();
   const facts = await mapper.map(repoTop);
   const built = buildSummary(facts, { repoTag: tag });
+  // infrastructure as code: read locally after the summary is built, from its own module; it never touches `built`
+  const infra = deps.iac === false ? null : await (deps.iac ?? (async (top: string) => scanIac(await resolveRepo(top))))(repoTop).catch(() => null);
 
   // Coverage: the mapper's not-understood list (minus its own cap entries: buildSummary applies the caps and lists
   // those routes itself) + what buildSummary left out.
@@ -200,9 +209,9 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
   const liveRoutes = count(facts, (t) => t.some((x) => x === "money" || x === "credits" || x === "ai_call" || x === "personal_data"));
 
   const reattach = (h: string): HandleTarget | undefined => built.handles.get(h);
-  const toReport = (f: { h: string; sev: Severity; cwe: string; title: string; fix: string[]; xguardKind?: boolean }): ReportFinding | null => {
+  const toReport = (f: { h: string; sev: Severity; cwe: string; title: string; fix: string[]; xguardKind?: boolean }, origin: "brain" | "baseline"): ReportFinding | null => {
     const t = reattach(f.h);
-    return t ? { sev: f.sev, cwe: f.cwe, title: f.title, fix: [...f.fix], xguardKind: f.xguardKind === true, method: t.method, path: t.path, file: t.file, line: t.line } : null;
+    return t ? { sev: f.sev, cwe: f.cwe, title: f.title, fix: [...f.fix], xguardKind: f.xguardKind === true, method: t.method, path: t.path, file: t.file, line: t.line, origin } : null;
   };
   const local = localFindings(mapper.last?.localChecks ?? []);
   const noTips = tipsHidden(deps.env);
@@ -230,7 +239,7 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
       const client = new BrainClient({ home, endpoint, install, fetch: deps.fetch, now: deps.now, powBits: deps.powBits, onNotice: deps.onNotice });
       const res = await client.check(built.body, new Set(built.handles.keys()));
       if (res.ok) {
-        const findings = [...res.answer.findings.map(toReport).filter((f): f is ReportFinding => f !== null), ...local].sort(sortF);
+        const findings = [...res.answer.findings.map((f) => toReport(f, "brain")).filter((f): f is ReportFinding => f !== null), ...local].sort(sortF);
         const closing = res.answer.closing.map((l) => (l.text.startsWith(l.product) ? l.text : `${l.product}: ${l.text}`)); // brain-int's lines already open with the product name
         let tips = closing.length ? closing : clientTips(findings, picture, liveRoutes);
         if (closing.length && local.length) {
@@ -241,14 +250,14 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
         }
         return {
           mode: "online", offlineWhy: null, consent, picture, checked: res.answer.coverage.routesChecked, areas: res.answer.coverage.areas,
-          findings, notAssessed, closing, tips: noTips ? [] : tips, sentLog,
+          findings, notAssessed, closing, tips: noTips ? [] : tips, sentLog, infra,
         };
       }
       why = res.why;
     }
   }
-  const findings = [...baselineFindings(built.summary).map(toReport).filter((f): f is ReportFinding => f !== null), ...local].sort(sortF);
-  return { mode: "offline", offlineWhy: why, consent, picture, checked: built.summary.routes.length, areas: null, findings, notAssessed, closing: [], tips: noTips ? [] : clientTips(findings, picture, liveRoutes), sentLog };
+  const findings = [...baselineFindings(built.summary).map((f) => toReport(f, "baseline")).filter((f): f is ReportFinding => f !== null), ...local].sort(sortF);
+  return { mode: "offline", offlineWhy: why, consent, picture, checked: built.summary.routes.length, areas: null, findings, notAssessed, closing: [], tips: noTips ? [] : clientTips(findings, picture, liveRoutes), sentLog, infra };
 }
 
 // ---- rendering ----
@@ -262,6 +271,13 @@ export interface Escapers { text: (s: string) => string; code: (s: string) => st
 export const PLAIN: Escapers = { text: plainSafe, code: plainSafe };
 
 const NA_SHOWN = 50;
+
+/** THE findings the terminal shows for this run. renderReport and every export (`xwatch check --format`) read this
+ *  one function, so a future trim of the free terminal can never silently leave the exports wider (his 17 Dec 2026
+ *  pick: an export carries exactly what the terminal shows; the free-tier line is his call). */
+export function shownFindings(r: Pick<AppCheckResult, "findings">): readonly ReportFinding[] {
+  return r.findings;
+}
 
 export function renderReport(r: AppCheckResult, esc: Escapers = PLAIN): string {
   const L: string[] = ["XWatch: checking your app (no attacks are run)", ""];
@@ -279,11 +295,12 @@ export function renderReport(r: AppCheckResult, esc: Escapers = PLAIN): string {
     else if (r.offlineWhy === "consent" && r.consent === "off") L.push("   Why offline: the free Xtarwall brain is off on this machine (`xwatch brain allow` turns it on).");
   }
   L.push("");
-  const n = (s: Severity) => r.findings.filter((f) => f.sev === s).length;
+  const shown = shownFindings(r);
+  const n = (s: Severity) => shown.filter((f) => f.sev === s).length;
   const counts = SEV_ORDER.filter((s) => n(s) > 0).map((s) => `${n(s)} ${s}`).join(", ");
-  L.push(`3. Suspected weak spots: ${r.findings.length}${counts ? `  (${counts})` : ""}`);
-  if (r.findings.length === 0) L.push("   None found by these checks. That is not proof there are none (see what was not assessed).");
-  for (const f of r.findings) {
+  L.push(`3. Suspected weak spots: ${shown.length}${counts ? `  (${counts})` : ""}`);
+  if (shown.length === 0) L.push("   None found by these checks. That is not proof there are none (see what was not assessed).");
+  for (const f of shown) {
     L.push(`   [${f.sev}]  ${esc.code(`${f.method} ${f.path}`)}   ${esc.code(`${f.file}:${f.line}`)}`);
     L.push(`           ${esc.text(f.title)} (${f.cwe})`);
     L.push("           Fix:");
@@ -298,7 +315,27 @@ export function renderReport(r: AppCheckResult, esc: Escapers = PLAIN): string {
   }
   if (r.notAssessed.length > NA_SHOWN) L.push(`   ... and ${r.notAssessed.length - NA_SHOWN} more`);
   L.push("");
+  const inf = r.infra;
+  if (inf && (inf.filesRead > 0 || inf.notUnderstood.length > 0)) {
+    const fm = Object.entries(inf.formats).map(([k, n]) => `${n} ${k}`).join(", ");
+    L.push(`5. Infrastructure as code: ${inf.findings.length} detected, not proven  (${inf.filesRead} file${inf.filesRead === 1 ? "" : "s"} read${fm ? `: ${fm}` : ""})`);
+    if (inf.findings.length === 0 && inf.filesRead > 0) L.push("   Nothing found by these checks. That is not proof there is nothing (see what was not understood).");
+    for (const f of inf.findings) {
+      const rule = IAC_RULES[f.rule];
+      L.push(`   [detected]  ${esc.code(f.resource)}   ${esc.code(`${f.file}:${f.line}`)}`);
+      L.push(`           ${esc.text(findingText(f))} (${rule.cwe}, ${f.rule})`);
+      L.push("           Fix:");
+      rule.fix.forEach((s, i) => L.push(`             ${i + 1}. ${esc.text(s)}`));
+    }
+    if (inf.notUnderstood.length) {
+      L.push(`   Not understood: ${inf.notUnderstood.length}`);
+      for (const a of inf.notUnderstood.slice(0, NA_SHOWN)) L.push(`   ${esc.code(`${a.file}${a.line ? `:${a.line}` : ""}`)}  ${IAC_REASONS[a.reason] ?? a.reason}`);
+      if (inf.notUnderstood.length > NA_SHOWN) L.push(`   ... and ${inf.notUnderstood.length - NA_SHOWN} more`);
+    }
+    L.push("");
+  }
   L.push("Suspected means it looks weak in the code; nothing was attacked or proven.");
+  if (inf && inf.findings.length) L.push("Detected (infrastructure) means a setting in a file looks exposed; nothing was attacked or proven, and nothing about it was sent.");
   if (r.sentLog) L.push("", `What was sent to the brain: ${esc.code(r.sentLog)} (no code, no file names, no route names)`);
   if (r.mode === "offline" && r.offlineWhy === "consent" && r.consent !== "off") L.push("", CONSENT_FALLBACK);
   L.push("", XDEFEND_OFFER);

@@ -1,0 +1,27 @@
+{
+  "summary": {
+    "app": {
+      "framework": "unknown",
+      "frameworkMajor": 0,
+      "auth": "unknown",
+      "authProvider": "unknown",
+      "dataStore": "unknown",
+      "deployHint": "unknown"
+    },
+    "routes": [],
+    "deps": []
+  },
+  "handles": {},
+  "coverage": [
+    {
+      "file": "api/user.php",
+      "line": 1,
+      "reason": "unparsed_export"
+    },
+    {
+      "file": "index.php",
+      "line": 1,
+      "reason": "unparsed_export"
+    }
+  ]
+}

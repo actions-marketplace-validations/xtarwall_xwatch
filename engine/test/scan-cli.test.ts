@@ -51,7 +51,7 @@ const activeEnv = { DH_TARGET: FIXTURE_TARGET, DH_MCP_ACTIVE_CONSENT: FIXTURE_TA
 
 test("parseScanArgs: defaults, both flag forms, and refusals", () => {
   const d = parseScanArgs([], "/w");
-  assert.deepEqual(d, { repo: "/w", base: undefined, sarif: undefined, comment: undefined, json: false, failOn: "confirmed", active: false });
+  assert.deepEqual(d, { repo: "/w", base: undefined, sarif: undefined, comment: undefined, json: false, failOn: "confirmed", active: false, onlyProven: false, includeDetected: false });
   const a = parseScanArgs(["--repo", "r", "--base=origin/main", "--sarif", "/o/x.sarif", "--comment=c.md", "--json", "--fail-on", "never"], "/w");
   assert.equal(a.repo, "/w/r");
   assert.equal(a.base, "origin/main");

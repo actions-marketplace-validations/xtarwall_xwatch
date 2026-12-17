@@ -7,7 +7,13 @@
  * the repo checks, ref validation and git hardening of repo.ts. This module only parses arguments and writes files.
  *
  *   xwatch scan [--repo <dir>] [--base <ref>] [--sarif <file>] [--comment <file>] [--json]
- *               [--fail-on confirmed|never] [--active]
+ *               [--fail-on confirmed|never] [--active] [--only-proven] [--include-detected]
+ *
+ * Infrastructure as code in the repo (engine/src/iac) is read locally too: SARIF carries each finding as a `note`
+ * ("detected, not proven", never warning / error), --json carries them in full, and the terminal prints counts per
+ * rule with the fix in our own words (never repo text). They never change the exit code. SARIF stays proven-only by
+ * default ("no exploit, no alert"): the notes go into SARIF only with --include-detected (the run is then labelled
+ * "detected notes included"). --only-proven leaves them out everywhere, and wins over --include-detected.
  *
  * Exit codes: 0 ok · 1 a Confirmed finding and --fail-on confirmed (the default) · 2 error or bad arguments.
  *
@@ -24,9 +30,11 @@ import { toSarifString } from "../report/sarif.ts";
 import { renderPrComment, COMMENT_MARKER } from "../report/pr-comment.ts";
 import { mdInlineCode } from "../report/md-escape.ts";
 import { PRODUCT_NAME } from "../brand.ts";
+import { exportArgsFrom, ExportArgsError, EXPORT_USAGE, EXPORT_VALUE_FLAGS, EXPORT_BOOL_FLAGS, fromScan, writeExports, exportRepoId, type ExportArgs } from "../export/index.ts";
+import { RULES as IAC_RULES, countsByRule, scanIac, toDetectedNotes, type IacReport } from "../iac/index.ts";
 
 export const SCAN_USAGE =
-  "usage: xwatch scan [--repo <dir>] [--base <ref>|auto] [--sarif <file>] [--comment <file>] [--json] [--fail-on confirmed|never] [--active]";
+  "usage: xwatch scan [--repo <dir>] [--base <ref>|auto] [--sarif <file>] [--comment <file>] [--json] [--fail-on confirmed|never] [--active] [--include-detected] " + EXPORT_USAGE;
 
 export class ScanUsageError extends Error {}
 
@@ -38,13 +46,18 @@ export interface ScanCliArgs {
   json: boolean;
   failOn: "confirmed" | "never";
   active: boolean;
+  onlyProven: boolean;
+  /** write the IaC "detected, not proven" notes into SARIF too (off by default: SARIF results become alerts). */
+  includeDetected: boolean;
+  /** --format/--out: the export files (engine/src/export). */
+  export?: ExportArgs;
 }
 
-const VALUE_FLAGS = new Set(["--repo", "--base", "--sarif", "--comment", "--fail-on"]);
-const BOOL_FLAGS = new Set(["--json", "--active"]);
+const VALUE_FLAGS = new Set<string>(["--repo", "--base", "--sarif", "--comment", "--fail-on", ...EXPORT_VALUE_FLAGS]);
+const BOOL_FLAGS = new Set<string>(["--json", "--active", "--only-proven", "--include-detected", ...EXPORT_BOOL_FLAGS]);
 
 /** Parse `scan`'s arguments (argv after the word `scan`). Throws ScanUsageError; never touches the disk or git. */
-export function parseScanArgs(argv: readonly string[], cwd: string): ScanCliArgs {
+export function parseScanArgs(argv: readonly string[], cwd: string, env: { [k: string]: string | undefined } = {}): ScanCliArgs {
   const seen = new Map<string, string | true>();
   for (let i = 0; i < argv.length; i++) {
     const raw = argv[i]!;
@@ -72,7 +85,18 @@ export function parseScanArgs(argv: readonly string[], cwd: string): ScanCliArgs
     try { validateRef(base); } catch (e) { throw new ScanUsageError(e instanceof Error ? e.message.replace(/^baseRef/, "--base") : "bad --base"); }
   }
   const path = (k: string) => { const v = seen.get(k) as string | undefined; return v === undefined ? undefined : resolve(cwd, v); };
+  let exp: ExportArgs | undefined;
+  // --only-proven is shared with the IaC strict mode, so on its own it does not ask for an export; any other
+  // export flag does, and exportArgsFrom then also reads --only-proven as the export's strict mode.
+  const asksExport = [...EXPORT_VALUE_FLAGS, ...EXPORT_BOOL_FLAGS.filter((f) => f !== "--only-proven")].some((k) => seen.has(k));
+  if (asksExport) {
+    try { exp = exportArgsFrom(seen, cwd, env); } catch (e) { if (e instanceof ExportArgsError) throw new ScanUsageError(e.message); throw e; }
+  }
+  // both would be tool XWatch, category xwatch/: GitHub refuses two such runs in one upload, and in two uploads one
+  // replaces the other. Pick one (--format sarif supersedes --sarif).
+  if (exp?.formats.includes("sarif") && seen.has("--sarif")) throw new ScanUsageError("--sarif and --format sarif write the same code-scanning run: use one (--format sarif supersedes --sarif)");
   return {
+    ...(exp ? { export: exp } : {}),
     repo: path("--repo") ?? resolve(cwd),
     base,
     sarif: path("--sarif"),
@@ -80,6 +104,8 @@ export function parseScanArgs(argv: readonly string[], cwd: string): ScanCliArgs
     json: seen.has("--json"),
     failOn,
     active: seen.has("--active"),
+    onlyProven: seen.has("--only-proven"),
+    includeDetected: seen.has("--include-detected"),
   };
 }
 
@@ -136,14 +162,14 @@ const HINTS: Record<string, string> = {
 export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo, seams: ScanSeams = {}): Promise<number> {
   let args: ScanCliArgs;
   try {
-    args = parseScanArgs(argv, io.cwd);
+    args = parseScanArgs(argv, io.cwd, env as { [k: string]: string | undefined });
   } catch (e) {
     io.stderr(`xwatch scan: ${e instanceof Error ? e.message : String(e)}\n${SCAN_USAGE}\n`);
     return 2;
   }
   try {
     const resolved = await resolveRepo(args.repo); // before loadWatchConfig: nothing from env is loaded yet
-    await refuseInsideRepo(resolved.top, env, [args.sarif, args.comment]);
+    await refuseInsideRepo(resolved.top, env, [args.sarif, args.comment, args.export?.out]);
     const cfg = await loadWatchConfig(env, seams);
     let baseRef = args.base;
     if (baseRef === "auto") {
@@ -157,8 +183,12 @@ export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo
     const r = await watch.scan({ repoPath: args.repo, baseRef, active: args.active || undefined });
     const raw = watch.rawFindings();
     const confirmed = r.counts.confirmed;
+    // infrastructure as code: local, read-only, never part of the exit code; a failure here never fails the scan
+    const infra: IacReport | null = args.onlyProven ? null : await scanIac(resolved).catch(() => null);
+    // SARIF is proven-only unless the caller opts in (REVIEW-XWIAC M6): every SARIF result is an alert in code scanning
+    const detected = args.includeDetected && infra && infra.findings.length ? toDetectedNotes(infra) : undefined;
 
-    if (args.sarif) await writeOut(args.sarif, toSarifString(raw, { toolVersion: WATCH_VERSION, category: "xwatch/" }) + "\n");
+    if (args.sarif) await writeOut(args.sarif, toSarifString(raw, { toolVersion: WATCH_VERSION, category: "xwatch/", ...(detected ? { detected } : {}) }) + "\n");
     if (args.comment) {
       // public PR comments are world-readable: the proof is ALWAYS redacted here; the full proof is only in SARIF.
       let md: string;
@@ -180,9 +210,17 @@ export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo
       await writeOut(args.comment, md + "\n");
     }
 
+    if (args.export) {
+      // only Confirmed findings: the terminal and the PR comment show Suspected ones as a count only (parity)
+      const repoId = await exportRepoId(args.export, resolved.top, env as { [k: string]: string | undefined }, (l) => io.stderr(`xwatch scan: note: ${l}\n`));
+      const written = await writeExports(fromScan(raw, { repoId }), args.export, { repoTop: resolved.top, repoId, toolVersion: WATCH_VERSION, sarifCategory: "xwatch/" });
+      io.stderr(`xwatch scan: wrote ${written.length} export file(s): ${written.join(", ") || "none (no findings for ASFF)"}\n`);
+    }
+
     const code = confirmed > 0 && args.failOn === "confirmed" ? 1 : 0;
     if (args.json) {
-      io.stdout(JSON.stringify({ ...r, exitCode: code }) + "\n");
+      const inf = infra && (infra.filesRead > 0 || infra.findings.length > 0) ? { infra: { detectedNotProven: true, filesRead: infra.filesRead, formats: infra.formats, findings: infra.findings, notUnderstood: infra.notUnderstood } } : {};
+      io.stdout(JSON.stringify({ ...r, exitCode: code, ...inf }) + "\n");
     } else {
       const c = r.counts;
       io.stdout(
@@ -190,6 +228,14 @@ export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo
           `confirmed ${c.confirmed}, suspected ${c.suspected}, no issue ${c.no_issue}, not assessed ${c.not_assessed}; ` +
           `ledger ${r.ledger.valid ? "verified" : "BROKEN"}\n`,
       );
+      if (infra && infra.filesRead > 0) {
+        // counts per rule and the fix, in our own words only: no file names or other repo text in a CI log
+        io.stdout(`Infrastructure as code: ${infra.findings.length} detected, not proven (${infra.filesRead} file(s) read, ${infra.notUnderstood.length} not understood); file and line in --sarif, --json or \`xwatch check\`\n`);
+        for (const [rule, n] of countsByRule(infra.findings)) {
+          const info = IAC_RULES[rule as keyof typeof IAC_RULES];
+          io.stdout(`  ${rule} x${n}: ${info.title} Fix: ${info.fix[0]}\n`);
+        }
+      }
     }
     if (!r.ledger.valid) {
       io.stderr("xwatch scan: the signed ledger did not verify\n");

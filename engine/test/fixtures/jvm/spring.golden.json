@@ -1,0 +1,423 @@
+{
+  "summary": {
+    "app": {
+      "framework": "unknown",
+      "frameworkMajor": 0,
+      "auth": "session",
+      "authProvider": "custom",
+      "dataStore": "postgres",
+      "deployHint": "unknown"
+    },
+    "routes": [
+      {
+        "h": "r1",
+        "method": "DELETE",
+        "shape": [
+          "lit:admin",
+          "lit:other",
+          "param"
+        ],
+        "guard": "session",
+        "ownerCheck": "no",
+        "touches": [
+          "personal_data",
+          "admin"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r2",
+        "method": "DELETE",
+        "shape": [
+          "lit:admin",
+          "lit:auth",
+          "param"
+        ],
+        "guard": "admin",
+        "ownerCheck": "unknown",
+        "touches": [
+          "admin"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r3",
+        "method": "GET",
+        "shape": [
+          "lit:admin",
+          "lit:other"
+        ],
+        "guard": "admin",
+        "ownerCheck": "unknown",
+        "touches": [
+          "admin"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r4",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:other"
+        ],
+        "guard": "session",
+        "ownerCheck": "unknown",
+        "touches": [
+          "ai_call"
+        ],
+        "validatesInput": "yes",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r5",
+        "method": "POST",
+        "shape": [
+          "lit:auth",
+          "lit:auth"
+        ],
+        "guard": "unknown",
+        "ownerCheck": "unknown",
+        "touches": [
+          "personal_data",
+          "credentials"
+        ],
+        "validatesInput": "yes",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r6",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "lit:billing"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [
+          "money"
+        ],
+        "validatesInput": "no",
+        "rateLimited": "no",
+        "idempotency": "no",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r7",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "lit:billing"
+        ],
+        "guard": "session",
+        "ownerCheck": "unknown",
+        "touches": [
+          "money"
+        ],
+        "validatesInput": "yes",
+        "rateLimited": "no",
+        "idempotency": "yes",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r8",
+        "method": "GET",
+        "shape": [
+          "lit:other",
+          "lit:other",
+          "param"
+        ],
+        "guard": "session",
+        "ownerCheck": "no",
+        "touches": [
+          "personal_data"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r9",
+        "method": "GET",
+        "shape": [
+          "lit:other",
+          "lit:other",
+          "param",
+          "lit:other"
+        ],
+        "guard": "session",
+        "ownerCheck": "yes",
+        "touches": [
+          "personal_data"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r10",
+        "method": "POST",
+        "shape": [
+          "lit:webhook",
+          "lit:billing"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [
+          "money",
+          "webhook"
+        ],
+        "validatesInput": "no",
+        "rateLimited": "no",
+        "idempotency": "no",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r11",
+        "method": "POST",
+        "shape": [
+          "lit:webhook",
+          "lit:billing"
+        ],
+        "guard": "signature",
+        "ownerCheck": "unknown",
+        "touches": [
+          "money",
+          "webhook"
+        ],
+        "validatesInput": "no",
+        "rateLimited": "no",
+        "idempotency": "yes",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r12",
+        "method": "GET",
+        "shape": [
+          "lit:other"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r13",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "param",
+          "lit:billing"
+        ],
+        "guard": "session",
+        "ownerCheck": "no",
+        "touches": [
+          "money"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "no",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r14",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "param",
+          "lit:other"
+        ],
+        "guard": "session",
+        "ownerCheck": "yes",
+        "touches": [
+          "money"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "yes",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r15",
+        "method": "GET",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "param"
+        ],
+        "guard": "session",
+        "ownerCheck": "yes",
+        "touches": [
+          "money"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r16",
+        "method": "GET",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "lit:other",
+          "param"
+        ],
+        "guard": "session",
+        "ownerCheck": "yes",
+        "touches": [
+          "money"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      }
+    ],
+    "deps": [
+      "stripe",
+      "openai",
+      "pg"
+    ]
+  },
+  "handles": {
+    "r1": {
+      "file": "src/main/java/com/example/shop/AdminController.java",
+      "line": 20,
+      "method": "DELETE",
+      "path": "/admin/users/:id"
+    },
+    "r2": {
+      "file": "src/main/java/com/example/shop/AdminController.java",
+      "line": 27,
+      "method": "DELETE",
+      "path": "/admin/sessions/:sid"
+    },
+    "r3": {
+      "file": "src/main/java/com/example/shop/AdminController.java",
+      "line": 32,
+      "method": "GET",
+      "path": "/admin/stats"
+    },
+    "r4": {
+      "file": "src/main/java/com/example/shop/AssistController.java",
+      "line": 20,
+      "method": "POST",
+      "path": "/api/assist"
+    },
+    "r5": {
+      "file": "src/main/java/com/example/shop/AuthController.java",
+      "line": 23,
+      "method": "POST",
+      "path": "/auth/login"
+    },
+    "r6": {
+      "file": "src/main/java/com/example/shop/BillingController.java",
+      "line": 15,
+      "method": "POST",
+      "path": "/api/billing/charge"
+    },
+    "r7": {
+      "file": "src/main/java/com/example/shop/BillingController.java",
+      "line": 25,
+      "method": "POST",
+      "path": "/api/billing/topup"
+    },
+    "r8": {
+      "file": "src/main/java/com/example/shop/CustomerController.java",
+      "line": 17,
+      "method": "GET",
+      "path": "/api/customers/:id"
+    },
+    "r9": {
+      "file": "src/main/java/com/example/shop/CustomerController.java",
+      "line": 24,
+      "method": "GET",
+      "path": "/api/customers/:id/profile"
+    },
+    "r10": {
+      "file": "src/main/java/com/example/shop/WebhookController.java",
+      "line": 24,
+      "method": "POST",
+      "path": "/webhooks/stripe-unsigned"
+    },
+    "r11": {
+      "file": "src/main/java/com/example/shop/WebhookController.java",
+      "line": 35,
+      "method": "POST",
+      "path": "/webhooks/stripe"
+    },
+    "r12": {
+      "file": "src/main/kotlin/com/example/shop/HealthController.kt",
+      "line": 8,
+      "method": "GET",
+      "path": "/health"
+    },
+    "r13": {
+      "file": "src/main/kotlin/com/example/shop/OrderController.kt",
+      "line": 17,
+      "method": "POST",
+      "path": "/api/orders/:id/refund"
+    },
+    "r14": {
+      "file": "src/main/kotlin/com/example/shop/OrderController.kt",
+      "line": 25,
+      "method": "POST",
+      "path": "/api/orders/:id/cancel"
+    },
+    "r15": {
+      "file": "src/main/kotlin/com/example/shop/OrderController.kt",
+      "line": 36,
+      "method": "GET",
+      "path": "/api/orders/:id"
+    },
+    "r16": {
+      "file": "src/main/kotlin/com/example/shop/OrderController.kt",
+      "line": 36,
+      "method": "GET",
+      "path": "/api/orders/by-id/:id"
+    }
+  },
+  "coverage": [
+    {
+      "file": "src/main/java/com/example/shop/BillingController.java",
+      "line": 32,
+      "reason": "unsupported_method",
+      "method": "HEAD"
+    },
+    {
+      "file": "src/main/java/com/example/shop/CustomerController.java",
+      "line": 31,
+      "reason": "dynamic_path",
+      "method": "GET"
+    },
+    {
+      "file": "src/main/java/com/example/shop/LegacyController.java",
+      "line": 10,
+      "reason": "any_method"
+    }
+  ]
+}

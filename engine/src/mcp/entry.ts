@@ -22,5 +22,5 @@ export async function startMcp(): Promise<void> {
     process.exit(1);
   }
   await runStdio(new XtarwallWatch(cfg));
-  process.stderr.write(`${WATCH_NAME}: MCP server on stdio · ${cfg.candidates.length} candidate(s) · model ${cfg.models.adapters.length ? cfg.models.tiers.map((t) => t.adapter).join(" + ") : cfg.modelKeyVars.length ? "key set but unused, mock" : "mock (no key)"}\n`);
+  process.stderr.write(`${WATCH_NAME}: MCP server on stdio · ${cfg.candidates.length} candidate(s) · model ${cfg.models.adapters.length ? cfg.models.tiers.map((t) => t.adapter).join(" + ") : cfg.models.tiers.length ? "configured but off (see status), mock" : cfg.modelKeyVars.length ? "key set but unused, mock" : "mock (no key)"}\n`);
 }

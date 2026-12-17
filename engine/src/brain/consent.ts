@@ -4,10 +4,9 @@
  * only by `xwatch brain allow` / `xwatch brain off` on a human's terminal, or by an MCP elicitation answered by the
  * human in the coding tool. No tool argument, flag or environment variable can grant it.
  */
-import { open } from "node:fs/promises";
-import { constants as FS } from "node:fs";
 import { join } from "node:path";
 import { ensurePrivateDir, writeFileAtomic } from "../util/safe-write.ts";
+import { openNoFollow, privateModeProblem, type PlatformSeam } from "../util/private-file.ts";
 import { assertOutsideRepos } from "./sent-log.ts";
 
 /** The Brain API Terms version the yes is for. PLACEHOLDER until the page is published: set it to the page's
@@ -40,10 +39,10 @@ export class ConsentError extends Error {}
 
 const FILE = "consent.json";
 
-export async function readConsent(home: string): Promise<ConsentRecord | null> {
+export async function readConsent(home: string, seam?: PlatformSeam): Promise<ConsentRecord | null> {
   let fh;
   try {
-    fh = await open(join(home, FILE), FS.O_RDONLY | FS.O_NOFOLLOW);
+    fh = await openNoFollow(join(home, FILE), seam);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return null;
@@ -53,7 +52,8 @@ export async function readConsent(home: string): Promise<ConsentRecord | null> {
   try {
     const st = await fh.stat();
     if (!st.isFile() || st.size > 1024) throw new ConsentError("consent.json is malformed");
-    if ((st.mode & 0o077) !== 0) throw new ConsentError("consent.json is readable by other users; run: chmod 600 on it");
+    const why = privateModeProblem(st.mode, join(home, FILE), seam);
+    if (why) throw new ConsentError(`consent.json ${why}`);
     let o: Record<string, unknown>;
     try { o = JSON.parse(await fh.readFile("utf8")); } catch { throw new ConsentError("consent.json is malformed"); }
     if (!o || o.v !== 1 || !["allowed", "off", "not_now"].includes(o.state as string) || typeof o.terms !== "string" || typeof o.at !== "string") {

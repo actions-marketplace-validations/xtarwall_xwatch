@@ -24,24 +24,29 @@ export class GeminiAdapter extends VendorAdapter {
   }
   protected path(): string { return `/v1beta/models/${this.model}:generateContent`; }
   protected headers(key: string): Record<string, string> { return { "x-goog-api-key": key }; }
-  protected body(r: { system?: string; prompt: string }): unknown {
-    return {
-      ...(r.system ? { systemInstruction: { parts: [{ text: r.system }] } } : {}),
-      contents: [{ role: "user", parts: [{ text: r.prompt }] }],
-      generationConfig: { maxOutputTokens: this.maxOutputTokens },
-    };
-  }
-  protected parse(json: unknown): ParsedReply {
-    const j = (json ?? {}) as { candidates?: unknown; promptFeedback?: { blockReason?: unknown }; usageMetadata?: Record<string, unknown> };
-    const cands = Array.isArray(j.candidates) ? j.candidates as { finishReason?: unknown; content?: { parts?: unknown } }[] : [];
-    const first = cands[0];
-    const parts = Array.isArray(first?.content?.parts) ? first!.content!.parts as { text?: unknown; thought?: unknown }[] : [];
-    const text = parts.filter((p) => typeof p?.text === "string" && p.thought !== true).map((p) => p.text as string).join("");
-    const refused = !!j.promptFeedback?.blockReason || !first || (typeof first.finishReason === "string" && BLOCKED.has(first.finishReason));
-    const u = j.usageMetadata ?? {};
-    // both counts must be present, else usage is "missing" and the call is charged the estimate
-    const inp = tokenCount(u.promptTokenCount), cand = tokenCount(u.candidatesTokenCount);
-    const out = cand === undefined ? undefined : cand + (tokenCount(u.thoughtsTokenCount) ?? 0);
-    return { text, refused, inputTokens: inp, outputTokens: out };
-  }
+  protected body(r: { system?: string; prompt: string }): unknown { return geminiBody(r, this.maxOutputTokens); }
+  protected parse(json: unknown): ParsedReply { return geminiParse(json); }
+}
+
+/** XW-MODEL: the generateContent request and reply, shared with vertex.ts (Gemini on Vertex AI uses the same shape). */
+export function geminiBody(r: { system?: string; prompt: string }, maxOutputTokens: number): unknown {
+  return {
+    ...(r.system ? { systemInstruction: { parts: [{ text: r.system }] } } : {}),
+    contents: [{ role: "user", parts: [{ text: r.prompt }] }],
+    generationConfig: { maxOutputTokens },
+  };
+}
+
+export function geminiParse(json: unknown): ParsedReply {
+  const j = (json ?? {}) as { candidates?: unknown; promptFeedback?: { blockReason?: unknown }; usageMetadata?: Record<string, unknown> };
+  const cands = Array.isArray(j.candidates) ? j.candidates as { finishReason?: unknown; content?: { parts?: unknown } }[] : [];
+  const first = cands[0];
+  const parts = Array.isArray(first?.content?.parts) ? first!.content!.parts as { text?: unknown; thought?: unknown }[] : [];
+  const text = parts.filter((p) => typeof p?.text === "string" && p.thought !== true).map((p) => p.text as string).join("");
+  const refused = !!j.promptFeedback?.blockReason || !first || (typeof first.finishReason === "string" && BLOCKED.has(first.finishReason));
+  const u = j.usageMetadata ?? {};
+  // both counts must be present, else usage is "missing" and the call is charged the estimate
+  const inp = tokenCount(u.promptTokenCount), cand = tokenCount(u.candidatesTokenCount);
+  const out = cand === undefined ? undefined : cand + (tokenCount(u.thoughtsTokenCount) ?? 0);
+  return { text, refused, inputTokens: inp, outputTokens: out };
 }

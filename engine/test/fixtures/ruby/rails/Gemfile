@@ -1,0 +1,9 @@
+source "https://rubygems.org"
+gem "rails", "~> 8.0.1"
+gem "pg", "~> 1.5"
+gem "devise"
+gem "pundit"
+gem "stripe"
+gem "ruby-openai"
+# gem "anthropic" (commented out: never a tag)
+gem "acme-internal-gem", path: "../acme"

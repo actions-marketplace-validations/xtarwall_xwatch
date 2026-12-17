@@ -25,7 +25,7 @@
 | At a glance | |
 |---|---|
 | **What it is** | A security check for your app and every change you make to it. It maps the app, finds the weak spots and writes the fix; only a problem a test actually reproduced is an alert. |
-| **Where it runs** | On your laptop (the `xwatch` command), in CI (a [GitHub Action](#github-action) is ready-made) or inside any coding agent that can run a local MCP server (setup shown for Claude Code, Codex and Cursor as examples). It reads JavaScript and TypeScript apps, and from 0.2.4 Python apps (FastAPI, Flask and Django, checked against test apps); more languages and cloud setup files are being added. |
+| **Where it runs** | On your laptop (the `xwatch` command), in CI (a [GitHub Action](#github-action) is ready-made) or inside any coding agent that can run a local MCP server (setup shown for Claude Code, Codex and Cursor as examples). It reads JavaScript and TypeScript apps, from 0.2.4 Python apps (FastAPI, Flask and Django, checked against test apps), and in the next release Java and Kotlin apps (Spring Boot / Spring MVC with Spring Security, and Ktor, checked against test apps), Go apps (net/http, chi, gin, echo and fiber, checked against test apps), PHP apps (Laravel route files and Symfony `#[Route]` attributes, checked against test apps), Rust apps (axum and actix-web, checked against test apps), C# apps on ASP.NET Core (minimal APIs and controllers, checked against test apps) and Ruby apps (Rails routes and controller callbacks, Sinatra routes and filters, checked against test apps); more languages and cloud setup files are being added. |
 | **What leaves your machine** | Nothing until you allow it once. Then only a coded summary of your app's map, with a random install id and a repository tag that cannot identify the repository: no code, no file names, no route names. The optional expert path calls the AI provider you choose, with your own key. Details: [How XWatch works](#how-xwatch-works). |
 | **Licence** | AGPL-3.0 for the client in this repository. Its brain is a free Xtarwall service. |
 | **Cost** | Free. The brain has daily limits; over them, XWatch runs its offline checks. |
@@ -35,7 +35,7 @@
 - **Change-aware.** Scans staged, unstaged and untracked changes against `HEAD` or a base branch, not the whole repo every time.
 - **Four honest states.** Every finding is **Confirmed** (a test reproduced it, with proof), **Suspected**, **No issue** or **Not assessed**. Only Confirmed is an alert.
 - **Passive by default.** Nothing is executed against anything until you give consent for one named target and a live scope grant; active tests run only against the short-lived copy you name, never production.
-- **No AI key to start.** The zero-config check and the offline checks use no AI model. The expert path uses your own key: Anthropic, OpenAI, Google Gemini or Groq. With no key set, every model call goes to an offline mock and costs nothing; a paid call needs a run budget you set.
+- **No AI key to start.** The zero-config check and the offline checks use no AI model. The expert path uses your own model: Anthropic, OpenAI, Google Gemini or Groq, any OpenAI-compatible endpoint (local Ollama, LM Studio, vLLM or llama.cpp included), Azure OpenAI, Vertex AI or Amazon Bedrock. With no key set, every model call goes to an offline mock and costs nothing; a paid call needs a run budget you set.
 - **Built for the flaws that cost money.** Free credits drained, browser-only quotas, AI endpoints anyone can call on your bill, one tenant reading another's data.
 
 ### The engine behind it, measured
@@ -98,6 +98,45 @@ claude mcp add xwatch --scope user -e DH_MCP_ALLOWED_ROOTS="$HOME/code" -- npx -
 
 Every variable is in [Environment](#environment) below.
 
+## Run it anywhere (no Node needed)
+
+Starting with the next release, every version also ships in two forms that need no Node.js on the machine:
+
+- **Container image** `ghcr.io/xtarwall/xwatch:<version>` (and `:0`), for Linux x64 and arm64. It runs as a non-root
+  user, works with a read-only root file system, and needs no network for `check` or `scan`:
+
+  ```bash
+  docker run --rm --read-only --tmpfs /tmp --network none --user "$(id -u):$(id -g)" -v "$PWD:/repo" ghcr.io/xtarwall/xwatch:0 check
+  ```
+
+  The user inside the container must own the folder you mount (XWatch runs git with no global git config), hence
+  `--user "$(id -u):$(id -g)"`. Where a CI cannot do that (its clone belongs to another user), `XWATCH_TRUST_REPO_OWNER=1`
+  trusts that one checkout instead; the [`ci/`](ci/) setups show both. For a coding agent on a machine without Node, the MCP server runs the same way:
+
+  ```bash
+  docker run -i --rm --user "$(id -u):$(id -g)" -v "$HOME/code:$HOME/code" -e DH_MCP_ALLOWED_ROOTS="$HOME/code" ghcr.io/xtarwall/xwatch:0 mcp
+  ```
+
+- **One executable file** per platform on each [GitHub Release](https://github.com/xtarwall/xwatch/releases):
+  `xwatch-linux-x64`, `xwatch-linux-arm64`, `xwatch-darwin-arm64`, `xwatch-darwin-x64`, `xwatch-windows-x64.exe`,
+  with `SHA256SUMS`. git 2.40 or newer is still needed for `scan`. Verify a file before you run it
+  (`gh attestation verify <file> --repo xtarwall/xwatch`, or `sha256sum -c SHA256SUMS --ignore-missing`). The macOS
+  files are signed ad hoc, not notarized: a copy downloaded through a browser is held back by Gatekeeper, so download
+  with `curl -LO`, or, after verifying, run `xattr -d com.apple.quarantine xwatch-darwin-*` once. The Windows `.exe` is
+  not Authenticode-signed, so SmartScreen asks once before its first run. On Windows the files XWatch keeps are private
+  through your user profile's permissions, and XWatch warns when `XWATCH_HOME` points outside the profile.
+  `DH_CANDIDATES` (the expert path) needs the npm package or the image: a single executable cannot load a module from disk.
+
+Both carry a GitHub build provenance attestation: `gh attestation verify <file> --repo xtarwall/xwatch` (for the image,
+`oci://ghcr.io/xtarwall/xwatch:<version>@sha256:<digest>`). Every code change in this repository builds both and runs them on
+test apps (`check`, `scan` and an MCP handshake), the binaries with Node removed from the path. A release pushes the
+image only after the exact bytes it pushes have passed the same tests.
+
+**Other CI systems.** [`ci/`](ci/) has ready-to-copy setups that run the image, pinned by digest, for GitLab CI,
+Bitbucket Pipelines, Azure Pipelines, AWS CodeBuild, Google Cloud Build, Jenkins and CircleCI. They are setups shown
+for those systems, checked against each one's published schema where one exists; the GitHub Action below is the one that runs on every
+pull request here.
+
 ## How XWatch works
 
 XWatch has two parts. The client in this repository is open source; its brain is a free Xtarwall service.
@@ -128,6 +167,53 @@ XWatch finds weak spots; [XDefend](https://www.npmjs.com/package/@xtarwall/xdefe
 Ask your coding agent to "add XDefend to this app" (the `xtarwall_add_xdefend` tool), or run `xwatch defend`. XWatch maps the app on your machine, detects the framework and returns the install command, the exact lines for it in observe mode and the file they go in, how to switch to block later, two or three decoys picked from your app's map (an unlinked admin-looking route that none of your routes serves, a canary key you configure only by its sha256, a honey record on a route that reads customer data) and what XDefend does not cover. XWatch never edits your code and makes no network call for this; your agent applies the steps after you ask.
 
 XDefend guards JavaScript servers: it has ready-made middleware for Express-style servers (Express, Connect, `node:http`) and a fetch handler for Cloudflare Workers, and any other framework calls the guard's public `decide()` from a hook or middleware (the steps do this for Fastify and Hono on those runtimes). Next.js is not a documented XDefend runtime: the steps say so, use its middleware (`proxy.ts` from Next.js 16) and list what that setup misses. For a framework XWatch does not recognise, it says so instead of guessing.
+
+## Infrastructure as code (read on your machine, shown in full)
+
+`xwatch check` and `xwatch scan` also read the infrastructure files in your repository and show every finding with
+its fix, free. Nothing about your infrastructure is sent anywhere: the summary sent to the free brain is exactly the
+same with or without these files.
+
+**What is read:** Terraform (`.tf`), CloudFormation (YAML / JSON, SAM included), CDK output (`cdk.out/*.template.json`),
+ARM JSON, Bicep, Kubernetes manifests and Helm `values.yaml`. Folders named `test`, `tests`, `fixtures`, `testdata`,
+`node_modules`, `vendor`, `.terraform` and `.github` are skipped.
+
+**What is found.** Each kind below has a planted fixture and a safe twin in the tests for every format it applies to (Terraform on AWS, Google Cloud and Azure; CloudFormation; CDK output; ARM; Bicep; Kubernetes; Helm values). Some resource types in the examples are checked by the same code but not yet planted in a fixture of their own: EFS, Redshift and ElastiCache encryption, `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule`, Cloud Functions, App Service settings, classic Front Door and CloudFormation API Gateway stages.
+
+| Finding | Examples of what triggers it |
+|---|---|
+| Public storage | S3 public ACL, a bucket policy open to `*`, the public access block turned off; GCS `allUsers` / `allAuthenticatedUsers`; Azure blob public access, public containers |
+| Unencrypted data | RDS instance or cluster without storage encryption, EBS / EFS / Redshift / ElastiCache encryption turned off, Azure SQL transparent data encryption off |
+| Admin or database port open to the internet | `0.0.0.0/0`, `::/0`, `*` or `Internet` on SSH, RDP, WinRM, VNC, MySQL, Postgres, SQL Server, Oracle, MongoDB, Redis, Elasticsearch and similar ports (security groups, GCP firewalls, Cloud SQL authorised networks, Azure NSGs) |
+| `*` on `*` permissions | AWS IAM policies (inline, managed, policy documents), Azure role definitions with `actions: ["*"]` |
+| Public entry with no WAF | internet-facing AWS application load balancers and API Gateway stages with no WAF association, Azure Application Gateway without WAF, Front Door with no security policy, GCP external backend services without a Cloud Armor policy |
+| Plain secrets in environment settings | Lambda, ECS, Cloud Run, Cloud Functions, App Service / Function apps, Container Apps, Kubernetes and Helm env values that look like a secret (by shape: provider key formats, or a literal under a name such as `*_PASSWORD` / `*_TOKEN` / `*_SECRET`). The value is never printed: the report says only where it is |
+| Kubernetes | privileged containers, `hostPath` volumes, containers that may run as root, namespaces with workloads and no NetworkPolicy, Ingress without TLS |
+
+**Detected, not proven.** These come from reading files, so they are never Confirmed: the terminal marks them
+`[detected]`, SARIF writes them at the `note` level with the message "Detected, not proven" (never warning or error),
+and they never change `scan`'s exit code. **SARIF stays proven-only by default** ("no exploit, no alert"): every
+SARIF result becomes a code-scanning alert, so the detected notes go into SARIF only when you opt in with
+`xwatch scan --include-detected` (GitHub Action input `include-detected: "true"`, default `"false"`); that run is then
+labelled `detected-notes-included`. Without the opt-in they are still shown in full in the terminal, `--json` and
+`xwatch check`. `xwatch scan --only-proven` leaves them out everywhere (SARIF, `--json` and the terminal) and wins over
+`--include-detected`. In CI the terminal prints counts per finding and the fix (no file names); file and line are in
+`--json`, `xwatch check` and, when opted in, `--sarif`. The GitHub Action installs XWatch's own pinned dependencies
+(`npm ci --omit=dev --ignore-scripts`, lockfile integrity checked), so every format is read there too; the YAML reader
+is loaded only from XWatch's own folder, never from a `node_modules` higher up on the runner.
+
+**Paths:** `.tf` and `.bicep` files are read first, then JSON / YAML whose head looks like infrastructure (other JSON
+and YAML never count against the caps). `test/` and `tests/` folders are read (`environments/test` is real
+infrastructure); fixture, generated and build-output folders (`fixtures`, `__fixtures__`, `__tests__`, `testdata`,
+`dist`, `build`, `coverage`) are skipped and listed as not read, one line per folder. Every cap (files, listing,
+size, findings) is listed, never silent.
+
+**Listed as not understood, never guessed:** Helm `templates/` (not rendered), Pulumi programs (`Pulumi.yaml` is noted;
+the program code is read by the language packs, not as infrastructure), Terraform JSON (`.tf.json`), module calls
+(Terraform and Bicep modules are not followed), expressions and references (variables, functions, `!Ref`, ARM
+`[parameters()]`) which are never evaluated, and files too large, too deep or unparsable. A missing WAF or
+NetworkPolicy is only reported when nothing that could hold it was left unread. Not yet read: Google Cloud IAM
+wildcards (Google Cloud has no `*` permission), CloudFront, Pulumi YAML resources.
 
 ## What it doesn't cover yet
 
@@ -218,8 +304,36 @@ XWatch calls the model provider you choose, with your key, from your machine. Su
   `XTARWALL_MODEL_CHEAP_PRICE` / `XTARWALL_MODEL_FRONTIER_PRICE` to `"<in $/1M>,<out $/1M>"`; without a price an
   unknown model is refused.
 - A vendor-neutral `DH_MODEL_API_KEY` (or `XTARWALL_MODEL_KEY_FILE`) is used only when every tier names the same
-  vendor, so a key is never sent to another vendor's host. There is no base-URL variable: hosts are fixed.
+  vendor, so a key is never sent to another vendor's host. These four providers keep fixed hosts.
 - With no key set, every model call goes to an offline mock and costs nothing.
+
+### Any other model provider
+
+Name the provider in `XTARWALL_MODEL_CHEAP` (and optionally `XTARWALL_MODEL_FRONTIER`; left unset, it runs the same
+model). These providers are never picked on their own, have no built-in price and never use another provider's key or
+the vendor-neutral key.
+
+| Provider | Model id | Endpoint and key |
+|---|---|---|
+| Any OpenAI-compatible server (OpenRouter, Together, Fireworks, DeepSeek, Mistral, xAI, LM Studio, vLLM, llama.cpp) | `openai-compatible:<model>` | `XWATCH_MODEL_BASE_URL` (e.g. `https://openrouter.ai/api/v1`, `http://127.0.0.1:1234/v1`); key `XWATCH_MODEL_API_KEY_FILE` or `XWATCH_MODEL_API_KEY`, or none for a local server |
+| Ollama | `ollama:<model>` (e.g. `ollama:llama3.1:8b`) | `XWATCH_OLLAMA_BASE_URL`, default `http://127.0.0.1:11434/v1`; no key |
+| Azure OpenAI / Azure AI Foundry (Azure OpenAI deployments) | `azure-openai:<deployment>` | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION` (default `2024-10-21`); `AZURE_OPENAI_API_KEY(_FILE)`, or an Entra ID token in `AZURE_OPENAI_AD_TOKEN(_FILE)` |
+| Google Vertex AI (Gemini) | `vertex:<model>` | `XWATCH_VERTEX_PROJECT` or `GOOGLE_CLOUD_PROJECT`, `XWATCH_VERTEX_LOCATION` (default `global`); an access token in `XWATCH_VERTEX_ACCESS_TOKEN_FILE` (read again before every call; e.g. `gcloud auth print-access-token > file`) or `XWATCH_VERTEX_ACCESS_TOKEN` |
+| Amazon Bedrock (Converse API) | `bedrock:<model id>` (e.g. `bedrock:amazon.nova-micro-v1:0`) | `AWS_REGION`; `AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`), or the `AWS_PROFILE` section of `~/.aws/credentials` (signed with SigV4; `credential_process` and SSO are never run) |
+
+- **Price:** set `XTARWALL_MODEL_CHEAP_PRICE` (and `_FRONTIER_PRICE` if the tiers differ) to your provider's
+  `"<in $/1M>,<out $/1M>"`. XWatch never guesses a price; without one the tier is refused. For a free model on this
+  machine (a loopback URL) you may declare `"0,0"`, and then also set `DH_RUN_BUDGET_CENTS=0`. A remote endpoint can
+  never be declared free; a remote price below 0.01 $ per 1M tokens is accepted but flagged in status.
+- **Endpoints:** https only; plain http only to `127.0.0.1`, `localhost` (sent to 127.0.0.1, never looked up) or
+  `[::1]`. No user name, password, query, fragment, `@`, backslash, whitespace or encoded `.` `/` `\` in the URL; write
+  the host in its plain form (no `:443`, no `127.1`). Redirects are never followed.
+- **Bedrock regions:** commercial and GovCloud regions; the China (`cn-*`) and ISO partitions are refused.
+- **Key files** must be absolute paths to a regular file (not a symbolic link) that only you can read (`chmod 600`;
+  not checked on Windows), at most 64 KB.
+- **What is tested:** each of these adapters is tested against a local fake server (request shape, auth header, no key
+  in errors, timeout, oversized reply, redirect refusal), and the Bedrock signing against AWS's published SigV4 test
+  vectors. They have not been run against the real services; a real-endpoint check needs your account.
 
 `xtarwall_status` shows which vendor and models are in use and which key variables are set, never their values.
 
@@ -227,7 +341,7 @@ XWatch calls the model provider you choose, with your key, from your machine. Su
 
 | Variable | Meaning |
 |---|---|
-| `DH_CANDIDATES` | Absolute path to a module that `export default`s your candidate list (needs `DH_TARGET`). For the shape, see [the test fixture](https://github.com/xtarwall/xwatch/blob/main/engine/test/mcp-candidates.fixture.ts). Expert path. Without it, `xwatch check` maps the app itself (zero-config) and a change scan lists the changed files. |
+| `DH_CANDIDATES` | Absolute path to a module that `export default`s your candidate list (needs `DH_TARGET`). For the shape, see [the test fixture](https://github.com/xtarwall/xwatch/blob/main/engine/test/mcp-candidates.fixture.ts). Expert path; not in the single executable files (use the npm package or the image). Without it, `xwatch check` maps the app itself (zero-config) and a change scan lists the changed files. |
 | `DH_TARGET` | The scope target your grants name. Shown only as a sha256 prefix. |
 | `DH_GRANTS` | Absolute path to a JSON array of `{orgId, target, tier, expiresAt}` scope grants. |
 | `DH_MCP_ACTIVE_CONSENT` | Set to the exact `DH_TARGET` to allow active tests on it. |
@@ -237,6 +351,7 @@ XWatch calls the model provider you choose, with your key, from your machine. Su
 | `DH_MCP_LEDGER_DIR` | Absolute directory (outside the repo) to also write each run's sealed chain. |
 | `DH_MCP_ALLOWED_ROOTS` | `:`-separated absolute folders that may be scanned. |
 | `XWATCH_NO_TIPS` | Set to `1` to hide the closing "When you need more" block of the check report (CLI and MCP). |
+| `XWATCH_TRUST_REPO_OWNER` | Set to `1` in a CI container whose user does not own the checkout: git's "dubious ownership" guard is lifted for that one checkout (`-c safe.directory=<its top>`); hooks, fsmonitor, external diff and filter drivers stay off. Leave it unset everywhere else. |
 
 A `.ts` module in `DH_CANDIDATES` is loaded by your own Node, so it needs a Node that strips types for files outside
 `node_modules` (22.18+ or 23.6+ by default); a `.js` or `.mjs` module works everywhere.
@@ -247,6 +362,7 @@ A `.ts` module in `DH_CANDIDATES` is loaded by your own Node, so it needs a Node
 xwatch mcp                                    # stdio MCP server (what coding agents run)
 xwatch a2a serve [--host h] [--port p] [--allow-remote]   # A2A 1.0 agent
 xwatch scan [--repo dir] [--base ref|auto] [--sarif file] [--comment file] [--json] [--fail-on confirmed|never]
+            [--format sarif|asff|ocsf|scc|sentinel[,…] --out dir [--only-proven]]   # see "Send results to your security tools"
 ```
 
 `xwatch scan` runs one change scan from the command line or CI. It uses the same logic and the same gates as the
@@ -274,6 +390,88 @@ DH_A2A_TOKEN_SHA256_FILE=~/.xtarwall/a2a.sha256 xwatch a2a serve --port 8787
 The Agent Card is at `GET /.well-known/agent-card.json`; JSON-RPC 2.0 is at `POST /a2a/v1` with a bearer token whose
 sha256 is in that file. It binds to loopback unless you pass `--allow-remote`. Clients send `A2A-Version: 1.0`.
 In CI, start it in the job, call `scan_changes` on the checked-out repo, and fail the job on a Confirmed finding.
+
+## Send results to your security tools
+
+`xwatch check` and `xwatch scan` can also write their results as files in the formats security teams already use.
+XWatch **only writes files**: it has no cloud SDK, makes no cloud call and never holds cloud credentials. The upload
+is one line of your own cloud CLI, run by you or your CI job with your own login.
+
+```bash
+xwatch check --format sarif,asff,ocsf,scc,sentinel --out "$RUNNER_TEMP/xwatch" \
+  --asff-account 123456789012 --asff-region eu-west-1 \
+  --scc-source organizations/123/sources/456
+```
+
+| `--format` | File(s) in `--out` | For |
+|---|---|---|
+| `sarif` | `xwatch.sarif` (SARIF 2.1.0) | GitHub code scanning and other tools that read SARIF |
+| `asff` | `xwatch-asff-001.json`, `-002.json`, … (≤100 findings each) | AWS Security Hub (`BatchImportFindings`) |
+| `ocsf` | `xwatch.ocsf.json` (OCSF 1.10.0 Detection Finding, class 2004, a JSON array) | OCSF tools (Amazon Security Lake takes OCSF as Parquet: convert first) |
+| `scc` | `xwatch.scc.json` (one `findings.patch` body per finding) | Google Security Command Center |
+| `sentinel` | `xwatch-sentinel-001.json`, `-002.json`, … (rows for the Logs Ingestion API, each file under its 1 MB limit) | Microsoft Sentinel / Azure Monitor Log Analytics |
+
+What goes in: exactly what the terminal shows for that run, nothing hidden and nothing more. For `check`, every
+finding with its fix steps, file and line; for `scan`, the Confirmed findings (the terminal shows the others as counts).
+No file contents, code, secrets, proof-of-concept or captured evidence go into any export. Exports also carry, as
+labels, where each result came from (`origin`: local check, offline public check or brain), the repo id below and, for
+proven results, the proof's sha256 digest. Routes listed as "Not assessed" are not exported. `scan --sarif` and
+`scan --format sarif` write the same code-scanning run, so use one (`--format sarif` supersedes `--sarif`); giving both is
+refused.
+
+How sure each result is, in every format:
+
+- **Proven** (an executed XGuard proof): its real severity.
+- **Everything else** (found by reading the code on this machine, or suspected by the free brain): the lowest level of
+  each format (SARIF `note`, ASFF `INFORMATIONAL`, OCSF `severity_id` 1, SCC `LOW`, Sentinel `Informational`) and
+  labelled **"detected, not proven"**. The check's own rating is kept as text (`checkSeverity`), never as the
+  severity. `--only-proven` exports proven results only.
+
+Each finding has a stable id built from the repo, the rule and where it is (not the line number or the wording), so a
+re-import updates the same finding instead of adding a copy. The repo part comes from `--repo-id` (or
+`XWATCH_REPO_ID`), else the CI's repository name **only when the scanned folder is the CI's own checkout** (on Azure
+Pipelines with the organisation and project too), else the repo's first commit. Set `--repo-id` in a shallow clone,
+and when one workflow scans several checkouts. Two findings with the same rule at the same file and route are numbered
+in line order, so adding a third one above them moves the numbers (no copies appear; an alert's history can move to its
+neighbour).
+
+**Fixed results are not closed yet.** XWatch keeps no state between runs: a finding that is gone is simply not written
+again. GitHub code scanning closes it by itself; AWS Security Hub and Google SCC keep it `ACTIVE` until you archive it
+there (planned: remember the previous ids in `--out` and write `ARCHIVED` / `INACTIVE` for the ones that vanished).
+For the same reason `CreatedAt` (ASFF) and `eventTime` (SCC) are the time of this run, not the first time it was seen.
+`--out` must be yours and not writable by other users (an existing shared directory such as `/tmp/x` with mode 0777 is
+refused, so nobody else can add a file the upload loop would send; Windows has no such check).
+`--out` must be outside the scanned repo, like `--sarif`. Cloud ids are never guessed: ASFF needs `--asff-account` and
+`--asff-region` (or `XWATCH_ASFF_ACCOUNT` and `XWATCH_ASFF_REGION` / `AWS_REGION`; the partition follows the region,
+`aws-cn`, `aws-us-gov` and `aws-eusc` included, and a `--asff-partition` that does not match it is refused;
+`--asff-product-arn` for your own product ARN, in the same partition and region), SCC needs `--scc-source` (or `XWATCH_SCC_SOURCE`;
+`--scc-resource` to attach findings to one resource).
+
+The uploads below are **setup shown for** each cloud, not tested by us (we have no accounts there yet):
+
+```bash
+# AWS Security Hub (one call per file; no file is written when there are no findings)
+for f in "$OUT"/xwatch-asff-*.json; do [ -e "$f" ] || continue; aws securityhub batch-import-findings --findings "file://$f"; done
+
+# Google Security Command Center (patch = create or update, so a re-import updates)
+jq -c '.[]' "$OUT/xwatch.scc.json" | while read -r f; do
+  curl -sS -X PATCH "https://securitycenter.googleapis.com/v1/$(jq -r .name <<<"$f")" \
+    -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "Content-Type: application/json" \
+    -d "$(jq -c .finding <<<"$f")"; done
+
+# Microsoft Sentinel / Log Analytics (a DCR with stream Custom-XWatchFindings; columns below)
+for f in "$OUT"/xwatch-sentinel-*.json; do [ -e "$f" ] || continue
+  az rest --method post --resource https://monitor.azure.com --headers Content-Type=application/json \
+    --url "$DCE_URL/dataCollectionRules/$DCR_IMMUTABLE_ID/streams/Custom-XWatchFindings?api-version=2023-01-01" \
+    --body "@$f"; done
+
+# GitHub code scanning: upload xwatch.sarif with github/codeql-action/upload-sarif (see GitHub Action below)
+```
+
+The Sentinel stream's columns (stable; new ones are only ever added): `TimeGenerated` datetime, `Tool`, `ToolVersion`,
+`RepoId`, `FindingId`, `Status` string, `Proven` boolean, `Severity`, `CheckSeverity`, `RuleId`, `Title`, `Fix`,
+`File` string, `Line` int, `Method`, `Route`, `Resource`, `Origin`, `ProofDigest` string. The Logs Ingestion API takes
+up to 1 MB per call; split a very large file with `jq` first.
 
 ## GitHub Action
 
@@ -308,7 +506,7 @@ passive, makes no network call for the scan and spends nothing.
 | `upload-sarif` | `true` | Upload SARIF to code scanning. Set `false` on a private repo without code scanning. |
 | `comment` | `true` | Post or update one comment on the pull request. |
 | `ai-key` | (none) | Your own model key, from a secret. Used only together with `run-budget-cents`. |
-| `ai-provider` | `anthropic` | `anthropic`, `openai`, `gemini` or `groq`. |
+| `ai-provider` | `anthropic` | `anthropic`, `openai`, `gemini` or `groq`. For [any other model provider](#any-other-model-provider), leave `ai-key` unset and give its variables (`XTARWALL_MODEL_CHEAP`, its price, endpoint and key) in the job's `env:`. |
 | `run-budget-cents` | (none) | Spending cap per run in whole cents. Unset means no paid model call. |
 
 On a private repo, also add `actions: read` to `permissions:` (the SARIF upload needs it there). The comment is

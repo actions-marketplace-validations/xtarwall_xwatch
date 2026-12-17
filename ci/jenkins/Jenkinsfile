@@ -1,0 +1,35 @@
+// XWatch on Jenkins (Docker Pipeline plugin): scan a pull request's change. SETUP SHOWN FOR Jenkins (not yet run there).
+// Jenkins runs the container as the agent's own user, which owns the workspace (XWatch runs git with no global config).
+// Pin the image by the digest printed in the XWatch release notes. Exit 1 = a Confirmed finding; 2 = error.
+pipeline {
+  agent {
+    docker {
+      image 'ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST'
+      args '--entrypoint='   // network stays on: the step fetches the target branch with git
+    }
+  }
+  environment {
+    XWATCH_HOME = '/tmp/.xwatch'
+  }
+  stages {
+    stage('XWatch') {
+      // Multibranch pull requests only (they set CHANGE_TARGET); a branch build has no base to compare against.
+      when { changeRequest() }
+      steps {
+        sh 'xwatch --version'
+        sh '''
+          set -eu
+          git fetch --quiet origin "+refs/heads/${CHANGE_TARGET}:refs/remotes/origin/${CHANGE_TARGET}"
+          [ "$(git merge-base "origin/${CHANGE_TARGET}" HEAD)" != "$(git rev-parse HEAD)" ] || { echo "origin/${CHANGE_TARGET} already contains HEAD; nothing to scan"; exit 2; }
+          xwatch scan --base "origin/${CHANGE_TARGET}" --sarif "$WORKSPACE@tmp/xwatch.sarif" --comment "$WORKSPACE@tmp/xwatch.md" --fail-on confirmed
+        '''
+      }
+      post {
+        always {
+          sh 'cp "$WORKSPACE@tmp/xwatch.sarif" "$WORKSPACE@tmp/xwatch.md" . || true'
+          archiveArtifacts artifacts: 'xwatch.sarif, xwatch.md', allowEmptyArchive: true
+        }
+      }
+    }
+  }
+}

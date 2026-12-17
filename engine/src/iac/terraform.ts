@@ -1,0 +1,310 @@
+/**
+ * Terraform (.tf): AWS, Google Cloud and Azure resources. Read per module directory (every .tf file in it), so a
+ * resource and the resource that attaches a WAF to it may sit in different files. Cross-resource findings (no WAF,
+ * Front Door with no security policy) are concluded only when the directory has no `module` call and every
+ * association points at a resource we can name; otherwise the coverage list says "not concluded".
+ */
+import { Ctx, publicPrincipalLine, secretInMap, secretInPairs, wildcardStatementLine } from "./ctx.ts";
+import { Budget, adminPortIn, fromJson, get, isAnySource, isFalse, isTrue, items, num, portRange, str, strs, type Value } from "./model.ts";
+
+export interface TfResource { kind: "resource" | "data"; type: string; name: string; body: Value; line: number; ctx: Ctx }
+export interface TfDir { resources: TfResource[]; hasModules: boolean; ctxs: Ctx[] }
+
+/** collect resource / data blocks of one parsed file into the directory. */
+export function collectTf(root: Value, ctx: Ctx, dir: TfDir): void {
+  if (root.k !== "obj") return;
+  if (root.entries.has("module")) dir.hasModules = true;
+  for (const kind of ["resource", "data"] as const) {
+    for (const b of items(root.entries.get(kind))) {
+      ctx.budget.spend();
+      const labels = strs(get(b, "__labels"));
+      if (labels.length < 2) continue;
+      dir.resources.push({ kind, type: labels[0]!, name: labels[1]!, body: b, line: b.line, ctx });
+    }
+  }
+}
+
+const MAX_POLICY_JSON = 256 * 1024;
+
+/** a policy attribute: jsonencode({...}) (an obj), a heredoc / string of JSON, or a reference to a policy document. */
+function policyValue(v: Value | undefined, docs: Map<string, Value>, budget: Budget): Value | undefined {
+  if (!v) return undefined;
+  if (v.k === "obj") return v;
+  if (v.k === "str") {
+    if (v.v.length > MAX_POLICY_JSON) return undefined;
+    try { return withLine(fromJson(JSON.parse(v.v), budget), v.line); } catch { return undefined; } // the message can quote the file: never kept
+  }
+  if (v.k === "unknown") {
+    const m = /^data\.aws_iam_policy_document\.([A-Za-z0-9_-]{1,128})\.json$/.exec(v.ref.trim());
+    if (m) { const d = docs.get(m[1]!); if (d) return policyDoc(d); } // a Map built once per directory (REVIEW-XWIAC H2)
+  }
+  return undefined;
+}
+const withLine = (v: Value, line: number): Value => {
+  const set = (x: Value) => { x.line = line; if (x.k === "list") x.items.forEach(set); if (x.k === "obj") x.entries.forEach(set); };
+  set(v); return v;
+};
+
+/** data "aws_iam_policy_document": statement blocks → the IAM JSON shape the shared checks read. */
+function policyDoc(body: Value): Value {
+  const st: Value[] = [];
+  for (const s of items(get(body, "statement"))) {
+    const m = new Map<string, Value>();
+    m.set("Effect", get(s, "effect") ?? { k: "str", v: "Allow", line: s.line });
+    if (get(s, "actions")) m.set("Action", get(s, "actions")!);
+    if (get(s, "resources")) m.set("Resource", get(s, "resources")!);
+    for (const p of items(get(s, "principals"))) {
+      const type = str(get(p, "type"));
+      if (type === "*" || (type === "AWS" && strs(get(p, "identifiers")).includes("*"))) m.set("Principal", { k: "str", v: "*", line: p.line });
+    }
+    if (get(s, "condition")) m.set("Condition", get(s, "condition")!);
+    st.push({ k: "obj", entries: m, line: s.line });
+  }
+  return { k: "obj", entries: new Map([["Statement", { k: "list", items: st, line: body.line }]]), line: body.line };
+}
+
+const refText = (v: Value | undefined): string => (v && v.k === "unknown" ? v.ref : v && v.k === "str" ? v.v : "");
+
+export function checkTfDir(dir: TfDir, budget: Budget): void {
+  const assoc = dir.resources.filter((r) => r.type === "aws_wafv2_web_acl_association" || r.type === "aws_wafregional_web_acl_association");
+  const assocRefs = assoc.map((r) => refText(get(r.body, "resource_arn")) + " " + refText(get(r.body, "resource_id")));
+  const wafUnresolved = dir.hasModules || assocRefs.some((t) => !/(aws_lb|aws_alb|aws_api_gateway_stage)\./.test(t));
+  // Everything the per-resource checks look up is indexed ONCE here, so the loop below stays linear in the directory
+  // (REVIEW-XWIAC H2: a .some / .find per resource was quadratic across a directory's files).
+  const attachedIds = new Set<string>();
+  const ATTACH = /(aws_lb|aws_alb|aws_api_gateway_stage)\.([A-Za-z0-9_-]{1,128})[.[]/g;
+  for (const t of assocRefs) { budget.spend(); ATTACH.lastIndex = 0; for (let m = ATTACH.exec(t); m !== null; m = ATTACH.exec(t)) { budget.spend(); attachedIds.add(`${m[1]}.${m[2]}`); } }
+  const attached = (r: TfResource) => attachedIds.has(`${r.type}.${r.name}`);
+  const types = new Set<string>();
+  const docs = new Map<string, Value>();
+  // L5: a bucket whose separate public access block blocks AND ignores public ACLs is not exposed by its ACL
+  const aclBlocked = new Set<string>();
+  for (const r of dir.resources) {
+    budget.spend();
+    types.add(r.type);
+    if (r.kind === "data" && r.type === "aws_iam_policy_document" && !docs.has(r.name)) docs.set(r.name, r.body);
+    if (r.kind === "resource" && r.type === "aws_s3_bucket_public_access_block" && isTrue(get(r.body, "block_public_acls")) && isTrue(get(r.body, "ignore_public_acls"))) {
+      const m = /^aws_s3_bucket\.([A-Za-z0-9_-]{1,128})\.(id|bucket)$/.exec(refText(get(r.body, "bucket")).trim());
+      if (m) aclBlocked.add(m[1]!);
+    }
+  }
+  const has = (type: string) => types.has(type);
+  const noWaf = (r: TfResource, detail: string) => {
+    if (attached(r)) return;
+    if (wafUnresolved) r.ctx.note(r.line, "waf_not_concluded");
+    else r.ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, `${r.type}.${r.name}`, detail);
+  };
+
+  for (const r of dir.resources) {
+    budget.spend();
+    const b = r.body, ctx = r.ctx, id = `${r.type}.${r.name}`;
+    const a = (k: string) => get(b, k);
+    if (r.kind === "data") {
+      if (r.type === "aws_iam_policy_document") { const l = wildcardStatementLine(policyDoc(b)); if (l) ctx.hit("XW-IAC-WILDCARD-IAM", l, `data.${id}`); }
+      continue;
+    }
+    if (a("dynamic") && r.type !== "aws_security_group") ctx.note(r.line, "dynamic_block_not_read");
+    switch (r.type) {
+      // ---- AWS ----
+      case "aws_s3_bucket": case "aws_s3_bucket_acl": {
+        const acl = str(a("acl"));
+        const bucketName = r.type === "aws_s3_bucket" ? r.name : (/^aws_s3_bucket\.([A-Za-z0-9_-]{1,128})\.(id|bucket)$/.exec(refText(a("bucket")).trim())?.[1] ?? "");
+        if ((acl === "public-read" || acl === "public-read-write") && aclBlocked.has(bucketName)) { ctx.note(a("acl")!.line, "acl_blocked_by_public_access_block"); break; }
+        if (acl === "public-read" || acl === "public-read-write") ctx.hit("XW-IAC-PUBLIC-STORAGE", a("acl")!.line, id, `acl ${acl}`);
+        break;
+      }
+      case "aws_s3_bucket_public_access_block": case "aws_s3_account_public_access_block":
+        for (const k of ["block_public_acls", "block_public_policy", "ignore_public_acls", "restrict_public_buckets"]) {
+          if (isFalse(a(k))) { ctx.hit("XW-IAC-PUBLIC-STORAGE", a(k)!.line, id, "public access block turned off"); break; }
+        }
+        break;
+      case "aws_s3_bucket_policy": {
+        const l = publicPrincipalLine(policyValue(a("policy"), docs, budget));
+        if (l) ctx.hit("XW-IAC-PUBLIC-STORAGE", l, id, "bucket policy allows anyone");
+        break;
+      }
+      case "aws_db_instance": {
+        const enc = a("storage_encrypted");
+        const inherits = ["replicate_source_db", "snapshot_identifier", "kms_key_id"].some((k) => a(k)) || (str(a("engine")) ?? "").startsWith("aurora");
+        if (isFalse(enc) || (!enc && !inherits)) ctx.hit("XW-IAC-UNENCRYPTED-DATA", enc?.line ?? r.line, id, "storage_encrypted");
+        break;
+      }
+      case "aws_rds_cluster": {
+        const enc = a("storage_encrypted");
+        const inherits = ["snapshot_identifier", "replication_source_identifier", "kms_key_id"].some((k) => a(k)) || str(a("engine_mode")) === "serverless";
+        if (isFalse(enc) || (!enc && !inherits)) ctx.hit("XW-IAC-UNENCRYPTED-DATA", enc?.line ?? r.line, id, "storage_encrypted");
+        break;
+      }
+      case "aws_ebs_volume": case "aws_efs_file_system": case "aws_redshift_cluster":
+        if (isFalse(a("encrypted"))) ctx.hit("XW-IAC-UNENCRYPTED-DATA", a("encrypted")!.line, id, "encrypted");
+        break;
+      case "aws_elasticache_replication_group":
+        if (isFalse(a("at_rest_encryption_enabled"))) ctx.hit("XW-IAC-UNENCRYPTED-DATA", a("at_rest_encryption_enabled")!.line, id, "at_rest_encryption_enabled");
+        break;
+      case "aws_security_group":
+        for (const ing of items(a("ingress"))) awsRule(ing, [...strs(get(ing, "cidr_blocks")), ...strs(get(ing, "ipv6_cidr_blocks"))], str(get(ing, "protocol")), ctx, id);
+        // L6: `dynamic "ingress" { content { ... } }` is read as one instance of the block (its literal values)
+        for (const dyn of items(a("dynamic"))) {
+          if (strs(get(dyn, "__labels"))[0] !== "ingress") continue;
+          for (const ing of items(get(dyn, "content"))) awsRule(ing, [...strs(get(ing, "cidr_blocks")), ...strs(get(ing, "ipv6_cidr_blocks"))], str(get(ing, "protocol")), ctx, id);
+        }
+        break;
+      case "aws_security_group_rule":
+        if (str(a("type")) === "ingress") awsRule(b, [...strs(a("cidr_blocks")), ...strs(a("ipv6_cidr_blocks"))], str(a("protocol")), ctx, id);
+        break;
+      case "aws_vpc_security_group_ingress_rule":
+        awsRule(b, [...strs(a("cidr_ipv4")), ...strs(a("cidr_ipv6"))], str(a("ip_protocol")), ctx, id);
+        break;
+      case "aws_iam_policy": case "aws_iam_role_policy": case "aws_iam_user_policy": case "aws_iam_group_policy": {
+        const l = wildcardStatementLine(policyValue(a("policy"), docs, budget));
+        if (l) ctx.hit("XW-IAC-WILDCARD-IAM", l, id);
+        break;
+      }
+      case "aws_iam_role":
+        for (const ip of items(a("inline_policy"))) { const l = wildcardStatementLine(policyValue(get(ip, "policy"), docs, budget)); if (l) { ctx.hit("XW-IAC-WILDCARD-IAM", l, id); break; } }
+        break;
+      case "aws_lb": case "aws_alb": {
+        const internal = a("internal");
+        const t = a("load_balancer_type");
+        if ((!internal || isFalse(internal)) && (!t || str(t) === "application")) noWaf(r, "internet-facing load balancer");
+        break;
+      }
+      case "aws_api_gateway_stage":
+        noWaf(r, "API Gateway stage");
+        break;
+      case "aws_lambda_function": {
+        const l = secretInMap(get(items(a("environment"))[0], "variables"));
+        if (l) ctx.hit("XW-IAC-PLAIN-SECRET", l, id, "in aws_lambda_function.environment.variables");
+        break;
+      }
+      case "aws_ecs_task_definition": {
+        let defs = a("container_definitions");
+        if (defs && defs.k === "str") { if (defs.v.length > MAX_POLICY_JSON) break; try { defs = withLine(fromJson(JSON.parse(defs.v), budget), defs.line); } catch { break; } }
+        for (const c of items(defs)) { const l = secretInPairs(get(c, "environment")); if (l) { ctx.hit("XW-IAC-PLAIN-SECRET", l, id, "in aws_ecs_task_definition.container_definitions.environment"); break; } }
+        break;
+      }
+      // ---- Google Cloud ----
+      case "google_storage_bucket_iam_member": case "google_storage_bucket_iam_binding": {
+        const who = [...strs(a("member")), ...strs(a("members"))];
+        if (who.some((m) => m === "allUsers" || m === "allAuthenticatedUsers")) ctx.hit("XW-IAC-PUBLIC-STORAGE", (a("member") ?? a("members"))!.line, id, "granted to allUsers / allAuthenticatedUsers");
+        break;
+      }
+      case "google_storage_bucket_access_control": case "google_storage_default_object_access_control": case "google_storage_object_access_control": {
+        const e = str(a("entity"));
+        if (e === "allUsers" || e === "allAuthenticatedUsers") ctx.hit("XW-IAC-PUBLIC-STORAGE", a("entity")!.line, id, `entity ${e}`);
+        break;
+      }
+      case "google_compute_firewall": {
+        const dirn = (str(a("direction")) ?? "INGRESS").toUpperCase();
+        if (dirn !== "INGRESS" || isTrue(a("disabled")) || !strs(a("source_ranges")).some(isAnySource)) break;
+        for (const al of items(a("allow"))) {
+          const proto = (str(get(al, "protocol")) ?? "").toLowerCase();
+          if (proto !== "tcp" && proto !== "all") continue;
+          const ports = strs(get(al, "ports"));
+          const ranges = proto === "all" || !get(al, "ports") ? [[0, 65535] as [number, number]] : ports.map(portRange).filter((x): x is [number, number] => !!x);
+          const port = ranges.map((rg) => adminPortIn(rg[0], rg[1])).find((p) => p !== undefined);
+          if (port !== undefined) { ctx.hit("XW-IAC-OPEN-ADMIN-PORT", a("source_ranges")!.line, id, `port ${port}`); break; }
+        }
+        break;
+      }
+      case "google_sql_database_instance": {
+        const ipc = get(items(a("settings"))[0], "ip_configuration");
+        for (const n of items(get(items(ipc)[0], "authorized_networks"))) {
+          const v = str(get(n, "value"));
+          if (v && isAnySource(v)) {
+            const ver = (str(a("database_version")) ?? "").toUpperCase();
+            const port = ver.startsWith("POSTGRES") ? 5432 : ver.startsWith("SQLSERVER") ? 1433 : 3306;
+            ctx.hit("XW-IAC-OPEN-ADMIN-PORT", get(n, "value")!.line, id, `port ${port} (authorised network)`);
+            break;
+          }
+        }
+        break;
+      }
+      case "google_compute_backend_service": {
+        const scheme = (str(a("load_balancing_scheme")) ?? "EXTERNAL").toUpperCase();
+        if ((scheme === "EXTERNAL" || scheme === "EXTERNAL_MANAGED") && !a("security_policy") && !a("edge_security_policy")) {
+          if (dir.hasModules) ctx.note(r.line, "waf_not_concluded");
+          else ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "external backend service with no Cloud Armor policy");
+        }
+        break;
+      }
+      case "google_cloud_run_v2_service": case "google_cloud_run_service": {
+        const tpl = items(a("template"))[0];
+        const containers = r.type === "google_cloud_run_service" ? items(get(items(get(tpl, "spec"))[0], "containers")) : items(get(tpl, "containers"));
+        for (const c of containers) { const l = secretInPairs(get(c, "env")); if (l) { ctx.hit("XW-IAC-PLAIN-SECRET", l, id, `in ${r.type}.template.containers.env`); break; } }
+        break;
+      }
+      case "google_cloudfunctions_function": {
+        const l = secretInMap(a("environment_variables"));
+        if (l) ctx.hit("XW-IAC-PLAIN-SECRET", l, id, "in google_cloudfunctions_function.environment_variables");
+        break;
+      }
+      case "google_cloudfunctions2_function": {
+        const l = secretInMap(get(items(a("service_config"))[0], "environment_variables"));
+        if (l) ctx.hit("XW-IAC-PLAIN-SECRET", l, id, "in google_cloudfunctions2_function.service_config.environment_variables");
+        break;
+      }
+      // ---- Azure ----
+      case "azurerm_storage_account":
+        for (const k of ["allow_nested_items_to_be_public", "allow_blob_public_access"]) if (isTrue(a(k))) { ctx.hit("XW-IAC-PUBLIC-STORAGE", a(k)!.line, id, k); break; }
+        break;
+      case "azurerm_storage_container": {
+        const t = str(a("container_access_type"));
+        if (t === "blob" || t === "container") ctx.hit("XW-IAC-PUBLIC-STORAGE", a("container_access_type")!.line, id, `container_access_type ${t}`);
+        break;
+      }
+      case "azurerm_network_security_rule": azRule(b, ctx, id); break;
+      case "azurerm_network_security_group": for (const sr of items(a("security_rule"))) azRule(sr, ctx, id); break;
+      case "azurerm_role_definition":
+        for (const p of items(a("permissions"))) if (strs(get(p, "actions")).includes("*")) { ctx.hit("XW-IAC-WILDCARD-IAM", get(p, "actions")!.line, id, "actions *"); break; }
+        break;
+      case "azurerm_mssql_database":
+        if (isFalse(a("transparent_data_encryption_enabled"))) ctx.hit("XW-IAC-UNENCRYPTED-DATA", a("transparent_data_encryption_enabled")!.line, id, "transparent_data_encryption_enabled");
+        break;
+      case "azurerm_application_gateway": {
+        const tier = (str(get(items(a("sku"))[0], "tier")) ?? "").toLowerCase();
+        const hasWaf = tier.startsWith("waf") || !!a("waf_configuration") || !!a("firewall_policy_id");
+        const isPublic = items(a("frontend_ip_configuration")).some((f) => !!get(f, "public_ip_address_id"));
+        if (isPublic && !hasWaf) ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "application gateway");
+        break;
+      }
+      case "azurerm_cdn_frontdoor_profile":
+        if (!has("azurerm_cdn_frontdoor_security_policy")) {
+          if (dir.hasModules) ctx.note(r.line, "waf_not_concluded");
+          else ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "Front Door with no security policy");
+        }
+        break;
+      case "azurerm_linux_function_app": case "azurerm_windows_function_app": case "azurerm_linux_web_app": case "azurerm_windows_web_app":
+      case "azurerm_function_app": case "azurerm_app_service": {
+        const l = secretInMap(a("app_settings"));
+        if (l) ctx.hit("XW-IAC-PLAIN-SECRET", l, id, `in ${r.type}.app_settings`);
+        break;
+      }
+      case "azurerm_container_app":
+        for (const c of items(get(items(a("template"))[0], "container"))) { const l = secretInPairs(get(c, "env")); if (l) { ctx.hit("XW-IAC-PLAIN-SECRET", l, id, "in azurerm_container_app.template.container.env"); break; } }
+        break;
+    }
+  }
+}
+
+function awsRule(r: Value, cidrs: string[], protocol: string | undefined, ctx: Ctx, id: string): void {
+  if (!cidrs.some(isAnySource)) return;
+  const p = (protocol ?? "").toLowerCase();
+  let port: number | undefined;
+  if (p === "-1" || p === "all") port = adminPortIn(0, 65535);
+  else if (p === "tcp" || p === "6") { const a = num(get(r, "from_port")), b = num(get(r, "to_port")); if (a !== undefined && b !== undefined) port = adminPortIn(a, b); }
+  if (port !== undefined) ctx.hit("XW-IAC-OPEN-ADMIN-PORT", (get(r, "cidr_blocks") ?? get(r, "cidr_ipv4") ?? get(r, "ipv6_cidr_blocks") ?? get(r, "cidr_ipv6") ?? r).line, id, `port ${port}${p === "-1" || p === "all" ? " (all ports)" : ""}`);
+}
+
+function azRule(r: Value, ctx: Ctx, id: string): void {
+  if ((str(get(r, "direction")) ?? "").toLowerCase() !== "inbound" || (str(get(r, "access")) ?? "").toLowerCase() !== "allow") return;
+  const src = [...strs(get(r, "source_address_prefix")), ...strs(get(r, "source_address_prefixes"))];
+  if (!src.some(isAnySource)) return;
+  const proto = (str(get(r, "protocol")) ?? "*").toLowerCase();
+  if (proto !== "*" && proto !== "tcp") return;
+  for (const s of [...strs(get(r, "destination_port_range")), ...strs(get(r, "destination_port_ranges"))]) {
+    const rg = portRange(s);
+    const port = rg ? adminPortIn(rg[0], rg[1]) : undefined;
+    if (port !== undefined) { ctx.hit("XW-IAC-OPEN-ADMIN-PORT", (get(r, "source_address_prefix") ?? r).line, id, `port ${port}`); return; }
+  }
+}

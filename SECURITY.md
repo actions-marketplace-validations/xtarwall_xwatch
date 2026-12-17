@@ -13,3 +13,10 @@ XWatch is a tool for authorized work. When you discover a vulnerability in a sys
 2. Report it to the system owner (or through their disclosure or bug-bounty programme) with clear reproduction steps.
 3. Give them reasonable time to fix it before any public disclosure.
 4. Do only what is needed to prove the finding; do not take or keep real user data.
+
+## Release artifacts
+- The container image's base is pinned by digest; its two Debian packages (git, ca-certificates) are not pinned to a
+  version, because Debian removes superseded versions. A release is fixed by its image digest, which carries a GitHub
+  build provenance attestation (`gh attestation verify oci://ghcr.io/xtarwall/xwatch:<version>@sha256:<digest> --repo xtarwall/xwatch`).
+- The single executable files, `SHA256SUMS`, `LICENSE` and `NOTICE` on a GitHub Release each carry an attestation.
+  Published files and image versions are never replaced; a fix ships as a new version.

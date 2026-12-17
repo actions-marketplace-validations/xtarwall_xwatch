@@ -1,5 +1,74 @@
 # Changelog
 
+## Unreleased
+
+- **Reads Java and Kotlin apps: Spring Boot / Spring MVC (with Spring Security) and Ktor.** `xwatch check` finds the
+  routes of a Spring controller app (`@RestController` / `@Controller` with `@GetMapping`, `@PostMapping`,
+  `@RequestMapping` and class-level prefixes, in Java or Kotlin) or a Ktor app (`routing { }`, `route()`,
+  `authenticate { }`, `rateLimit { }`, `fun Route.x()` extensions), reads Spring Security's `authorizeHttpRequests` URL
+  rules and `@PreAuthorize` / `@Secured` / `@RolesAllowed`, and checks the routes the same way as JavaScript, TypeScript
+  and Python apps. Dependencies come from `pom.xml`, `build.gradle(.kts)` and Gradle version catalogs. Routes it cannot
+  read (a constant path, a method-less `@RequestMapping`, HEAD, web sockets, type-safe Ktor resources, an extension
+  nobody calls) are listed under coverage. The summary sent to the brain is unchanged (schema v1, framework `unknown`).
+- **Reads Go apps: net/http (including Go 1.22 `"GET /items/{id}"` patterns), chi and gin, checked against test apps;
+  echo and fiber routing checked against smaller test apps.** `xwatch check` finds a Go app's routes, the middleware
+  in front of them (route arguments, `Group`, `Route`, `With`, `Use` in source order, `Mount`, `http.StripPrefix`) and
+  its money, AI and customer-data calls, from source text alone (no Go toolchain needed). Routes it cannot place (no
+  method, a run-time path, a router nothing mounts) are listed under coverage, never dropped. `go.mod` modules count
+  toward the same dependency tags (for example `stripe-go` -> `stripe`); `vendor/`, `testdata/` and `_test.go` files
+  are never read. The summary sent to the brain is unchanged (schema v1, framework `unknown`).
+- **Send results to your security tools.** `xwatch check` and `xwatch scan` take `--format
+  sarif|asff|ocsf|scc|sentinel` and `--out <dir>`: SARIF 2.1.0 (now for `check` results too), AWS Security Hub ASFF,
+  OCSF 1.10.0 Detection Finding, Google SCC findings and Sentinel / Log Analytics rows. Files only: no cloud SDK, no
+  cloud credentials; the upload is one line of your own cloud CLI (README, setup shown for, not tested). Proven
+  results keep their severity; everything else is the lowest level of each format, labelled "detected, not proven";
+  `--only-proven` keeps the strict mode. Stable ids, so re-imports update instead of duplicating.
+- **Reads PHP apps: Laravel and Symfony.** Tested patterns: Laravel `routes/web.php` / `api.php` (default `/api`
+  prefix), route files loaded from `bootstrap/app.php` or a service provider and `require`d route files;
+  `Route::get/post/put/patch/delete/match/view`, `Route::group([...])`, `Route::prefix()->middleware()->controller()->group()`,
+  `->middleware()` / `->withoutMiddleware()` on a route, `Route::resource` / `apiResource` / `singleton` with
+  `only` / `except`; controller middleware (constructor `$this->middleware()->only()/except()` and Laravel 11
+  `HasMiddleware`); FormRequest parameters, implicit model binding. Symfony `#[Route]` attributes with a class-level
+  prefix, `#[IsGranted]`, `#[CurrentUser]`, YAML route files and `security.yaml` `access_control` (literal `^/path`
+  rules only). Not understood, and listed under coverage instead: docblock `@Route` annotations, routes with no
+  `methods` (they answer every method), `Route::any` / `redirect` / `fallback`, route files nobody loads, regex
+  `access_control` paths, Slim / Lumen / CodeIgniter and plain PHP front controllers. Summary schema unchanged
+  (framework `unknown`).
+- **Reads Rust apps: axum and actix-web.** Routes, sign-in guards (axum `.layer` / `.route_layer` with `middleware::from_fn`
+  and tower-http auth layers, extractor guards such as a custom `AuthUser`; actix-web `.wrap`, `HttpAuthentication`,
+  `#[protect]`), owner checks, money, AI and customer-data routes. Layer order follows each framework. Routes it cannot
+  follow are listed under coverage. Schema v1 unchanged (framework `unknown`); Cargo crates map to existing tags only.
+- **Reads C# apps: ASP.NET Core minimal APIs and controllers.** `xwatch check` finds the routes of an ASP.NET Core app
+  (`MapGet` / `MapPost` / … with `MapGroup` prefixes, and controllers with `[Route]` / `[Http*]` attributes), their
+  sign-in (`[Authorize]`, `[AllowAnonymous]`, `RequireAuthorization()`, a fallback policy) and their money, AI and
+  customer-data touches. NuGet packages in `*.csproj` count toward the same dependency tags. The summary sent to the
+  brain is unchanged (schema v1, framework `unknown`); routes it cannot follow are listed under coverage.
+- **Reads Ruby apps: Rails and Sinatra.** `xwatch check` finds a Rails app's routes from `config/routes.rb` (and the
+  files it `draw`s: `resources` / `resource` with `only:` / `except:`, nesting, `member` / `collection`, `namespace`,
+  `scope`, verb routes, `root`) and reads each controller's callback chain (`before_action` / `skip_before_action` with
+  `only:` / `except:`, concerns, Devise `authenticate_*!`, Pundit and CanCanCan calls); Sinatra routes, `before`
+  filters and helpers. Devise routes are `framework_owned`; `mount`, `via: :all`, interpolated paths and anything not
+  read exactly are listed under coverage, never guessed. Gems count toward the existing dependency tags (schema v1,
+  framework `unknown`). A filter's body decides whether it guards (a stub named like a guard does not; a guard called under
+  `if` / `unless`, or a `before_action` inside an `if`, is never certain); controllers resolve only inside their own
+  Rails app; Sinatra subclasses, `Sinatra.new` apps and `config.ru` `map` blocks are read or listed.
+- **Any model provider for the expert path:** `openai-compatible:<model>` (any OpenAI-compatible endpoint, local
+  ones included), `ollama:<model>`, `azure-openai:<deployment>`, `vertex:<model>` and `bedrock:<model id>` (SigV4 signed
+  with no new dependency). Named explicitly, priced by you, tested against local fake servers and AWS's SigV4 vectors
+  only. See "Any other model provider" in the README.
+- **Reads infrastructure as code** (Terraform, CloudFormation and SAM, CDK output, ARM, Bicep, Kubernetes, Helm values) and shows every local finding with its fix in `xwatch check`, `xwatch scan` (SARIF `note`, "detected, not proven"; `--only-proven` keeps the strict mode) and `--json`. Nothing about infrastructure is sent: the brain summary is unchanged (schema v1). New dependency: `yaml` 2.8.4 (zero dependencies, pinned).
+- **Reads infrastructure as code** (Terraform, CloudFormation and SAM, CDK output, ARM, Bicep, Kubernetes, Helm values) and shows every local finding with its fix in `xwatch check`, `xwatch scan` (terminal and `--json`; SARIF stays proven-only unless you pass `--include-detected` / Action input `include-detected: "true"`, which writes them as `note`, "detected, not proven"; `--only-proven` leaves them out everywhere). The GitHub Action now installs its pinned dependencies with `npm ci --omit=dev --ignore-scripts`. Nothing about infrastructure is sent: the brain summary is unchanged (schema v1). New dependency: `yaml` 2.8.4 (zero dependencies, pinned).
+- **Runs without Node.** A container image (`ghcr.io/xtarwall/xwatch`, non-root, read-only-root friendly) and one
+  executable file per platform (Linux, macOS, Windows), both with build provenance attestations, are built from the next
+  release on. The image is pushed only after the exact pushed bytes pass the smoke tests; released files and image
+  versions are never replaced. `ci/` has setups for GitLab CI, Bitbucket Pipelines, Azure Pipelines, AWS CodeBuild, Google Cloud Build,
+  Jenkins and CircleCI (setup shown for; not yet run in those systems). They run the scan as a non-root user.
+- **`xwatch check` works on Windows.** The owner-only test on `install.json` and `consent.json` no longer reads Unix
+  mode bits there: the files are private through the user profile's permissions, XWatch warns when `XWATCH_HOME` is
+  outside the profile, and a link is refused with an explicit check (Windows has no O_NOFOLLOW).
+- **`XWATCH_TRUST_REPO_OWNER=1`** (opt-in) lets a CI container whose user does not own the checkout scan it, by trusting
+  that one checkout (`-c safe.directory`), with hooks, fsmonitor, external diff and filter drivers still off.
+
 ## 0.2.4 (17 Dec 2026)
 
 - **Reads Python apps: FastAPI, Flask, Django, DRF.** `xwatch check` now finds the routes of a Python web app on its
