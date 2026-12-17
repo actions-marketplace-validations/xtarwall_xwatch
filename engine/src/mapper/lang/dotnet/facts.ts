@@ -38,6 +38,9 @@ export interface NetHandler {
   validated: ReadonlySet<string>;
   /** authorization policy names whose definition requires a role / admin. */
   adminPolicies: ReadonlySet<string>;
+  /** an attribute or convention that may guard this route sits inside an `#if` group: the guard is never claimed
+   *  either way (no guard from it, no "none"). */
+  cond: boolean;
 }
 
 export interface NetSignals {
@@ -52,12 +55,16 @@ const SIG = /\bEventUtility\s*\.\s*(ConstructEvent|ValidateSignature)\w*\s*\(|\b
 /** a constant-time compare is a signature check only next to an HMAC (alone it is usually an API-key compare). */
 const HMAC = /\bHMACSHA\d+\b|\bComputeHash\s*\(|\bHashData\s*\(/;
 const ADMIN_NAMED = /\b(RequireAdmin|AdminOnly|AdminRequired|RequiresAdmin|AdminFilter|IsAdminFilter)\b/;
-const APIKEY_NAMED = /\b\w*(ApiKey|APIKey)\w*(Filter|Attribute|Auth\w*|Required|Guard)\b|\[\s*(?:[\w.]+\s*,\s*)*(ApiKey|RequireApiKey)\b/;
-const ALLOW_ANON = /\[\s*(?:[\w.]+(?:\([^\]]*\))?\s*,\s*)*AllowAnonymous\b|\.\s*AllowAnonymous\s*\(/;
-const AUTHORIZE = /\[\s*(?:[\w.]+(?:\([^\]]*\))?\s*,\s*)*Authorize\b|\.\s*RequireAuthorization\s*\(/;
+/** bounded repeats only (rule 10): a long identifier never costs more than a fixed window per occurrence. */
+const APIKEY_NAMED = /(?:ApiKey|APIKey)\w{0,64}(?:Filter|Attribute|Auth|Required|Guard)/;
+/** attribute names are read by attrNames() (one linear pass, the same normalising as index.ts parseAttrs); only the
+ *  convention calls and `WithMetadata(new XAttribute())` are matched here, with no nested quantifier. */
+const ANON_CALL = /\.\s*AllowAnonymous\s*\(|\bnew\s+(?:global\s*::\s*)?(?:[\w.]{0,300}\.)?AllowAnonymous(?:Attribute)?\s*[({]/;
+const AUTH_CALL = /\.\s*RequireAuthorization\s*\(|\bnew\s+(?:global\s*::\s*)?(?:[\w.]{0,300}\.)?Authorize(?:Attribute)?\s*[({]/;
+const VALIDATION_ATTRS = new Set(["Required", "StringLength", "Range", "EmailAddress", "MaxLength", "MinLength", "RegularExpression", "Phone", "Url", "CreditCard", "Compare", "Length", "AllowedValues", "DeniedValues", "Base64String"]);
 /** Anything that MAY be a sign-in check: blocks a "none". */
 const AUTHISH_WRAP = /\b\w*(Auth|auth|Login|login|Session|session|Token|token|Verify|verify|Permission|permission|Role|role|Guard|guard|Protect|protect|Admin|admin|Jwt|JWT|jwt|User|Claim|claim|Policy|policy|Bearer|ApiKey|APIKey|apiKey|Secret|secret|Signature|signature|Identity)\w*\b/;
-const AUTHISH_BODY = /(?<![.\w])User\b|\b(ClaimsPrincipal|IsInRole|IsAuthenticated|Claims|FindFirst\w*|GetUserId\w*|GetUserAsync|AuthenticateAsync|Authorization|AuthorizeAsync|IAuthorizationService|SignInManager|UserManager|Session)\b|\.\s*Headers\b|\bRequest\s*\.\s*Cookies\b|\b\w*(Verify|Validate)(Token|ApiKey|Signature|Jwt)\w*\s*\(|\b\w*(ApiKey|apiKey|Jwt|jwt|AccessToken|accessToken|BearerToken|AuthToken|authToken)\w*\b/;
+const AUTHISH_BODY = /(?<![.\w])User\b|\b(ClaimsPrincipal|IsInRole|IsAuthenticated|Claims|FindFirst\w*|GetUserId\w*|GetUserAsync|AuthenticateAsync|Authorization|AuthorizeAsync|IAuthorizationService|SignInManager|UserManager|Session)\b|\.\s*Headers\b|\bRequest\s*\.\s*Cookies\b|(?:Verify|Validate)(?:Token|ApiKey|Signature|Jwt)\w{0,64}\s*\(|\b\w*(ApiKey|apiKey|Jwt|jwt|AccessToken|accessToken|BearerToken|AuthToken|authToken)\w*\b/;
 /** after an if header: the branch denies (Unauthorized, Forbid, a 401 / 403, a throw, a challenge). */
 const DENY = /\b(Unauthorized|Forbid|Challenge)\s*\(|\bResults\s*\.\s*(Unauthorized|Forbid|Challenge|StatusCode)\s*\(|\bTypedResults\s*\.\s*(Unauthorized|Forbid|Challenge)\s*\(|\bStatusCode\s*\(\s*40[13]\b|\bStatus40[13]\w*|\bthrow\b/;
 const ADMIN_ATTR = /\bIsInRole\s*\(|\bHasClaim\s*\(|\bIsAdmin\b|\bIsSuperUser\b/;
@@ -89,13 +96,47 @@ export const NET_GLOBAL_RATE = /\bGlobalLimiter\s*=|\bUseIpRateLimiting\s*\(|\bU
 /** DTO types with DataAnnotations: classes / records whose members or parameters carry validation attributes. */
 export function validatedTypes(masked: string): string[] {
   const out: string[] = [];
-  for (const m of masked.matchAll(/\b(class|record|struct)\s+(\w+)/g)) {
-    const slice = masked.slice(m.index!, m.index! + 4000);
+  const heads = [...masked.matchAll(/\b(class|record|struct)\s+(\w+)/g)];
+  for (let i = 0; i < heads.length; i++) {
+    const m = heads[i];
+    // windows never overlap (each ends at the next declaration), so the whole pass is linear
+    const slice = masked.slice(m.index!, Math.min(m.index! + 4000, i + 1 < heads.length ? heads[i + 1].index! : masked.length));
     const open = slice.search(/[{;]/);
     const head = open < 0 ? slice : slice.slice(0, open);
     let body = "";
     if (open >= 0 && slice[open] === "{") { const close = slice.indexOf("}", open); body = slice.slice(open, close < 0 ? slice.length : close); }
-    if (/\[\s*(?:\w+\s*:\s*)?(?:[\w.]+(?:\([^\]]*?\))?\s*,\s*)*(Required|StringLength|Range|EmailAddress|MaxLength|MinLength|RegularExpression|Phone|Url|CreditCard|Compare|Length|AllowedValues|DeniedValues|Base64String)\b/.test(head + body)) out.push(m[2]);
+    for (const a of attrNames(head + body)) if (VALIDATION_ATTRS.has(a)) { out.push(m[2]); break; }
+  }
+  return out;
+}
+
+/**
+ * Names of the attributes in every outermost `[...]` list of `text` (masked), in one linear pass: `[A, B(x), C]`,
+ * `[property: Required]`, `[global::X.Y.AllowAnonymousAttribute]` give A, B, C, Required, AllowAnonymous (namespace and
+ * `Attribute` suffix stripped, as ASP.NET resolves them). No regex runs over a whole list (the old list regex was
+ * exponential on `[P(1),P(1),…]`).
+ */
+export function attrNames(text: string): Set<string> {
+  const out = new Set<string>();
+  const n = text.length;
+  let depth = 0, open = -1;
+  for (let k = 0; k < n; k++) {
+    const c = text[k];
+    if (c === "[") { if (depth++ === 0) open = k; }
+    else if (c === "]" && depth > 0 && --depth === 0) {
+      // split [open+1, k) at depth-0 commas
+      let d = 0, start = open + 1;
+      for (let q = open + 1; q <= k; q++) {
+        const x = text[q];
+        if (q < k && (x === "(" || x === "[" || x === "{")) d++;
+        else if (q < k && (x === ")" || x === "]" || x === "}")) d--;
+        else if (q === k || (x === "," && d === 0)) {
+          const nm = /^\s*(?:\w{1,64}\s*:(?!:)\s*)?(?:global\s*::\s*)?([\w.]{1,300})/.exec(text.slice(start, Math.min(q, start + 400)));
+          if (nm) out.add(nm[1].split(".").pop()!.replace(/Attribute$/, ""));
+          start = q + 1;
+        }
+      }
+    }
   }
   return out;
 }
@@ -104,7 +145,10 @@ export function netHandlerFacts(h: NetHandler, sig: NetSignals): HandlerFacts {
   const scan = h.code + "\n" + h.wrapCode;
   const maskedScan = h.masked + "\n" + h.wrapMasked;
   const tags = new Set(h.shape.filter((s) => s.startsWith("lit:")).map((s) => s.slice(4)));
-  const anon = ALLOW_ANON.test(maskedScan);
+  const names = new Set([...attrNames(attrsOf(h.masked)), ...attrNames(h.wrapMasked)]);
+  const anon = names.has("AllowAnonymous") || ANON_CALL.test(maskedScan);
+  // the body without its own attribute lists ([Microsoft.AspNetCore.Authorization.AllowAnonymous] is not a sign-in check)
+  const bodyMasked = h.masked.slice(attrsEnd(h.masked));
   const weakBlocks = /\S/.test(h.weakMasked) && (AUTHISH_WRAP.test(h.weakMasked) || DENY.test(h.weakMasked));
   // [AllowAnonymous] wins over [Authorize] wherever either sits: attribute-given guards count only without it
   const attrCode = anon ? "" : h.wrapCode + "\n" + attrsOf(h.code);
@@ -114,11 +158,13 @@ export function netHandlerFacts(h: NetHandler, sig: NetSignals): HandlerFacts {
   if (SIG.test(h.masked) || (/\bFixedTimeEquals\s*\(/.test(h.masked) && HMAC.test(h.masked))) guard = "signature";
   else if (ADMIN_NAMED.test(attrMasked) || adminAttr(attrMasked, attrCode, h.adminPolicies)
     || inCheck(h.masked, h.code, (m, c) => (ADMIN_ATTR.test(m) && (ADMIN_STR.test(c) || /\bIsAdmin\b/.test(m))))) guard = "admin";
-  else if (APIKEY_NAMED.test(attrMasked) || inCheck(h.masked, h.code, (m, c) => /(["'])x-api-key\1/i.test(c) || /\bapi_?key\b/i.test(m))) guard = "api_key";
-  else if (AUTHORIZE.test(attrMasked) || (!anon && h.globalGuard) || inCheck(h.masked, h.code, (m) => SESSION_ATTR.test(m))) guard = "session";
-  else if (anon && h.bodyKnown && !AUTHISH_BODY.test(h.masked) && !weakBlocks) guard = "none";
+  else if (APIKEY_NAMED.test(attrMasked) || (!anon && (names.has("ApiKey") || names.has("RequireApiKey"))) || inCheck(h.masked, h.code, (m, c) => /(["'])x-api-key\1/i.test(c) || /\bapi_?key\b/i.test(m))) guard = "api_key";
+  else if ((!anon && (names.has("Authorize") || AUTH_CALL.test(attrMasked))) || (!anon && h.globalGuard) || inCheck(h.masked, h.code, (m) => SESSION_ATTR.test(m))) guard = "session";
+  else if (anon && h.bodyKnown && !AUTHISH_BODY.test(bodyMasked) && !weakBlocks) guard = "none";
   else if (h.bodyKnown && !h.globalGuard && !h.baseUnknown && !AUTHISH_WRAP.test(h.wrapMasked) && !AUTHISH_WRAP.test(attrsOf(h.masked))
-    && !weakBlocks && !AUTHISH_BODY.test(h.masked)) guard = "none";
+    && !weakBlocks && !AUTHISH_BODY.test(bodyMasked)) guard = "none";
+  // a conditional (#if) attribute or convention: neither its guard nor its absence is claimed
+  if (h.cond && guard !== "signature") guard = "unknown";
 
   const t = new Set<Touch>();
   if (MONEY.test(h.masked) || tags.has("billing")) t.add("money");
@@ -157,19 +203,23 @@ export function netHandlerFacts(h: NetHandler, sig: NetSignals): HandlerFacts {
   return { guard, ownerCheck, touches, validatesInput, rateLimited, idempotency, clientOnlyCheck: "unknown" };
 }
 
-/** The leading `[...]` attribute lists of a handler (an action's or a lambda's). */
+/** The leading `[...]` attribute lists of a handler (an action's or a lambda's). Each list is read whole, however
+ *  long (a cut list could lose its [AllowAnonymous]); one pass, so still linear. */
 export function attrsOf(text: string): string {
-  const out: string[] = [];
-  let k = 0;
+  return text.slice(0, attrsEnd(text));
+}
+/** Offset just past the leading attribute lists (0 when there are none). */
+export function attrsEnd(text: string): number {
+  let k = 0, last = 0;
   for (let guardN = 0; guardN < 64; guardN++) {
     while (k < text.length && /\s/.test(text[k])) k++;
     if (text[k] !== "[") break;
     let d = 0, e = k;
-    for (; e < text.length && e < k + 2000; e++) { if (text[e] === "[") d++; else if (text[e] === "]" && --d === 0) break; }
-    out.push(text.slice(k, e + 1));
+    for (; e < text.length; e++) { if (text[e] === "[") d++; else if (text[e] === "]" && --d === 0) break; }
     k = e + 1;
+    last = Math.min(k, text.length);
   }
-  return out.join("\n");
+  return last;
 }
 
 /** Roles = "Admin", Policy = "AdminOnly", RequireRole(...), RequireAuthorization("AdminPolicy") or a policy whose

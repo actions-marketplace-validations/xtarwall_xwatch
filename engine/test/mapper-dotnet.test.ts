@@ -211,18 +211,22 @@ test("dotnet mapper canary: planted secrets, names, comments and identifiers nev
   assert.ok([...r.handles.values()].some((h) => h.path.includes("wombat-canary")), "the local handle map still knows the route");
 });
 
-test("dotnet mapper: bin/, obj/, generated code, EF migrations and test projects are never read", async () => {
+test("dotnet mapper: bin/, obj/, generated code, EF migrations and test projects are never read (route files named *Tests.cs are)", async () => {
   const route = (p: string) => `var app = WebApplication.CreateBuilder(args).Build();\napp.MapPost("${p}", () => "x");\n`;
   const dir = repoFrom("net-deny", null, (d) => {
     writeFileSync(join(d, "Program.cs"), route("/real"));
     for (const p of ["bin/Debug/net9.0/X.cs", "obj/Debug/net9.0/App.g.cs", "src/Api/obj/Y.cs", "Migrations/20240101_Init.cs", "Views/Home.Designer.cs",
-      "Shop.Tests/ApiTests.cs", "src/Shop.IntegrationTests/Program.cs", "OrdersControllerTests.cs", "tests/X.cs"]) {
+      "Shop.Tests/ApiTests.cs", "src/Shop.IntegrationTests/Program.cs", "QA/OrdersControllerTests.cs", "tests/X.cs"]) {
       mkdirSync(join(d, dirname(p)), { recursive: true });
       writeFileSync(join(d, p), route("/never"));
     }
+    // a test project found by its csproj (not by its folder name); a route file merely named *Tests.cs is read
+    writeFileSync(join(d, "QA/QA.csproj"), `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup></Project>\n`);
+    mkdirSync(join(d, "Endpoints"), { recursive: true });
+    writeFileSync(join(d, "Endpoints/LabTests.cs"), route("/lab"));
   });
   const r = await mapRepo(dir);
-  assert.deepEqual([...r.handles.values()].map((h) => `${h.method} ${h.path} ${h.file}`), ["POST /real Program.cs"]);
+  assert.deepEqual([...r.handles.values()].map((h) => `${h.method} ${h.path} ${h.file}`).sort(), ["POST /lab Endpoints/LabTests.cs", "POST /real Program.cs"]);
   assert.equal(r.coverage.length, 0);
   // the .NET pack has its own read budget: C# files never push JS / TS files out
   const plan = planReads(["a.js", "b.js", "c.cs", "d.cs", "App.csproj"], 1, 1, 4000, 4000, 4000, 4000, 2);

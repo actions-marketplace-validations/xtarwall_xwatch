@@ -77,8 +77,9 @@ const DENY_RS = /(^|\/)(target|tests|benches)\/(.*\/)?([^/]+\.rs|Cargo\.toml)$/;
 /** .NET sources and manifests: read by the .NET pack only (engine/src/mapper/lang/dotnet). */
 export const NET_ONLY = /\.cs$|(^|\/)[^/]+\.csproj$/;
 const TEST_FILE = /(^|\/)(__tests__|__mocks__)\/|\.(test|spec|stories)\.[a-z]+$|\.d\.ts$|(^|\/)(test_[^/]*|[^/]*_test|conftest|tests)\.py$|(^|\/)tests\/[^/]+\.py$|_test\.go$/;
-/** .NET test projects and test classes. */
-const NET_TEST = /(^|\/)[^/]+\.(Tests|UnitTests|IntegrationTests|FunctionalTests|Specs)\/|(^|\/)[^/]*Tests?\.cs$/;
+/** .NET test projects by folder name; a test project named otherwise is found by its csproj (Microsoft.NET.Test.Sdk /
+ *  IsTestProject) in the .NET pack. File names ending in Test(s).cs are read: a route file may be called LabTests.cs. */
+const NET_TEST = /(^|\/)[^/]+\.(Tests|UnitTests|IntegrationTests|FunctionalTests|Specs)\//;
 
 export interface RepoFile {
   /** root-relative path (local only; never enters the summary). */

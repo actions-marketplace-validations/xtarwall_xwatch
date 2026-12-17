@@ -14,14 +14,34 @@
  */
 import type { Literal, Source } from "../../source.ts";
 
+/** C# source: the shared shape plus what the preprocessor and a broken file leave behind. */
+export interface CsSource extends Source {
+  /** `#if … #endif` groups: the first branch is kept as code (blanked #elif / #else branches are dropped), but text in
+   *  these ranges is conditional, so it may never give a guard or a "none". */
+  cond: [number, number][];
+  /** offsets where something could not be read: a literal unterminated at the end of the file, an `#if` never closed,
+   *  a blanked #elif / #else branch holding route-like code. Each becomes a file-level coverage entry, never silent. */
+  broken: number[];
+}
+
+/** Does [a, b) overlap a conditional range? (a file has few, so a plain loop) */
+export function condIn(src: CsSource, a: number, b: number): boolean {
+  if (a >= b) return false;
+  for (const [s, e] of src.cond) if (s < b && a < e) return true;
+  return false;
+}
+
 interface StrCtx { kind: "str"; verbatim: boolean; raw: number; dollars: number }
 interface HoleCtx { kind: "hole"; depth: number }
 
-export function prepareCs(text: string): Source {
+export function prepareCs(text: string): CsSource {
   const n = text.length;
   const code = text.split("");
   const masked = text.split("");
   const literals: Literal[] = [];
+  const cond: [number, number][] = [];
+  const broken: number[] = [];
+  const ifStack: number[] = [];
   const lineStarts = [0];
   for (let k = 0; k < n; k++) if (text[k] === "\n") lineStarts.push(k + 1);
   const blank = (a: number, b: number, both: boolean) => {
@@ -47,9 +67,43 @@ export function prepareCs(text: string): Source {
     return text[i + 2] === "'" && text[i + 1] !== "\n" ? i + 3 : i + 1;
   };
 
+  const lineEnd = (k: number) => { const e = text.indexOf("\n", k); return e < 0 ? n : e; };
+  const atLineStart = (k: number) => { let b = k - 1; while (b >= 0 && (text[b] === " " || text[b] === "\t")) b--; return b < 0 || text[b] === "\n" || text[b] === "\r"; };
+  const keyword = (k: number) => /^#\s{0,16}(\w{1,16})/.exec(text.slice(k, k + 40))?.[1] ?? "";
+  /** a preprocessor line at k (outside strings and comments): blanked in code and masked; inactive #elif / #else
+   *  branches are blanked whole (not lexed, as the compiler does), nested #if groups inside them included. */
+  const directive = (k: number): number => {
+    const e = lineEnd(k);
+    const kw = keyword(k);
+    blank(k, e, true);
+    if (kw === "if") { ifStack.push(k); return e; }
+    if (kw === "endif") { const s = ifStack.pop(); if (s !== undefined) cond.push([s, e]); return e; }
+    if (kw !== "elif" && kw !== "else") return e; // region, endregion, pragma, nullable, define, line, …
+    // skip the inactive branch(es) up to this group's #endif
+    let depth = 0, q = e;
+    let routeLike = false;
+    while (q < n) {
+      const ls = q + 1, le = lineEnd(ls);
+      if (ls >= n) { q = n; break; }
+      let fs = ls; while (fs < le && (text[fs] === " " || text[fs] === "\t")) fs++;
+      const w = text[fs] === "#" ? keyword(fs) : "";
+      if (w === "if") depth++;
+      else if (w === "endif") { if (depth === 0) { blank(ls, le, true); const s = ifStack.pop(); if (s !== undefined) cond.push([s, le]); if (routeLike) broken.push(k); return le; } depth--; }
+      if (!routeLike && /\bMap\w{0,20}\s*\(|\[\s*Http\w{0,10}|\b(?:Authorize|AllowAnonymous|FallbackPolicy)\b/.test(text.slice(ls, Math.min(le, ls + 2000)))) routeLike = true;
+      blank(ls, le, true);
+      q = le;
+    }
+    // ran off the end: an #if never closed
+    const s = ifStack.pop();
+    cond.push([s ?? k, n]);
+    broken.push(k);
+    return n;
+  };
+
   let i = 0;
   while (i < n) {
     const c = text[i];
+    if (c === "#" && atLineStart(i)) { i = directive(i); continue; }
     if (c === "/" && text[i + 1] === "/") { let e = i; while (e < n && text[e] !== "\n") e++; blank(i, e, true); i = e; continue; }
     if (c === "/" && text[i + 1] === "*") { const e = text.indexOf("*/", i + 2); const end = e < 0 ? n : e + 2; blank(i, end, true); i = end; continue; }
     if (c === "'") { const e = charEnd(i); if (e > i + 1) blank(i + 1, e - 1, false); i = e; continue; }
@@ -82,7 +136,9 @@ export function prepareCs(text: string): Source {
         if (top.dollars && d === "{") { if (text[j + 1] === "{") { j += 2; continue; } stack.push({ kind: "hole", depth: 0 }); hasExpr = true; j++; continue; }
         j++; continue;
       }
-      // inside an interpolation hole: code, with brackets and nested strings / chars
+      // inside an interpolation hole: code, with comments, brackets and nested strings / chars
+      if (d === "/" && text[j + 1] === "/") { while (j < n && text[j] !== "\n") j++; continue; }
+      if (d === "/" && text[j + 1] === "*") { const e = text.indexOf("*/", j + 2); j = e < 0 ? n : e + 2; continue; }
       if (d === "{") { top.depth++; j++; continue; }
       if (d === "}") { if (top.depth === 0) stack.pop(); else top.depth--; j++; continue; }
       if (d === "'") { j = charEnd(j); continue; }
@@ -90,7 +146,7 @@ export function prepareCs(text: string): Source {
       j++;
     }
     const end = Math.min(j, n);
-    if (stack.length) bodyEnd = end;
+    if (stack.length) { bodyEnd = end; if (end >= n) broken.push(start); }
     blank(bodyStart, bodyEnd, false);
     let value = text.slice(bodyStart, bodyEnd);
     if (first.ctx.verbatim) value = value.replace(/""/g, '"');
@@ -98,7 +154,8 @@ export function prepareCs(text: string): Source {
     literals.push({ start, end, quote: '"', value, hasExpr });
     i = end;
   }
-  return { code: code.join(""), masked: masked.join(""), literals, lineStarts };
+  for (const s of ifStack) { cond.push([s, n]); broken.push(s); }
+  return { code: code.join(""), masked: masked.join(""), literals, lineStarts, cond, broken };
 }
 
 /** Matching brackets of masked text in one pass: pair[k] = index of the partner of the bracket at k, or -1. Linear,

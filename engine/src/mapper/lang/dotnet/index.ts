@@ -16,10 +16,10 @@ import type { AppFacts, Method } from "../../summary-v1.ts";
 import { METHODS } from "../../summary-v1.ts";
 import { shapeOf } from "../../facts.ts";
 import { lineAt, literalAt } from "../../source.ts";
-import type { Source } from "../../source.ts";
-import { prepareCs, bracketTable, splitTop, skipWs, skipWsBack } from "./source.ts";
+import { prepareCs, bracketTable, splitTop, skipWs, skipWsBack, condIn } from "./source.ts";
+import type { CsSource } from "./source.ts";
 import { readCsproj, netDepTags, netDetected, netAppFacts, NET_RATE_PKGS } from "./manifest.ts";
-import { netHandlerFacts, validatedTypes, NET_RATE_ANYWHERE, NET_GLOBAL_RATE } from "./facts.ts";
+import { netHandlerFacts, validatedTypes, attrsOf, NET_RATE_ANYWHERE, NET_GLOBAL_RATE } from "./facts.ts";
 import type { NetSignals } from "./facts.ts";
 
 export interface NetMapResult {
@@ -32,10 +32,12 @@ export interface NetMapResult {
   rateLimitAnywhere: boolean;
 }
 
-interface CsFile { path: string; src: Source; pair: Int32Array; usings: string[] }
-interface Wrap { code: string; masked: string }
+interface CsFile { path: string; src: CsSource; pair: Int32Array; usings: string[]; ns: string; project: string; scope?: Int32Array }
+/** code + masked text that may give a guard; `weak` = masked text that may only block a "none"; `cond` = some of it
+ *  sits in an #if group. */
+interface Wrap { code: string; masked: string; weak?: string; cond?: boolean }
 type Mount = { ok: true; prefix: string; wrap: Wrap } | { ok: false; reason: CoverageReason };
-interface ClassInfo { file: CsFile; name: string; base: string | null; attrs: Wrap; abstract: boolean; open: number; close: number; nameAt: number }
+interface ClassInfo { file: CsFile; name: string; base: string | null; attrs: Wrap; abstract: boolean; partial: boolean; mods: string; open: number; close: number; nameAt: number }
 
 /** hops while following one receiver (each group, chain call and call site is one or two hops). */
 const MAX_DEPTH = 32;
@@ -52,14 +54,78 @@ const CONVENTION = /^(RequireAuthorization|AllowAnonymous|RequireRateLimiting|Di
 const AUTHISH_NAME = /auth|login|token|jwt|api_?key|permission|role|guard|protect|admin|secure|policy|user|claim|session|signature/i;
 const ENDPOINT_TYPES = /^(IEndpointRouteBuilder|WebApplication|RouteGroupBuilder|IApplicationBuilder)$/;
 
-const text = (f: CsFile, a: number, b: number): Wrap => ({ code: f.src.code.slice(a, b), masked: f.src.masked.slice(a, b) });
-const addWrap = (a: Wrap, b: Wrap): Wrap => ({ code: a.code + "\n" + b.code, masked: a.masked + "\n" + b.masked });
+const text = (f: CsFile, a: number, b: number): Wrap => ({ code: f.src.code.slice(a, b), masked: f.src.masked.slice(a, b), cond: condIn(f.src, a, b) });
+/** a handler: `cond` only when its own leading attributes sit in an #if group (an #if inside the body is not a guard). */
+const handlerText = (f: CsFile, a: number, b: number): Wrap => {
+  const w = text(f, a, b);
+  return { ...w, cond: w.cond && condIn(f.src, a, a + attrsOf(w.masked).length) };
+};
+const addWrap = (a: Wrap, b: Wrap): Wrap => ({ code: a.code + "\n" + b.code, masked: a.masked + "\n" + b.masked,
+  weak: (a.weak ?? "") + "\n" + (b.weak ?? ""), cond: !!(a.cond || b.cond) });
 const EMPTY: Wrap = { code: "", masked: "" };
+const dirOf = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
 
-function indexFile(f: RepoFile): CsFile {
+function indexFile(f: RepoFile, project: string): CsFile {
   const src = prepareCs(f.text);
   const usings = [...src.masked.matchAll(/^[ \t]*(?:global\s+)?using\s+(?:static\s+)?([\w.]{1,200})\s*;/gm)].map((m) => m[1]);
-  return { path: f.path, src, pair: bracketTable(src.masked), usings };
+  const ns = /^[ \t]*namespace\s+([\w.]{1,200})/m.exec(src.masked)?.[1] ?? "";
+  return { path: f.path, src, pair: bracketTable(src.masked), usings, ns, project };
+}
+
+const CONTROL_PAREN = /\b(if|for|foreach|while|using|lock|switch|catch|fixed)\s*$/;
+const CONTROL_WORD = /\b(else|try|finally|do|checked|unchecked|unsafe)\s*$/;
+/**
+ * For each offset, the `{` that opens its scope (a method, local function, lambda, class or namespace body; -1 = top
+ * level). Blocks of if / for / while / using / try / … and bare blocks belong to the scope around them. One linear pass,
+ * computed only for files a resolution touches.
+ */
+function scopes(f: CsFile): Int32Array {
+  if (f.scope) return f.scope;
+  const m = f.src.masked;
+  const sc = new Int32Array(m.length);
+  const stack: number[] = [];
+  const top = () => (stack.length ? stack[stack.length - 1] : -1);
+  for (let k = 0; k < m.length; k++) {
+    const c = m[k];
+    if (c === "{" && f.pair[k] > k) {
+      sc[k] = top();
+      const j = skipWsBack(m, k);
+      const control = m[j - 1] === ")" && f.pair[j - 1] >= 0 ? CONTROL_PAREN.test(m.slice(Math.max(0, f.pair[j - 1] - 24), f.pair[j - 1]))
+        : j === 0 || "{};".includes(m[j - 1]) || CONTROL_WORD.test(m.slice(Math.max(0, j - 12), j));
+      stack.push(control ? top() : k);
+      continue;
+    }
+    if (c === "}" && f.pair[k] >= 0 && f.pair[k] < k) stack.pop();
+    sc[k] = top();
+  }
+  f.scope = sc;
+  return sc;
+}
+const scopeSpan = (f: CsFile, s: number): [number, number] => (s < 0 ? [0, f.src.masked.length] : [s, f.pair[s]]);
+
+/** Where a declaration starts (its attributes, modifiers and return type), walking back from its name to the end of
+ *  the previous member or statement: multi-line attribute lists are kept whatever the line layout. */
+function declStart(f: CsFile, at: number): number {
+  const m = f.src.masked;
+  let k = at;
+  for (let n = 0; k > 0 && n < 4000; n++) {
+    const c = m[k - 1];
+    if ((c === ")" || c === "]") && f.pair[k - 1] >= 0 && f.pair[k - 1] < k - 1) { k = f.pair[k - 1]; continue; }
+    if (c === ";" || c === "{" || c === "}") break;
+    k--;
+  }
+  return skipWs(m, k);
+}
+
+/** Every `partial` part of a class with the same name in the same namespace, merged (attributes, base, modifiers). */
+function mergeParts(parts: ClassInfo[]): ClassInfo {
+  const c = parts[0];
+  if (parts.length === 1) return c;
+  return { ...c, base: parts.map((p) => p.base).find(Boolean) ?? null, mods: parts.map((p) => p.mods).join(" "),
+    abstract: parts.some((p) => p.abstract), attrs: parts.reduce((w, p) => addWrap(w, p.attrs), EMPTY) };
+}
+function partsOf(list: ClassInfo[], c: ClassInfo): ClassInfo[] {
+  return c.partial ? list.filter((p) => p.partial && p.file.ns === c.file.ns) : [c];
 }
 
 /** A plain string literal that is the whole argument, or null (interpolated, a constant, an expression). */
@@ -119,6 +185,8 @@ class Repo {
   files: CsFile[];
   classes = new Map<string, ClassInfo[]>();
   budget = RESOLVE_BUDGET;
+  /** the one-pass call index hit its cap in this file: lookups after that are never trusted. */
+  truncatedAt: CsFile | null = null;
   private calls: Map<string, { f: CsFile; at: number; open: number }[]> | null = null;
   private methodMemo = new Map<string, Wrap | null>();
   private convMemo = new Map<string, Wrap>();
@@ -128,11 +196,12 @@ class Repo {
     for (const f of files) {
       for (const c of f.src.masked.matchAll(/\b(class|record)\s+(\w+)\s*(<[^<>{]{0,200}>)?\s*(?:\([^(){]{0,2000}\))?\s*(?::\s*([^{;]{1,1000}))?\{/g)) {
         const open = c.index! + c[0].length - 1;
-        if (f.pair[open] < 0) continue;
+        if (f.pair[open] < 0) continue; // the file reports an unmatched "{" as coverage (mapDotnet)
         const pre = attrsBefore(f, c.index!);
         const attrs = pre.spans.reduce((w, [a, b]) => addWrap(w, text(f, a, b)), EMPTY);
         const base = c[4] ? (/^\s*([\w.]+)/.exec(c[4])?.[1].split(".").pop() ?? null) : null;
-        const info: ClassInfo = { file: f, name: c[2], base, attrs, abstract: /\babstract\b/.test(pre.mods), open, close: f.pair[open], nameAt: c.index! };
+        const info: ClassInfo = { file: f, name: c[2], base, attrs, abstract: /\babstract\b/.test(pre.mods), partial: /\bpartial\b/.test(pre.mods),
+          mods: pre.mods, open, close: f.pair[open], nameAt: c.index! };
         const list = this.classes.get(c[2]) ?? [];
         list.push(info);
         this.classes.set(c[2], list);
@@ -147,7 +216,7 @@ class Repo {
       let total = 0;
       for (const f of this.files) {
         for (const x of f.src.masked.matchAll(/\b([A-Za-z_]\w*)\s*(<[^<>()]{0,200}>)?\s*\(/g)) {
-          if (++total > 2_000_000) break;
+          if (++total > 2_000_000) { this.truncatedAt ??= f; break; }
           const list = this.calls.get(x[1]) ?? [];
           list.push({ f, at: x.index!, open: x.index! + x[0].length - 1 });
           this.calls.set(x[1], list);
@@ -157,18 +226,34 @@ class Repo {
     return this.calls.get(name) ?? [];
   }
 
-  /** The declaration of a method named `name` (attributes + signature + body), when exactly one exists. */
-  findMethod(name: string): Wrap | null {
-    if (this.methodMemo.has(name)) return this.methodMemo.get(name)!;
-    const got = this.findMethodOnce(name);
-    this.methodMemo.set(name, got);
+  /** One class by name: a single declaration, or the partial parts of one class merged; null when ambiguous. */
+  one(name: string): ClassInfo | null {
+    const list = this.classes.get(name);
+    if (!list || !list.length) return null;
+    if (list.length === 1) return list[0];
+    const parts = partsOf(list, list[0]);
+    return parts.length === list.length ? mergeParts(parts) : null;
+  }
+
+  /** The declaration of a method named `name` (attributes + signature + body), when exactly one exists; with
+   *  `owner` (a qualified method group `Owner.Name`), only a declaration inside class `owner` counts. */
+  findMethod(name: string, owner = ""): Wrap | null {
+    const key = owner + "." + name;
+    if (this.methodMemo.has(key)) return this.methodMemo.get(key)!;
+    const got = this.findMethodOnce(name, owner);
+    this.methodMemo.set(key, got);
     return got;
   }
-  private findMethodOnce(name: string): Wrap | null {
+  private findMethodOnce(name: string, owner: string): Wrap | null {
     const hits: Wrap[] = [];
+    const occ = this.occurrences(name);
+    if (this.truncatedAt) return null;
+    const owners = owner ? (this.classes.get(owner) ?? []) : null;
+    if (owners && !owners.length) return null; // a class not in the repo (a library): its body is not read
     {
-      for (const x of this.occurrences(name)) {
+      for (const x of occ) {
         const f = x.f;
+        if (owners && !owners.some((o) => o.file === f && o.open < x.at && x.at < o.close)) continue;
         const m = f.src.masked;
         const before = skipWsBack(m, x.at);
         if (!/[\w>\]?]/.test(m[before - 1] ?? "") || /\b(new|return|await|throw|is|as|in|nameof|typeof)$/.test(m.slice(Math.max(0, before - 8), before))) continue;
@@ -180,10 +265,8 @@ class Repo {
         if (m[after] === "{" && f.pair[after] > after) end = f.pair[after] + 1;
         else if (m.startsWith("=>", after)) { const s = statementEnd(f, after + 2); if (s > 0) end = s + 1; }
         if (end < 0) continue;
-        // the declaration starts at its line (return type, modifiers) and any attribute lists above it
-        const lineStart = m.lastIndexOf("\n", before - 1) + 1;
-        const pre = attrsBefore(f, lineStart);
-        hits.push(text(f, Math.min(pre.start, lineStart), end));
+        // the declaration: its attributes, modifiers and return type, read back from the name (not by line layout)
+        hits.push(handlerText(f, declStart(f, x.at), end));
         if (hits.length > 1) return null;
       }
     }
@@ -237,6 +320,7 @@ class Repo {
       const bodyEnd = m[after] === "{" ? f.pair[after] : m.startsWith("=>", after) ? statementEnd(f, after + 2) : -1;
       if (bodyEnd < at) continue;
       if (!ENDPOINT_TYPES.test(p[3].split(".").pop()!)) return { ok: false, reason: "mount_unresolved" };
+      if (this.truncatedAt) return { ok: false, reason: "mount_unresolved" };
       const mn = /(\w+)\s*(<[^<>]{0,200}>)?\s*$/.exec(m.slice(Math.max(0, open - 300), open));
       if (!mn) return { ok: false, reason: "mount_unresolved" };
       const index = p[1] ? (p[1].match(/,/g) ?? []).length : 0;
@@ -261,29 +345,74 @@ class Repo {
       if (!sites) return { ok: false, reason: "mount_unresolved" };
       const s = sites[0];
       const base = s.dot !== null ? this.resolveEnd(s.f, s.dot, depth + 1) : this.resolveEnd(s.f, skipWsBack(s.f.src.masked, s.arg!.end), depth + 1);
-      return base.ok ? { ...base, wrap: addWrap(base.wrap, this.conventions(f, name)) } : base;
+      if (!base.ok) return base;
+      // conventions count only inside this method's body (another extension method may use the same parameter name)
+      const scope = m[after] === "{" ? after : scopes(f)[after];
+      const reassigned = this.assignments(f, name).some((a) => a > after && a < bodyEnd);
+      return { ...base, wrap: addWrap(base.wrap, this.conventions(f, name, after, bodyEnd, scope, reassigned)) };
     }
-    // a local assigned before use: `var api = app.MapGroup("/api");`
-    let last = -1;
-    for (const a of m.matchAll(new RegExp(`\\b${name}\\s*=(?![=>])`, "g"))) if (a.index! < at) last = a.index! + a[0].length;
-    if (last < 0) return { ok: false, reason: "mount_unresolved" };
-    const stop = statementEnd(f, last);
+    // a local assigned before use, in a scope that holds the use: `var api = app.MapGroup("/api");`
+    const sc = scopes(f);
+    let last = -1, declScope = -1, lastLen = 0;
+    for (const a of this.assignments(f, name)) {
+      if (a >= at) break;
+      const [lo, hi] = scopeSpan(f, sc[a]);
+      if (lo <= at && at < hi) { last = a; declScope = sc[a]; lastLen = (/^\w+\s*=/.exec(m.slice(a, a + 200))?.[0].length ?? 0); }
+    }
+    if (last < 0 || !lastLen) return { ok: false, reason: "mount_unresolved" };
+    const stop = statementEnd(f, last + lastLen);
     if (stop < 0) return { ok: false, reason: "mount_unresolved" };
     const base = this.resolveEnd(f, stop, depth + 1);
-    return base.ok ? { ...base, wrap: addWrap(base.wrap, this.conventions(f, name)) } : base;
+    if (!base.ok) return base;
+    // assigned more than once in its scope: which group a convention applies to is not followed (weak, never a guard)
+    const [lo, hi] = scopeSpan(f, declScope);
+    const reassigned = this.assignments(f, name).filter((a) => a >= lo && a < hi).length > 1;
+    return { ...base, wrap: addWrap(base.wrap, this.conventions(f, name, lo, hi, declScope, reassigned)) };
   }
 
-  /** Convention statements on a group variable: `api.RequireAuthorization();` */
-  conventions(f: CsFile, name: string): Wrap {
+  private assignMemo = new Map<string, number[]>();
+  /** Offsets of `name =` (not `x.name =`, not `==` / `=>`) in a file, in order. */
+  assignments(f: CsFile, name: string): number[] {
     const key = `${f.path}\0${name}`;
+    let got = this.assignMemo.get(key);
+    if (!got) {
+      const m = f.src.masked;
+      got = [];
+      for (const a of m.matchAll(new RegExp(`\\b${name}\\s*=(?![=>])`, "g"))) if (m[skipWsBack(m, a.index!) - 1] !== ".") got.push(a.index!);
+      this.assignMemo.set(key, got);
+    }
+    return got;
+  }
+
+  private convHits = new Map<string, { at: number; end: number }[]>();
+  /** Convention statements on a group variable (`api.RequireAuthorization();`) in [lo, hi): those in the declaration's
+   *  own scope may guard; those in a nested lambda / local function, or on a variable assigned more than once, only
+   *  block a "none". */
+  conventions(f: CsFile, name: string, lo: number, hi: number, scope: number, reassigned: boolean): Wrap {
+    const key = `${f.path}\0${name}\0${lo}\0${hi}\0${reassigned}`;
     const hit = this.convMemo.get(key);
     if (hit) return hit;
-    let w = EMPTY;
-    for (const c of f.src.masked.matchAll(new RegExp(`\\b${name}\\s*\\.\\s*(\\w+)\\s*(<[^<>()]{0,200}>)?\\s*\\(`, "g"))) {
-      // pipeline setup on the app (UseAuthentication, AddX, MapX, Run) is not an endpoint convention
-      if (!CONVENTION.test(c[1]) && (/^(Map|Use|Add|Run|Build)/.test(c[1]) || !AUTHISH_NAME.test(c[1]))) continue;
-      const o = c.index! + c[0].length - 1;
-      if (f.pair[o] > o) w = addWrap(w, text(f, c.index!, f.pair[o] + 1));
+    const hk = `${f.path}\0${name}`;
+    let hits = this.convHits.get(hk);
+    const m = f.src.masked;
+    if (!hits) {
+      hits = [];
+      for (const c of m.matchAll(new RegExp(`\\b${name}\\s*\\.\\s*(\\w+)\\s*(<[^<>()]{0,200}>)?\\s*\\(`, "g"))) {
+        // pipeline setup on the app (UseAuthentication, AddX, MapX, Run) is not an endpoint convention
+        if (!CONVENTION.test(c[1]) && (/^(Map|Use|Add|Run|Build)/.test(c[1]) || !AUTHISH_NAME.test(c[1]))) continue;
+        if (m[skipWsBack(m, c.index!) - 1] === ".") continue; // x.api.Foo(): another object's member
+        const o = c.index! + c[0].length - 1;
+        if (f.pair[o] > o) hits.push({ at: c.index!, end: f.pair[o] + 1 });
+      }
+      this.convHits.set(hk, hits);
+    }
+    const sc = scopes(f);
+    let w: Wrap = EMPTY;
+    for (const h of hits) {
+      if (h.at < lo || h.at >= hi) continue;
+      const t = text(f, h.at, h.end);
+      if (reassigned || sc[h.at] !== scope) w = { ...w, weak: (w.weak ?? "") + "\n" + t.masked, cond: w.cond || t.cond };
+      else w = addWrap(w, t);
     }
     this.convMemo.set(key, w);
     return w;
@@ -296,11 +425,11 @@ class Repo {
     let base = c.base;
     for (let n = 0; n < 6 && base; n++) {
       if (base === "Controller" || base === "ControllerBase") return { attrs, bases, framework: true, unknown: false };
-      const list = this.classes.get(base);
-      if (!list || list.length !== 1) return { attrs, bases, framework: false, unknown: !/^I[A-Z]/.test(base) };
-      attrs = addWrap(attrs, list[0].attrs);
-      bases.push(list[0]);
-      base = list[0].base;
+      const one = this.one(base);
+      if (!one) return { attrs, bases, framework: false, unknown: !/^I[A-Z]/.test(base) };
+      attrs = addWrap(attrs, one.attrs);
+      bases.push(one);
+      base = one.base;
     }
     return { attrs, bases, framework: false, unknown: !!base };
   }
@@ -320,7 +449,7 @@ function parseAttrs(f: CsFile, spans: [number, number][]): Attr[] {
   for (const [a] of spans) {
     for (const part of splitTop(f.src.masked, f.pair, a) ?? []) {
       const s = skipWs(f.src.masked, part.start);
-      const nm = /^(?:\w+\s*:\s*)?([\w.]+)/.exec(f.src.masked.slice(s, Math.min(part.end, s + 300)));
+      const nm = /^(?:\w{1,64}\s*:(?!:)\s*)?(?:global\s*::\s*)?([\w.]{1,300})/.exec(f.src.masked.slice(s, Math.min(part.end, s + 400)));
       if (!nm) continue;
       const name = nm[1].split(".").pop()!.replace(/Attribute$/, "");
       const po = skipWs(f.src.masked, s + nm[0].length);
@@ -332,15 +461,58 @@ function parseAttrs(f: CsFile, spans: [number, number][]): Attr[] {
 }
 const positional = (f: CsFile, args: { start: number; end: number }[]) => args.filter((x) => !/^\s*\w+\s*[=:](?!=)/.test(f.src.masked.slice(x.start, x.end)));
 
+/** A fallback / filter policy's strength: "guard" only for a policy that refuses anonymous callers outright. */
+const STRICT_POLICY = /\bRequireAuthenticatedUser\s*\(|\bRequireClaim\s*\(|\bRequireRole\s*\(|\bRequireUserName\s*\(/;
+const LOOSE_POLICY = /\bRequireAssertion\s*\(|\bAllowAnonymous|\bAddRequirements\s*\(|\bRequirements\s*\.\s*Add\s*\(/;
+type Strength = "guard" | "weak" | "off";
+function policyStrength(f: CsFile, start: number, hops = 0): Strength {
+  const m = f.src.masked;
+  const e = statementEnd(f, start);
+  const rhs = m.slice(start, e < 0 ? Math.min(m.length, start + 4000) : e);
+  if (/^\s*null\b/.test(rhs)) return "off";
+  if (condIn(f.src, start, start + 1) || LOOSE_POLICY.test(rhs)) return "weak";
+  if (STRICT_POLICY.test(rhs)) return "guard";
+  const id = /^\s*([\w.]{1,200})\s*(?:[;),]|$)/.exec(rhs);
+  if (id && hops < 2) {
+    const last = id[1].split(".").pop()!;
+    if (/^\w{1,64}$/.test(last)) {
+      // the framework's default policy (signed-in user) unless the app redefines it; a policy built earlier in this file
+      const def = last === "DefaultPolicy" ? /\bDefaultPolicy\s*=(?![=>])/.exec(m) : null;
+      if (last === "DefaultPolicy") return def ? policyStrength(f, def.index + def[0].length, hops + 1) : "guard";
+      for (const a of m.matchAll(new RegExp(`\\b${last}\\s*=(?![=>])`, "g"))) if (a.index! < start) return policyStrength(f, a.index! + a[0].length, hops + 1);
+    }
+  }
+  return "weak";
+}
+
 export function mapDotnet(files: RepoFile[]): NetMapResult {
   const man = readCsproj(files);
   const depTags = netDepTags(man.packages);
   const detected = netDetected(files, man);
   if (!detected) return { detected, found: [], uncovered: [], app: null, depTags, rateLimitAnywhere: false };
-  const cs = files.filter((f) => f.path.endsWith(".cs")).map(indexFile);
+  // projects: each .cs file belongs to the nearest *.csproj above it; test projects are never read for routes
+  const projects = files.filter((f) => /(^|\/)[^/]+\.csproj$/.test(f.path)).map((f) => ({ dir: dirOf(f.path),
+    test: /Microsoft\.NET\.Test\.Sdk|<IsTestProject>\s*true\s*</i.test(f.text) || /<Project\b[^>]{0,400}\bSdk\s*=\s*"MSTest\.Sdk/i.test(f.text) }));
+  const projectOf = (p: string) => {
+    let best: { dir: string; test: boolean } | null = null;
+    for (const d of projects) if ((d.dir === "" || p.startsWith(d.dir + "/")) && (!best || d.dir.length > best.dir.length)) best = d;
+    return best;
+  };
+  const cs = files.filter((f) => f.path.endsWith(".cs")).flatMap((f) => { const pr = projectOf(f.path); return pr?.test ? [] : [indexFile(f, pr ? pr.dir : "\0")]; });
   const repo = new Repo(cs);
   const allCode = cs.map((f) => f.src.code).join("\n");
   const app = netAppFacts(files, man, allCode);
+
+  const found: FoundRoute[] = [];
+  const uncovered: CoverageEntry[] = [];
+  const cover = (file: string, line: number, reason: CoverageReason, method?: string) => uncovered.push(method ? { file, line, reason, method } : { file, line, reason });
+  // a file the reader could not follow to its end: one file-level entry, never a silent loss
+  for (const f of cs) {
+    const at = [...f.src.broken];
+    const brace = f.src.masked.indexOf("{") < 0 ? -1 : (() => { for (let k = 0; k < f.pair.length; k++) if (f.src.masked[k] === "{" && f.pair[k] < 0) return k; return -1; })();
+    if (brace >= 0) at.push(brace);
+    if (at.length) cover(f.path, lineAt(f.src, Math.min(...at)), "unparsed_export");
+  }
 
   const validated = new Set<string>();
   const adminPolicies = new Set<string>();
@@ -365,26 +537,43 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
       if (/\bAuthorizeFilter\b/.test(call) || u[3] === "AuthorizeFilter") continue;
       weak += "\n" + (u[3] ?? "") + call;
       const named = u[3] ?? /\btypeof\s*\(\s*(\w+)\s*\)|\bnew\s+(\w+)\s*\(/.exec(call)?.slice(1).find(Boolean);
-      const cls = named ? repo.classes.get(named) : undefined;
-      if (cls && cls.length === 1) weak += "\n" + cls[0].file.src.masked.slice(cls[0].open, cls[0].close);
+      const cls = named ? repo.one(named) : null;
+      if (cls) weak += "\n" + cls.file.src.masked.slice(cls.open, cls.close);
     }
   }
-  // any fallback policy (built in place, built earlier, roles, claims, requirements) refuses an anonymous call to an
-  // endpoint with no authorization metadata; only `= null` turns it off
-  const fallbackGuard = /\b(FallbackPolicy\s*=(?![=>])|SetFallbackPolicy\s*\()\s*(?!null\b)\S/.test(allCode);
-  const controllersGuard = fallbackGuard || /\bMapControllers\s*\(\s*\)\s*\.\s*RequireAuthorization\s*\(|\bFilters\s*\.\s*Add\s*\(\s*new\s+AuthorizeFilter\s*\(|\bFilters\s*\.\s*Add\s*<\s*AuthorizeFilter\s*>/.test(allCode);
+  // app-wide guards, per project (the nearest csproj), from code only (masked: never from a string). A strict fallback
+  // policy refuses anonymous calls to endpoints with no metadata; a permissive one (RequireAssertion, custom
+  // requirements), one built where it cannot be followed, one inside #if, or one set in ANOTHER project of the repo
+  // only blocks a "none".
+  const fallback = new Map<string, Strength>();
+  const ctrlGuard = new Map<string, Strength>();
+  const note = (map: Map<string, Strength>, proj: string, k: Strength) => { if (k !== "off") map.set(proj, map.get(proj) === "weak" || k === "weak" ? "weak" : "guard"); };
+  for (const f of cs) {
+    const m = f.src.masked;
+    for (const x of m.matchAll(/\bFallbackPolicy\s*=(?![=>])|\bSetFallbackPolicy\s*\(/g)) note(fallback, f.project, policyStrength(f, x.index! + x[0].length));
+    for (const x of m.matchAll(/\bMapControllers\s*\(\s*\)\s*\.\s*RequireAuthorization\s*\(|\bFilters\s*\.\s*Add\s*\(\s*new\s+AuthorizeFilter\s*\(|\bFilters\s*\.\s*Add\s*<\s*AuthorizeFilter\s*>/g)) {
+      const o = x.index! + x[0].length - 1;
+      const args = m[o] === "(" && f.pair[o] > o ? m.slice(o, f.pair[o] + 1) : "";
+      note(ctrlGuard, f.project, condIn(f.src, x.index!, x.index! + 1) || LOOSE_POLICY.test(args) ? "weak" : "guard");
+    }
+  }
+  const appGuard = (proj: string, controllers: boolean): { globalGuard: boolean; globalWeak: string } => {
+    const own = [fallback.get(proj), controllers ? ctrlGuard.get(proj) : undefined];
+    if (own.includes("guard") && !own.includes("weak")) return { globalGuard: true, globalWeak: "" };
+    const elsewhere = own.includes("weak") || fallback.size > 0 || (controllers && ctrlGuard.size > 0);
+    return { globalGuard: false, globalWeak: elsewhere ? "\nFallbackPolicy" : "" };
+  };
   const globalRate = cs.some((f) => NET_GLOBAL_RATE.test(f.src.masked));
   const rateLimitAnywhere = globalRate || [...man.packages].some((n) => NET_RATE_PKGS.test(n)) || cs.some((f) => NET_RATE_ANYWHERE.test(f.src.masked));
   const sig: NetSignals = { globalRateLimit: globalRate, rateLimitAnywhere, minimalValidation: /\bAddValidation\s*\(/.test(allCode), supabaseData: app.dataStore === "supabase" };
 
-  const found: FoundRoute[] = [];
-  const uncovered: CoverageEntry[] = [];
-  const cover = (file: string, line: number, reason: CoverageReason, method?: string) => uncovered.push(method ? { file, line, reason, method } : { file, line, reason });
-  const emit = (f: CsFile, line: number, method: Method, path: string, handler: Wrap, wrap: Wrap, bodyKnown: boolean, o: { globalGuard: boolean; baseUnknown: boolean; apiController: boolean }) => {
+  const emit = (f: CsFile, line: number, method: Method, path: string, handler: Wrap, wrap: Wrap, bodyKnown: boolean,
+    o: { globalGuard: boolean; globalWeak: string; baseUnknown: boolean; apiController: boolean }) => {
     const segments = segmentsOf(path);
     const shape = shapeOf(segments);
     const facts = netHandlerFacts({
-      method, shape, segments, code: handler.code, masked: handler.masked, wrapCode: wrap.code, wrapMasked: wrap.masked, weakMasked: weak,
+      method, shape, segments, code: handler.code, masked: handler.masked, wrapCode: wrap.code, wrapMasked: wrap.masked,
+      weakMasked: weak + o.globalWeak + (wrap.weak ?? "") + (handler.weak ?? ""), cond: !!(wrap.cond || handler.cond),
       globalGuard: o.globalGuard, baseUnknown: o.baseUnknown, apiController: o.apiController, bodyKnown, params: paramNames(segments), validated, adminPolicies,
     }, sig);
     found.push({ file: f.path, line, method, segments, code: handler.code, masked: handler.masked, wrappers: "", imports: f.usings, bodyKnown, facts, lang: "dotnet" });
@@ -422,36 +611,44 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
         if (path === null) { cover(f.path, line, "dynamic_path", meth); continue; }
         if (!mount.ok) { cover(f.path, line, mount.reason, meth); continue; }
         const h = args[args.length - 1];
-        let handler: Wrap | null = text(f, h.start, h.end);
+        let handler: Wrap | null = handlerText(f, h.start, h.end);
         let bodyKnown = true;
         if (!/=>/.test(handler.masked)) {
-          const id = /(\w+)\s*$/.exec(handler.masked);
-          handler = id ? repo.findMethod(id[1]) : null;
+          // a method group: `Handler`, or `Owner.Handler` (looked up inside class Owner only)
+          const g = handler.masked.length <= 400 ? /^\s*((?:\w+\s*\.\s*){0,8})(\w+)\s*$/.exec(handler.masked) : null;
+          const owner = g && g[1] ? g[1].split(".").map((x) => x.trim()).filter(Boolean).pop()! : "";
+          handler = g ? repo.findMethod(g[2], owner) : null;
           bodyKnown = !!handler;
           if (!handler) handler = EMPTY;
         }
         const chain = chainAfter(f, f.pair[open]);
         emit(f, line, meth as Method, joinPath(mount.prefix, path), handler, addWrap(mount.wrap, chain.wrap), bodyKnown,
-          { globalGuard: fallbackGuard, baseUnknown: false, apiController: false });
+          { ...appGuard(f.project, false), baseUnknown: false, apiController: false });
       }
     }
   }
 
   /* ---------------- controllers ---------------- */
+  const seen = new Set<ClassInfo>();
   for (const list of repo.classes.values()) {
-    for (const c of list) {
-      const f = c.file;
-      const m = f.src.masked;
+    for (const c0 of list) {
+      if (seen.has(c0)) continue;
+      // a partial class: every part with the same name and namespace is one controller (attributes, base, members)
+      const parts = partsOf(list, c0);
+      for (const p of parts) seen.add(p);
+      const c = mergeParts(parts);
       if (c.abstract) continue;
-      const own = parseAttrs(f, attrsBefore(f, c.nameAt).spans);
+      const own = parts.flatMap((p) => parseAttrs(p.file, attrsBefore(p.file, p.nameAt).spans).map((a) => ({ ...a, file: p.file })));
       if (own.some((a) => a.name === "NonController")) continue;
       const inh = repo.inherited(c);
-      const isController = (/Controller$/.test(c.name) && (inh.framework || inh.unknown || !c.base)) || own.some((a) => a.name === "ApiController" || a.name === "Controller") || inh.framework;
+      // ASP.NET: a public class named *Controller is a controller whatever it derives from (a POCO controller)
+      const isController = (/Controller$/.test(c.name) && (/\bpublic\b/.test(c.mods) || inh.framework || inh.unknown || !c.base))
+        || own.some((a) => a.name === "ApiController" || a.name === "Controller") || inh.framework;
       if (!isController) continue;
       const wrap = addWrap(c.attrs, inh.attrs);
       const apiController = /\bApiController\b/.test(wrap.masked);
-      // class route templates: its own [Route]s, else the nearest base's
-      let prefixes: (string | null)[] = own.filter((a) => a.name === "Route").map((a) => { const p = positional(f, a.args); return p.length ? argLiteral(f, p[0]) : null; });
+      // class route templates: its own [Route]s (any part), else the nearest base's
+      let prefixes: (string | null)[] = own.filter((a) => a.name === "Route").map((a) => { const p = positional(a.file, a.args); return p.length ? argLiteral(a.file, p[0]) : null; });
       let prefixUnknown = false;
       for (const b of inh.bases) {
         if (prefixes.length) break;
@@ -460,10 +657,14 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
       }
       if (!prefixes.length && inh.unknown) prefixUnknown = true;
       const ctrl = c.name.replace(/Controller$/, "");
+      const ag = appGuard(c.file.project, true);
 
+      for (const part of parts) {
+      const f = part.file;
+      const m = f.src.masked;
       // members at class-body depth: [attrs] modifiers type Name(params) { body } | => expr;
-      let k = c.open + 1, start = k;
-      while (k < c.close) {
+      let k = part.open + 1, start = k;
+      while (k < part.close) {
         const ch = m[k];
         if ((ch === "(" || ch === "[") && f.pair[k] > k) { k = f.pair[k] + 1; continue; }
         let headEnd = -1, end = -1;
@@ -490,7 +691,7 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
         if (!/\bpublic\b/.test(declText) || /\bstatic\b/.test(declText)) continue;
         const attrs = parseAttrs(f, spans);
         if (attrs.some((a) => a.name === "NonAction")) continue;
-        const handler = text(f, spans.length ? spans[0][0] : skipWs(m, memberStart), end);
+        const handler = handlerText(f, spans.length ? spans[0][0] : skipWs(m, memberStart), end);
         const action = nm[1].replace(/Async$/, "");
         const nameLine = lineAt(f.src, memberStart + m.slice(memberStart, po).lastIndexOf(nm[1]));
         const actionRoutes = attrs.filter((a) => a.name === "Route").map((a) => { const p = positional(f, a.args); return p.length ? argLiteral(f, p[0]) : null; });
@@ -525,11 +726,14 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
             if (raw === null) { cover(f.path, v.line, "dynamic_path", v.method); continue; }
             const path = raw.replace(/\[controller\]/gi, ctrl).replace(/\[action\]/gi, action);
             if (/\[[^\]]*\]/.test(path)) { cover(f.path, v.line, "dynamic_path", v.method); continue; }
-            emit(f, v.line, v.method as Method, joinPath(path), handler, wrap, true, { globalGuard: controllersGuard, baseUnknown: inh.unknown, apiController });
+            emit(f, v.line, v.method as Method, joinPath(path), handler, wrap, true, { ...ag, baseUnknown: inh.unknown, apiController });
           }
         }
       }
+      }
     }
   }
+  // the call index stopped at its cap: lookups past it were refused (unknown / unresolved); say so once
+  if (repo.truncatedAt) cover(repo.truncatedAt.path, 1, "unparsed_export");
   return { detected, found, uncovered, app, depTags, rateLimitAnywhere };
 }
