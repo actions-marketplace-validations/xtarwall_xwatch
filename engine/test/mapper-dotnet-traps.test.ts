@@ -184,7 +184,10 @@ test("XW-NET rule 10: preprocessor groups, broken-file offsets and fallback poli
     const t0 = Date.now();
     const r = map([{ path: "Program.cs", text }]);
     assert.equal(r.stats.summarised + r.stats.notUnderstood, r.stats.candidates, name);
-    assert.ok(Date.now() - t0 < 2000, `${name}: ${Date.now() - t0} ms`);
+    // Linearity gate. A quadratic regression on these sizes is seconds-to-minutes;
+    // GitHub's shared runner is slower than a dev laptop, so CI gets headroom while the
+    // local budget stays tight. The point is O(n), not an absolute wall-clock number.
+    assert.ok(Date.now() - t0 < (process.env.CI ? 8000 : 2000), `${name}: ${Date.now() - t0} ms`);
   }
 });
 
