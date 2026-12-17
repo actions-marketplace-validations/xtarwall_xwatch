@@ -157,8 +157,34 @@ export function literalAt(src: Source, idx: number): Literal | null {
   return null;
 }
 
+/** Bracket tables for big texts: one linear pass per text, then O(1) per call (a scan per call was quadratic on a file
+ *  of unclosed calls). The table gives exactly what the scan below returns for an opener: a mismatched closer fails
+ *  every opener still open at that point. */
+const CLOSE_MIN_LEN = 4096;
+const closeTables = new Map<string, Int32Array>();
+function closeTable(masked: string): Int32Array {
+  let t = closeTables.get(masked);
+  if (t) return t;
+  t = new Int32Array(masked.length).fill(-1);
+  const stack: number[] = [];
+  for (let k = 0; k < masked.length; k++) {
+    const c = masked[k];
+    if (c === "(" || c === "{" || c === "[") stack.push(k);
+    else if (c === ")" || c === "}" || c === "]") {
+      const top = stack.length ? masked[stack[stack.length - 1]] : "";
+      if ((top === "(" && c === ")") || (top === "{" && c === "}") || (top === "[" && c === "]")) t[stack.pop()!] = k + 1;
+      else stack.length = 0;
+    }
+  }
+  if (closeTables.size >= 8) closeTables.clear();
+  closeTables.set(masked, t);
+  return t;
+}
+
 /** Index just past the bracket matching the opener at `open` (in masked text), or -1. */
 export function matchClose(masked: string, open: number): number {
+  const o = masked[open];
+  if (masked.length >= CLOSE_MIN_LEN && (o === "(" || o === "{" || o === "[")) return closeTable(masked)[open];
   const pairs: Record<string, string> = { "(": ")", "{": "}", "[": "]" };
   const stack: string[] = [];
   for (let k = open; k < masked.length; k++) {
@@ -188,12 +214,54 @@ export function splitArgs(masked: string, open: number): { start: number; end: n
   return out;
 }
 
+/** first index in a sorted list that is >= x */
+function lowerBound(a: number[], x: number): number {
+  let lo = 0, hi = a.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] < x) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
+type ImportHit = [string, string | undefined, string | undefined] & { index: number };
+/** The matches of `\bimport\s+(type\s+)?([^;]*?)\s*\bfrom\s*(?=["'])|\bimport\s*(?=["'])|\brequire\s*\(\s*(?=["'])|
+ *  \bimport\s*\(\s*(?=["'])` (global, left to right), found in linear time: the lazy clause re-read the rest of the file
+ *  from every `import` that has no `from` before its `;`. Here every `from "` and every `;` is listed once and each
+ *  `import` looks up the first of each after it. */
+export function* importHits(s: string): Generator<ImportHit> {
+  const froms: number[] = [], fromEnds: number[] = [], semis: number[] = [];
+  for (const f of s.matchAll(/\bfrom\s*(?=["'])/g)) { froms.push(f.index!); fromEnds.push(f.index! + f[0].length); }
+  for (let k = s.indexOf(";"); k >= 0; k = s.indexOf(";", k + 1)) semis.push(k);
+  const kw = /\b(?:import|require)/g;
+  const hit = (i: number, end: number, type?: string, clause?: string): ImportHit => Object.assign([s.slice(i, end), type, clause] as [string, string | undefined, string | undefined], { index: i });
+  let k: RegExpExecArray | null;
+  while ((k = kw.exec(s))) {
+    const i = k.index;
+    let h: ImportHit | null = null;
+    if (k[0] === "import") {
+      const ws = /\s+/y; ws.lastIndex = i + 6;
+      if (ws.exec(s)) {
+        const s0 = ws.lastIndex;
+        const fi = lowerBound(froms, s0), si = lowerBound(semis, s0);
+        if (fi < froms.length && (si >= semis.length || froms[fi] < semis[si])) {
+          const ty = /type\s+/y; ty.lastIndex = s0;
+          const tm = ty.exec(s);
+          const c0 = tm ? s0 + tm[0].length : s0;
+          h = hit(i, fromEnds[fi], tm ? tm[0] : undefined, s.slice(c0, froms[fi]).trimEnd());
+        }
+      }
+      if (!h) for (const re of [/import\s*(?=["'])/y, /import\s*\(\s*(?=["'])/y]) { re.lastIndex = i; const r = re.exec(s); if (r) { h = hit(i, i + r[0].length); break; } }
+    } else {
+      const re = /require\s*\(\s*(?=["'])/y; re.lastIndex = i;
+      const r = re.exec(s);
+      if (r) h = hit(i, i + r[0].length);
+    }
+    if (h) { kw.lastIndex = i + h[0].length; yield h; }
+  }
+}
+
 /** Module specifiers imported or required by this file (raw values; local use only). */
 export function importsOf(src: Source): { spec: string; names: string[]; def: string | null }[] {
   const out: { spec: string; names: string[]; def: string | null }[] = [];
-  const re = /\bimport\s+(type\s+)?([^;]*?)\s*\bfrom\s*(?=["'])|\bimport\s*(?=["'])|\brequire\s*\(\s*(?=["'])|\bimport\s*\(\s*(?=["'])/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(src.masked))) {
+  for (const m of importHits(src.masked)) {
     const lit = literalAt(src, m.index + m[0].length);
     if (!lit || lit.quote === "`") continue;
     if (m[1]) continue; // import type

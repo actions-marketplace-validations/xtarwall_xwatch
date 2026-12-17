@@ -56,7 +56,7 @@ export function findNextApp(files: RepoFile[], cache: (f: RepoFile) => Source): 
       const end = bodyOpen < 0 ? s.length : matchClose(s, bodyOpen);
       add(mm[1], mm.index, region(src, mm.index, end < 0 ? s.length : end), "");
     }
-    const constRe = /\bexport\s+(?:const|let|var)\s+([A-Z]+)\s*(?::[^=]+)?=/g;
+    const constRe = /\bexport\s+(?:const|let|var)\s+([A-Z]+)\s*(?::[^=]{1,2000})?=/g; // bounded: an unbounded [^=]+ re-read the file per export
     while ((mm = constRe.exec(s))) {
       const next = s.slice(mm.index + mm[0].length).search(/\bexport\b/);
       const end = next < 0 ? s.length : mm.index + mm[0].length + next;
