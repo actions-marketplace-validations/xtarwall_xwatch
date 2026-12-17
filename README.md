@@ -92,7 +92,7 @@ claude mcp add xwatch --scope user -e DH_MCP_ALLOWED_ROOTS="$HOME/code" -- npx -
 
 ### Point it at your app
 
-1. Ask your agent to check your app (the `xtarwall_check_app` tool), or run `xwatch check`. XWatch maps the app itself; the first time, it asks once before anything leaves your machine ([How XWatch works](#how-xwatch-works)).
+1. Ask your agent to check your app (the `xtarwall_check_app` tool), or run `xwatch check` in the app's folder. XWatch finds the app's routes and weak spots itself, with no config file (it reads JavaScript, TypeScript and Python apps, for example Next.js, Express, FastAPI or Django); the first time, it asks once before anything leaves your machine ([How XWatch works](#how-xwatch-works)).
 2. Expert path: describe exactly what to check yourself with `DH_CANDIDATES` (your candidate list) and `DH_TARGET` (the target your grants name).
 3. To allow active tests on that one target: a live scope grant in `DH_GRANTS`, and `DH_MCP_ACTIVE_CONSENT` set to exactly `DH_TARGET`, confirming written authorisation ([CONSENT.md](CONSENT.md)).
 
