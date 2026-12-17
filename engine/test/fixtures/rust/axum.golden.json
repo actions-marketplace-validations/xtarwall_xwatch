@@ -1,0 +1,356 @@
+{
+  "summary": {
+    "app": {
+      "framework": "unknown",
+      "frameworkMajor": 0,
+      "auth": "session",
+      "authProvider": "custom",
+      "dataStore": "postgres",
+      "deployHint": "unknown"
+    },
+    "routes": [
+      {
+        "h": "r1",
+        "method": "GET",
+        "shape": [
+          "lit:other"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r2",
+        "method": "DELETE",
+        "shape": [
+          "lit:admin",
+          "lit:other",
+          "param"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [
+          "admin"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r3",
+        "method": "DELETE",
+        "shape": [
+          "lit:admin",
+          "lit:auth",
+          "param"
+        ],
+        "guard": "admin",
+        "ownerCheck": "unknown",
+        "touches": [
+          "admin"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r4",
+        "method": "GET",
+        "shape": [
+          "lit:admin",
+          "lit:other"
+        ],
+        "guard": "admin",
+        "ownerCheck": "unknown",
+        "touches": [
+          "admin"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r5",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "lit:billing"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [
+          "money"
+        ],
+        "validatesInput": "no",
+        "rateLimited": "unknown",
+        "idempotency": "no",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r6",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "lit:billing"
+        ],
+        "guard": "session",
+        "ownerCheck": "unknown",
+        "touches": [
+          "money"
+        ],
+        "validatesInput": "yes",
+        "rateLimited": "unknown",
+        "idempotency": "yes",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r7",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "lit:webhook",
+          "lit:billing"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [
+          "money",
+          "webhook"
+        ],
+        "validatesInput": "no",
+        "rateLimited": "unknown",
+        "idempotency": "no",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r8",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:billing",
+          "lit:webhook",
+          "lit:billing"
+        ],
+        "guard": "signature",
+        "ownerCheck": "unknown",
+        "touches": [
+          "money",
+          "webhook"
+        ],
+        "validatesInput": "no",
+        "rateLimited": "unknown",
+        "idempotency": "yes",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r9",
+        "method": "GET",
+        "shape": [
+          "lit:other",
+          "lit:other",
+          "param"
+        ],
+        "guard": "session",
+        "ownerCheck": "no",
+        "touches": [
+          "personal_data"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r10",
+        "method": "GET",
+        "shape": [
+          "lit:other",
+          "lit:other",
+          "param",
+          "lit:other"
+        ],
+        "guard": "session",
+        "ownerCheck": "yes",
+        "touches": [
+          "personal_data"
+        ],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r11",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:other",
+          "lit:other"
+        ],
+        "guard": "session",
+        "ownerCheck": "unknown",
+        "touches": [
+          "ai_call"
+        ],
+        "validatesInput": "no",
+        "rateLimited": "yes",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r12",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:other",
+          "lit:other"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [
+          "ai_call"
+        ],
+        "validatesInput": "no",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r13",
+        "method": "GET",
+        "shape": [
+          "lit:other",
+          "lit:other",
+          "lit:other"
+        ],
+        "guard": "unknown",
+        "ownerCheck": "unknown",
+        "touches": [],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      }
+    ],
+    "deps": [
+      "stripe",
+      "openai",
+      "jsonwebtoken",
+      "pg"
+    ]
+  },
+  "handles": {
+    "r1": {
+      "file": "src/main.rs",
+      "line": 19,
+      "method": "GET",
+      "path": "/health"
+    },
+    "r2": {
+      "file": "src/main.rs",
+      "line": 34,
+      "method": "DELETE",
+      "path": "/admin/users/:id"
+    },
+    "r3": {
+      "file": "src/main.rs",
+      "line": 35,
+      "method": "DELETE",
+      "path": "/admin/sessions/:id"
+    },
+    "r4": {
+      "file": "src/main.rs",
+      "line": 38,
+      "method": "GET",
+      "path": "/admin/reports"
+    },
+    "r5": {
+      "file": "src/routes/billing.rs",
+      "line": 11,
+      "method": "POST",
+      "path": "/api/billing/charge"
+    },
+    "r6": {
+      "file": "src/routes/billing.rs",
+      "line": 12,
+      "method": "POST",
+      "path": "/api/billing/topup"
+    },
+    "r7": {
+      "file": "src/routes/billing.rs",
+      "line": 13,
+      "method": "POST",
+      "path": "/api/billing/webhooks/stripe-unsigned"
+    },
+    "r8": {
+      "file": "src/routes/billing.rs",
+      "line": 14,
+      "method": "POST",
+      "path": "/api/billing/webhooks/stripe"
+    },
+    "r9": {
+      "file": "src/routes/customers.rs",
+      "line": 8,
+      "method": "GET",
+      "path": "/api/customers/:id"
+    },
+    "r10": {
+      "file": "src/routes/customers.rs",
+      "line": 9,
+      "method": "GET",
+      "path": "/api/customers/:id/profile"
+    },
+    "r11": {
+      "file": "src/routes/customers.rs",
+      "line": 10,
+      "method": "POST",
+      "path": "/api/customers/assist"
+    },
+    "r12": {
+      "file": "src/routes/customers.rs",
+      "line": 12,
+      "method": "POST",
+      "path": "/api/customers/assist-public"
+    },
+    "r13": {
+      "file": "src/routes/customers.rs",
+      "line": 13,
+      "method": "GET",
+      "path": "/api/customers/feed"
+    }
+  },
+  "coverage": [
+    {
+      "file": "src/main.rs",
+      "line": 20,
+      "reason": "unsupported_method",
+      "method": "HEAD"
+    },
+    {
+      "file": "src/main.rs",
+      "line": 21,
+      "reason": "any_method"
+    },
+    {
+      "file": "src/main.rs",
+      "line": 22,
+      "reason": "dynamic_path",
+      "method": "GET"
+    },
+    {
+      "file": "src/main.rs",
+      "line": 26,
+      "reason": "framework_owned"
+    }
+  ]
+}

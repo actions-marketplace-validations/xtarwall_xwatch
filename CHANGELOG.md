@@ -34,6 +34,10 @@
   `methods` (they answer every method), `Route::any` / `redirect` / `fallback`, route files nobody loads, regex
   `access_control` paths, Slim / Lumen / CodeIgniter and plain PHP front controllers. Summary schema unchanged
   (framework `unknown`).
+- **Reads Rust apps: axum and actix-web.** Routes, sign-in guards (axum `.layer` / `.route_layer` with `middleware::from_fn`
+  and tower-http auth layers, extractor guards such as a custom `AuthUser`; actix-web `.wrap`, `HttpAuthentication`,
+  `#[protect]`), owner checks, money, AI and customer-data routes. Layer order follows each framework. Routes it cannot
+  follow are listed under coverage. Schema v1 unchanged (framework `unknown`); Cargo crates map to existing tags only.
 
 ## 0.2.4 (17 Dec 2026)
 
