@@ -32,6 +32,8 @@ export interface GoHandler {
   imports: string[];
   /** false when the handler body was not found (an external package, a factory, an ambiguous name). */
   bodyKnown: boolean;
+  /** identity of the resolved handler: the body facts are worked out once per handler, not once per route. */
+  bodyRef?: object;
 }
 
 export interface GoSignals {
@@ -42,11 +44,15 @@ export interface GoSignals {
 // ---- guards (masked text) ----
 const SIG = /\bwebhook\.ConstructEvent\w*\s*\(|\bhmac\.Equal\s*\(|\bsvix\b|\b[vV]erify(Webhook|Signature)\w*\s*\(|\b[vV]alidate(Webhook|Signature)\w*\s*\(|\bwh\.Verify\s*\(/;
 /** named admin guards: middleware or helper names. They count wherever they appear in the wrap, or as a call in the body. */
-const ADMIN_NAMED = /\b(RequireAdmin|requireAdmin|AdminOnly|adminOnly|AdminRequired|adminRequired|MustBeAdmin|mustBeAdmin|RequireRole|requireRole|RequireSuperuser|requireSuperuser|OnlyAdmins?|onlyAdmins?)\b/;
-const ADMIN_ATTR = /\b(IsAdmin|IsSuperuser|IsStaff|isAdmin|isSuperuser|isStaff)\b|\b[hH]asRole\s*\(/;
+const ADMIN_NAMED = /\b(RequireAdmin|requireAdmin|AdminOnly|adminOnly|AdminRequired|adminRequired|MustBeAdmin|mustBeAdmin|RequireSuperuser|requireSuperuser|OnlyAdmins?|onlyAdmins?)\b/;
+const ADMIN_ATTR = /\b(IsAdmin|IsSuperuser|IsStaff|isAdmin|isSuperuser|isStaff)\b/;
+/** a role check by name: admin only when its argument names an admin role (`RequireRole("viewer")` is a sign-in check). */
+const ROLE_CALL = /\b(?:RequireRoles?|requireRoles?|RequireAnyRole|requireAnyRole|HasRole|hasRole)\s*\(/;
+const ROLE_ADMIN_CALL = /\b(?:RequireRoles?|requireRoles?|RequireAnyRole|requireAnyRole|HasRole|hasRole)\s*\(\s*(?:"(?:admin|owner|superadmin|administrator|root)"|[\w.]{0,64}(?:Admin|ADMIN|Owner|OWNER|Superuser|SuperAdmin)\w{0,32}\s*[,)])/;
+const JWT_PARSE = /\bjwt\.Parse\w*\s*\(/;
 const ADMIN_ROLE = /\bRole\s*(==|!=)\s*"(admin|owner|superadmin)"|"(admin|owner|superadmin)"\s*(==|!=)\s*[\w.]*Role\b/;
 const APIKEY_NAMED = /\b(RequireAPIKey|requireAPIKey|RequireApiKey|requireApiKey|APIKeyAuth|apiKeyAuth|ApiKeyAuth|VerifyAPIKey|verifyAPIKey|CheckAPIKey|checkAPIKey|ValidateAPIKey|validateAPIKey)\b|\bkeyauth\.New\s*\(|\bmiddleware\.KeyAuth\w*\s*\(/;
-const SESSION_NAMED = /\b(RequireAuth|requireAuth|AuthRequired|authRequired|RequireUser|requireUser|RequireLogin|requireLogin|LoginRequired|loginRequired|RequireSession|requireSession|EnsureAuth\w*|ensureAuth\w*|MustAuth\w*|mustAuth\w*|Authenticated|IsAuthenticated|isAuthenticated|WithAuth|withAuth|AuthMiddleware|authMiddleware|JWTMiddleware|jwtMiddleware|VerifyToken|verifyToken|VerifyJWT|verifyJWT)\b|\bjwtauth\.(Verifier|Authenticator)\w*\s*\(?|\bechojwt\.(JWT|WithConfig)\s*\(|\bmiddleware\.JWT\w*\s*\(|\bjwtware\.New\s*\(|\bgin\.BasicAuth\w*\s*\(|\bmiddleware\.BasicAuth\w*\s*\(|\bbasicauth\.New\s*\(|\bjwt\.Parse\w*\s*\(|\.MiddlewareFunc\s*\(\s*\)/;
+const SESSION_NAMED = /\b(RequireAuth|requireAuth|AuthRequired|authRequired|RequireUser|requireUser|RequireLogin|requireLogin|LoginRequired|loginRequired|RequireSession|requireSession|EnsureAuth\w*|ensureAuth\w*|MustAuth\w*|mustAuth\w*|Authenticated|IsAuthenticated|isAuthenticated|WithAuth|withAuth|AuthMiddleware|authMiddleware|JWTMiddleware|jwtMiddleware|VerifyToken|verifyToken|VerifyJWT|verifyJWT)\b|\bjwtauth\.Authenticator\w*\s*\(?|\bechojwt\.(JWT|WithConfig)\s*\(|\bmiddleware\.JWT\w*\s*\(|\bjwtware\.New\s*\(|\bgin\.BasicAuth\w*\s*\(|\bmiddleware\.BasicAuth\w*\s*\(|\bbasicauth\.New\s*\(|\.MiddlewareFunc\s*\(\s*\)/;
 /** after an `if` header: the block denies (401 / 403 written, aborted, an error returned). */
 const DENY = /\bStatusUnauthorized\b|\bStatusForbidden\b|\b40[13]\b|\bAbortWithStatus\w*\s*\(|\bErrUnauthorized\b|\bErrForbidden\b|\bNewHTTPError\s*\(/;
 /** Anything that MAY be a sign-in check: blocks a "none". */
@@ -79,54 +85,106 @@ export const GO_RATE_ANYWHERE = RATE;
 /** Names of middleware that cannot be a sign-in check (loggers, recovery, CORS, compression, request ids ...). */
 export const CLEAR_MW = /^(middleware\.)?(Logger|Recoverer|Recovery|RequestID|RealIP|CleanPath|StripSlashes|RedirectSlashes|Compress|Gzip|GzipWithConfig|CORS|CORSWithConfig|Timeout|Heartbeat|NoCache|Throttle|ThrottleBacklog|SetHeader|AllowContentType|AllowContentEncoding|ContentCharset|GetHead|URLFormat|Profiler|BodyLimit|Decompress|Secure|SecureWithConfig|RemoveTrailingSlash|AddTrailingSlash|MethodOverride|Static|Rewrite|Proxy|LoggerWithConfig|RecoverWithConfig|RequestLogger\w*|ContextTimeout\w*)$|^(gin\.)?(Logger|Recovery|LoggerWithConfig|CustomRecovery\w*)$|^(cors|logger|recover|compress|requestid|etag|favicon|helmet|pprof|healthcheck|timeout)\.New$|^(handlers\.)?(LoggingHandler|CombinedLoggingHandler|CompressHandler|RecoveryHandler|ProxyHeaders|CORS)$|^(httprate)\.\w+$|^(cors\.Default|cors\.AllowAll|cors\.Handler)$/;
 
-export function goHandlerFacts(h: GoHandler, sig: GoSignals): HandlerFacts {
-  const masked = h.masked;
-  const scanMasked = masked + "\n" + h.wrapMasked;
-  const scanCode = h.code + "\n" + h.wrapCode;
-  const tags = new Set(h.shape.filter((s) => s.startsWith("lit:")).map((s) => s.slice(4)));
-  const weakBlocks = /\S/.test(h.weakMasked);
+/** what the middleware in front of a route can prove: worked out once per distinct middleware set, not per route. */
+export interface WrapPart { sig: boolean; admin: boolean; apikey: boolean; session: boolean; authish: boolean; weak: boolean; validates: boolean; rate: boolean; idemp: boolean }
+export function goWrapPart(posMasked: string, posCode: string, weak: string, clear: string): WrapPart {
+  return {
+    sig: SIG.test(posMasked),
+    admin: ADMIN_NAMED.test(posMasked) || ROLE_ADMIN_CALL.test(posCode),
+    apikey: APIKEY_NAMED.test(posMasked),
+    session: SESSION_NAMED.test(posMasked) || ROLE_CALL.test(posMasked),
+    authish: AUTHISH_WRAP.test(posMasked),
+    weak: /\S/.test(weak),
+    validates: VALIDATES.test(posMasked),
+    rate: RATE.test(posMasked) || RATE.test(clear),
+    idemp: IDEMP.test(posCode),
+  };
+}
 
-  const ids0 = identities(masked);
+interface BodyPart {
+  sig: boolean; admin: boolean; apikey: boolean; session: boolean; authish: boolean;
+  money: boolean; credits: boolean; ai: boolean; personal: boolean; dbAccess: boolean; creds: boolean; upload: boolean;
+  ownerYes: boolean; ownerMention: boolean; paramRead: boolean; supaFrom: boolean; validates: boolean; readsInput: boolean;
+  rate: boolean; idemp: boolean;
+}
+const bodyMemo = new WeakMap<object, BodyPart>();
+function bodyPart(h: GoHandler): BodyPart {
+  if (h.bodyRef) { const hit = bodyMemo.get(h.bodyRef); if (hit) return hit; }
+  const masked = h.masked, code = h.code;
+  const ids = new Set(identities(masked));
+  const hasId = (cond: string) => { for (const t of cond.match(/[A-Za-z_]\w{0,63}/g) ?? []) if (ids.has(t)) return true; return false; };
+  const stripeImported = h.imports.some((p) => /^github\.com\/stripe\/stripe-go(\/|$)/.test(p));
+  const b: BodyPart = {
+    sig: SIG.test(masked),
+    admin: ADMIN_NAMED.test(masked) || ROLE_ADMIN_CALL.test(code) || inCheck(masked, code, (m, c) => ADMIN_ATTR.test(m) || ADMIN_ROLE.test(c) || ROLE_ADMIN_CALL.test(c)),
+    apikey: APIKEY_NAMED.test(masked) || inCheck(masked, code, (_m, c) => /"x-api-key"/i.test(c)),
+    // a parsed token counts only when its error / validity decides a denial; an ignored error is not a check
+    session: SESSION_NAMED.test(masked) || ROLE_CALL.test(masked)
+      || (JWT_PARSE.test(masked) && inCheck(masked, code, (m) => /\berr\b|\.Valid\b/.test(m)))
+      || (ids.size > 0 && inCheck(masked, code, (m) => hasId(m))),
+    authish: AUTHISH_BODY.test(masked) || ADMIN_ATTR.test(masked) || ROLE_CALL.test(masked) || JWT_PARSE.test(masked),
+    money: MONEY_CALL.test(masked) || (stripeImported && stripeSubCall(masked, h.imports)),
+    credits: CREDITS.test(masked),
+    ai: AI.test(masked) || AI_HOST.test(code) || (h.imports.some((s) => AI_IMPORT.test(s)) && /\b(openai|anthropic|genai|client|Client|llm|model)\b/.test(masked) && /\.(New|Create|Generate|Stream)\w*\s*\(/.test(masked)),
+    personal: PERSONAL.test(masked) || PERSONAL_MODEL.test(masked) || sqlText(code, masked, PERSONAL_SQL),
+    dbAccess: DB_BY_ID.test(masked),
+    creds: CREDS.test(masked),
+    upload: UPLOAD.test(masked),
+    ownerYes: ids.size > 0 && ownerScoped(code, masked, ids),
+    ownerMention: OWNER_MENTION.test(code),
+    paramRead: PARAM_READ.test(masked),
+    supaFrom: /\.From\s*\(/.test(masked),
+    validates: VALIDATES.test(masked) || /`[^`\n]*\b(binding|validate):"[^"]*required/.test(code),
+    readsInput: READS_INPUT.test(masked),
+    rate: RATE.test(masked),
+    idemp: IDEMP.test(code),
+  };
+  if (h.bodyRef) bodyMemo.set(h.bodyRef, b);
+  return b;
+}
+
+export function goHandlerFacts(h: GoHandler, sig: GoSignals, wrap?: WrapPart): HandlerFacts {
+  const w = wrap ?? goWrapPart(h.wrapMasked, h.wrapCode, h.weakMasked, h.wrapClear);
+  const b = bodyPart(h);
+  const tags = new Set(h.shape.filter((s) => s.startsWith("lit:")).map((s) => s.slice(4)));
+
   let guard: AuthKind = "unknown";
-  if (SIG.test(scanMasked)) guard = "signature";
-  else if (ADMIN_NAMED.test(scanMasked) || inCheck(masked, h.code, (m, c) => ADMIN_ATTR.test(m) || ADMIN_ROLE.test(c))) guard = "admin";
-  else if (APIKEY_NAMED.test(scanMasked) || inCheck(masked, h.code, (_m, c) => /"x-api-key"/i.test(c))) guard = "api_key";
-  else if (SESSION_NAMED.test(scanMasked) || (ids0.length > 0 && inCheck(masked, h.code, (m) => ids0.some((id) => new RegExp(`\\b${id}\\b`).test(m))))) guard = "session";
-  else if (h.bodyKnown && !weakBlocks && !AUTHISH_WRAP.test(h.wrapMasked) && !AUTHISH_BODY.test(masked) && !ADMIN_ATTR.test(masked)) guard = "none";
+  if (b.sig || w.sig) guard = "signature";
+  else if (b.admin || w.admin) guard = "admin";
+  else if (b.apikey || w.apikey) guard = "api_key";
+  else if (b.session || w.session) guard = "session";
+  else if (h.bodyKnown && !w.weak && !w.authish && !b.authish) guard = "none";
 
   const t = new Set<Touch>();
-  const stripeImported = h.imports.some((p) => /^github\.com\/stripe\/stripe-go(\/|$)/.test(p));
-  if (MONEY_CALL.test(masked) || (stripeImported && stripeSubCall(masked, h.imports)) || tags.has("billing")) t.add("money");
-  if (CREDITS.test(masked)) t.add("credits");
-  if (AI.test(masked) || AI_HOST.test(h.code) || (h.imports.some((s) => AI_IMPORT.test(s)) && /\b(openai|anthropic|genai|client|Client|llm|model)\b/.test(masked) && /\.(New|Create|Generate|Stream)\w*\s*\(/.test(masked))) t.add("ai_call");
-  const dbAccess = DB_BY_ID.test(masked);
-  const personalPath = h.segments.some((seg) => !/^[:{*]/.test(seg) && seg.toLowerCase().split(/[-_.~]+/).some((w) => PERSONAL_SEGMENT.test(w)));
-  if (PERSONAL.test(masked) || PERSONAL_MODEL.test(masked) || sqlText(h.code, masked, PERSONAL_SQL) || (dbAccess && personalPath)) t.add("personal_data");
-  if (CREDS.test(masked)) t.add("credentials");
+  if (b.money || tags.has("billing")) t.add("money");
+  if (b.credits) t.add("credits");
+  if (b.ai) t.add("ai_call");
+  const personalPath = h.segments.some((seg) => !/^[:{*]/.test(seg) && seg.toLowerCase().split(/[-_.~]+/).some((x) => PERSONAL_SEGMENT.test(x)));
+  if (b.personal || (b.dbAccess && personalPath)) t.add("personal_data");
+  if (b.creds) t.add("credentials");
   if (guard === "admin" || tags.has("admin")) t.add("admin");
-  if (UPLOAD.test(masked) || tags.has("upload")) t.add("upload");
+  if (b.upload || tags.has("upload")) t.add("upload");
   if (guard === "signature" || tags.has("webhook")) t.add("webhook");
   const touches = TOUCHES.filter((x) => t.has(x));
 
   // owner: "yes" only when an owner key is compared to / filtered by the SIGNED-IN identity (a value taken from the
   // request context that middleware filled). A path, query or body id is the id being asked for: never "yes".
   let ownerCheck: Tri = "unknown";
-  const ids = identities(masked);
-  if (ids.length && ownerScoped(h.code, masked, ids)) ownerCheck = "yes";
-  else if (OWNER_MENTION.test(h.code)) ownerCheck = "unknown";
-  else if (h.bodyKnown && PARAM_READ.test(masked) && dbAccess && !(sig.supabaseData && /\.From\s*\(/.test(masked))
+  if (b.ownerYes) ownerCheck = "yes";
+  else if (b.ownerMention) ownerCheck = "unknown";
+  else if (h.bodyKnown && b.paramRead && b.dbAccess && !(sig.supabaseData && b.supaFrom)
     && guard !== "signature" && guard !== "api_key" && guard !== "admin") ownerCheck = "no";
 
   let validatesInput: Tri = "unknown";
-  if (VALIDATES.test(scanMasked) || /`[^`\n]*\b(binding|validate):"[^"]*required/.test(h.code)) validatesInput = "yes";
-  else if (h.bodyKnown && READS_INPUT.test(masked)) validatesInput = "no";
+  if (b.validates || w.validates) validatesInput = "yes";
+  else if (h.bodyKnown && b.readsInput) validatesInput = "no";
 
   let rateLimited: Tri = "unknown";
-  if (RATE.test(scanMasked) || RATE.test(h.wrapClear)) rateLimited = "yes";
+  if (b.rate || w.rate) rateLimited = "yes";
   else if (!sig.rateLimitAnywhere) rateLimited = "no";
 
   let idempotency: Tri = "unknown";
-  if (IDEMP.test(scanCode)) idempotency = "yes";
+  if (b.idemp || w.idemp) idempotency = "yes";
   else if (h.bodyKnown && h.method === "POST" && (t.has("money") || t.has("credits") || t.has("webhook"))) idempotency = "no";
 
   return { guard, ownerCheck, touches, validatesInput, rateLimited, idempotency, clientOnlyCheck: "unknown" };
@@ -135,13 +193,15 @@ export function goHandlerFacts(h: GoHandler, sig: GoSignals): HandlerFacts {
 /** a call into a stripe-go subpackage the file imports (`paymentintent.New`, `charge.New`, `session.New` from
  *  checkout/session): gated on the import, so gorilla/sessions' `session.New` is not money. */
 function stripeSubCall(masked: string, imports: string[]): boolean {
+  const locals = new Set<string>();
   for (const p of imports) {
     const m = /^github\.com\/stripe\/stripe-go(?:\/v\d+)?\/([\w/]+)$/.exec(p);
     if (!m) continue;
     const local = m[1].split("/").pop()!;
-    if (local === "client" || local === "webhook") continue;
-    if (new RegExp(`\\b${local}\\.(New|Get|Update|Cancel|Capture|Confirm|Del|List)\\s*\\(`).test(masked)) return true;
+    if (local !== "client" && local !== "webhook") locals.add(local);
   }
+  if (!locals.size) return false;
+  for (const x of masked.matchAll(/\b(\w+)\.(?:New|Get|Update|Cancel|Capture|Confirm|Del|List)\s*\(/g)) if (locals.has(x[1])) return true;
   return false;
 }
 
@@ -165,24 +225,27 @@ function identities(masked: string): string[] {
     if (!SRC.test(m[2])) continue;
     for (const n of m[1].split(",").map((x) => x.trim())) if (n !== "_" && n !== "err" && n !== "ok") out.add(n);
   }
-  return [...out].filter((x) => /^\w{1,64}$/.test(x));
+  return [...out].filter((x) => /^\w{1,64}$/.test(x)).slice(0, 64);
 }
 
-/** An owner key compared to / filtered by a signed-in identity variable. */
-function ownerScoped(code: string, masked: string, ids: string[]): boolean {
-  const ID = `(?:${ids.join("|")})(?:\\.(?:ID|Id|UserID|Sub|Subject)\\b|\\.\\(\\w+\\))?`;
-  // struct compare: order.UserID != uid, uid != order.OwnerID
-  const cmp = new RegExp(`\\.${OWNER_FIELD}\\s*(?:==|!=)\\s*${ID}(?![\\w])|\\b${ID}\\s*(?:==|!=)\\s*[\\w.]*\\.${OWNER_FIELD}\\b`);
-  if (cmp.test(masked)) return true;
-  // SQL / ORM filter on an owner column, with an identity among the same call's arguments
+const ID_SUFFIX = "(?:\\.(?:ID|Id|UserID|Sub|Subject)\\b|\\.\\(\\w+\\))?";
+const OWN_CMP_A = new RegExp(`\\.${OWNER_FIELD}\\s*(?:==|!=)\\s*([A-Za-z_]\\w{0,63})${ID_SUFFIX}(?![\\w])`, "g");
+const OWN_CMP_B = new RegExp(`\\b([A-Za-z_]\\w{0,63})${ID_SUFFIX}\\s*(?:==|!=)\\s*[\\w.]{0,128}\\.${OWNER_FIELD}\\b`, "g");
+const OWN_LIT = new RegExp(`\\b${OWNER_FIELD}\\s*:\\s*([A-Za-z_]\\w{0,63})`, "g");
+/** An owner key compared to / filtered by a signed-in identity variable (identities matched by set lookup, never a
+ *  regex built from repo text). */
+function ownerScoped(code: string, masked: string, ids: Set<string>): boolean {
+  for (const x of masked.matchAll(OWN_CMP_A)) if (ids.has(x[1])) return true;
+  for (const x of masked.matchAll(OWN_CMP_B)) if (ids.has(x[1])) return true;
   for (const m of code.matchAll(/\.(QueryRow|QueryRowContext|Query|QueryContext|Exec|ExecContext|Get|Select|GetContext|SelectContext|Where|Raw)\s*\(/g)) {
     const s = m.index! + m[0].length;
     let depth = 1, e = s;
     for (; e < masked.length && e < s + 2000 && depth > 0; e++) { const ch = masked[e]; if (ch === "(") depth++; else if (ch === ")") depth--; }
-    if (OWNER_SQL.test(code.slice(s, e)) && new RegExp(`\\b${ID}(?![\\w])`).test(masked.slice(s, e))) return true;
+    if (!OWNER_SQL.test(code.slice(s, e))) continue;
+    for (const t of masked.slice(s, e).match(/[A-Za-z_]\w{0,63}/g) ?? []) if (ids.has(t)) return true;
   }
-  // struct literal filter: Order{UserID: uid}
-  return new RegExp(`\\b${OWNER_FIELD}\\s*:\\s*${ID}(?![\\w])`).test(masked);
+  for (const x of masked.matchAll(OWN_LIT)) if (ids.has(x[1])) return true;
+  return false;
 }
 
 /**

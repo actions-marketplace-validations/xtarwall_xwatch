@@ -8,8 +8,14 @@
  *
  * Model: every router value (a constructor result, a Group / With / Route sub-router, a router-typed function parameter,
  * a router a function returns) is a node; a node's full prefixes come from its edges up to a root (memoised, cycle-safe,
- * capped). A node no edge reaches a root from (a parameter no call passes a router to, a Mount of something not read)
- * lists its routes as `mount_unresolved`, never drops them.
+ * capped; a cap that cuts an edge lists the routes, never drops them). Links between a call and the function it calls
+ * are made by the RESOLVED declaration (package, receiver type, name), never by a bare name: an ambiguous call links
+ * nothing and its routers' routes are listed as `mount_unresolved`. A router a function returns becomes a root only when
+ * no call to that function sits somewhere the pack could not follow.
+ *
+ * Every reader here is linear in its input (Rules.md rule 10): per-function scans run on the function's own span, the
+ * bracket table answers every "where does this close" question, no regex is built from repo text, and the facts are
+ * worked out once per handler and once per distinct middleware set.
  */
 import type { RepoFile } from "../../files.ts";
 import type { CoverageEntry, CoverageReason, FoundRoute } from "../../types.ts";
@@ -20,8 +26,8 @@ import { lineAt, literalAt } from "../../source.ts";
 import { prepareGo, goMatchClose, goSplitArgs, funcBodyOpen } from "./source.ts";
 import type { GoSource } from "./source.ts";
 import { readGoMod, goDepTags, goAppFacts, GO_FRAMEWORK_MODS, GO_RATE_MODS, baseModule } from "./manifest.ts";
-import { goHandlerFacts, CLEAR_MW, GO_RATE_ANYWHERE } from "./facts.ts";
-import type { GoSignals } from "./facts.ts";
+import { goHandlerFacts, goWrapPart, CLEAR_MW, GO_RATE_ANYWHERE } from "./facts.ts";
+import type { GoSignals, WrapPart } from "./facts.ts";
 
 export interface GoMapResult {
   detected: boolean;
@@ -33,25 +39,46 @@ export interface GoMapResult {
 
 type Kind = "nethttp" | "chi" | "gin" | "echo" | "fiber";
 interface Span { start: number; end: number }
-interface GoFile { path: string; dir: string; src: GoSource; alias: Map<string, string>; importPaths: string[]; funcs: FuncDecl[] }
-interface FuncDecl { gf: GoFile; name: string; line: number; params: Span; body: Span; routerParams: Map<number, Kind>; handlerParam: boolean }
+interface GoFile { path: string; dir: string; src: GoSource; alias: Map<string, string>; importPaths: string[]; funcs: FuncDecl[]; depth?: Uint16Array; rev?: Map<number, number>; split: Map<number, Span[] | null> }
+interface FuncDecl { gf: GoFile; key: string; name: string; recv: string | null; recvName: string | null; line: number; params: Span; body: Span; result: string; ps: { name: string; type: string }[]; routerParams: Map<number, Kind>; handlerParam: boolean }
 /** middleware text, sorted by what it can prove: `pos` = a named guard that certainly runs; `weak` = may only block a "none". */
 interface Pieces { posMasked: string; posCode: string; weak: string; clear: string }
 interface Use { pos: number; file: string; mw: Pieces; scoped: boolean }
 interface Edge { parent: number; prefix: string | null; pos: number; file: string; mw: Pieces }
-interface Node { id: number; kind: Kind; edges: Edge[]; uses: Use[]; root: boolean; returned: boolean }
-interface Paths { prefix: string | null; pos: Pieces }
+interface Node { id: number; kind: Kind; edges: Edge[]; uses: Use[]; root: boolean; returned: boolean; decl: FuncDecl | null; overflow: boolean }
+interface Paths { prefix: string | null; pos: Pieces; key: string }
+/** per function: variable -> type text (from `x := &T{}`, `var x T`) and variable -> callee text (`x := f(...)`). */
+interface VarTypes { types: Map<string, string>; calls: Map<string, string> }
 
 const MAX_MOUNTS = 8;
 const MOUNT_BUDGET = 5000;
+const MAX_USES = 64;
+const PIECE_CAP = 16_384;
+const BODY_CAP = 65_536;
+const MAX_NEST = 16;
+const MAX_PARAM_EDGES = 64;
 const EMPTY: Pieces = { posMasked: "", posCode: "", weak: "", clear: "" };
-const join2 = (a: Pieces, b: Pieces): Pieces => ({ posMasked: a.posMasked + "\n" + b.posMasked, posCode: a.posCode + "\n" + b.posCode, weak: a.weak + "\n" + b.weak, clear: a.clear + "\n" + b.clear });
-const asWeak = (a: Pieces): Pieces => ({ posMasked: "", posCode: "", weak: a.posMasked + "\n" + a.weak, clear: "" });
+const OVERFLOW: Pieces = { ...EMPTY, weak: "?" };
+/** weak middleware only ever blocks a "none": its text is never read, so it folds to one marker (no text grows down
+ *  a chain of routers). */
+const W = (x: string) => (/\S/.test(x) ? "?" : "");
+/** join two middleware sets; a set past the cap keeps a weak marker (a cut guard may only become "unknown", never "none"). */
+const join2 = (a: Pieces, b: Pieces): Pieces => {
+  if (b === EMPTY) return a;
+  if (a === EMPTY) return b;
+  const cat = (x: string, y: string) => (x === "" ? y : y === "" ? x : x + "\n" + y);
+  const j = { posMasked: cat(a.posMasked, b.posMasked), posCode: cat(a.posCode, b.posCode), weak: W(a.weak) || W(b.weak), clear: cat(a.clear, b.clear) };
+  if (j.posMasked.length <= PIECE_CAP && j.posCode.length <= PIECE_CAP && j.clear.length <= PIECE_CAP) return j;
+  return { posMasked: j.posMasked.slice(0, PIECE_CAP), posCode: j.posCode.slice(0, PIECE_CAP), weak: "?", clear: j.clear.slice(0, PIECE_CAP) };
+};
+const asWeak = (a: Pieces): Pieces => (W(a.posMasked) || W(a.weak) ? OVERFLOW : EMPTY);
 
 const CTORS: Record<Kind, RegExp> = { nethttp: /^NewServeMux$/, chi: /^(NewRouter|NewMux)$/, gin: /^(Default|New)$/, echo: /^New$/, fiber: /^New$/ };
 const ROUTER_TYPE: Record<Kind, RegExp> = { nethttp: /^ServeMux$/, chi: /^(Router|Mux)$/, gin: /^(Engine|RouterGroup|IRouter|IRoutes)$/, echo: /^(Echo|Group)$/, fiber: /^(Router|App)$/ };
 const HANDLER_TYPE = /^(\*?\w+\.)?(Handler|HandlerFunc)$|^func\s*\(/;
 const UNSUPPORTED = new Set(["HEAD", "OPTIONS", "CONNECT", "TRACE"]);
+/** calls a router may be handed to without being wrapped: serving it, printing it, walking it. */
+const SERVE = /^(ListenAndServe|ListenAndServeTLS|Serve|ServeTLS|Run|RunTLS|Start|StartTLS|Listen|ListenTLS|NewServer|Shutdown|Walk)$/;
 /** verb name -> what it registers: an HTTP method, ANY (every method), METHOD (method in arg 0), MATCH (list in arg 0). */
 function verbOf(kind: Kind, name: string): string | null {
   if (kind === "nethttp") return name === "Handle" || name === "HandleFunc" ? "PATTERN" : null;
@@ -68,6 +95,8 @@ function verbOf(kind: Kind, name: string): string | null {
   if (name === "Method" || name === "MethodFunc") return "METHOD";
   return null;
 }
+/** a method name read from repo text, as an enum: a known method, or "OTHER" (repo strings never reach coverage). */
+const methodEnum = (m: string): string => ((METHODS as readonly string[]).includes(m) || UNSUPPORTED.has(m) ? m : "OTHER");
 
 function defaultAlias(path: string): string {
   const parts = baseModule(path).split("/");
@@ -81,12 +110,23 @@ function indexFile(f: RepoFile): GoFile {
   const alias = new Map<string, string>();
   const importPaths: string[] = [];
   const addImp = (a: string | undefined, p: string) => { importPaths.push(p); if (a !== "_" && a !== ".") alias.set(a ?? defaultAlias(p), p); };
-  for (const blk of src.code.matchAll(/^import\s*\(([^)]*)\)/gm)) {
-    for (const l of blk[1].matchAll(/^\s*([\w.]+\s+)?"([^"\n]{1,300})"/gm)) addImp(l[1]?.trim(), l[2]);
+  // import blocks: the bracket table finds each block's ")" (an unclosed "import (" is skipped, never scanned to EOF);
+  // lines are split on newlines and ";" (one-line `import ("a"; "b")`)
+  let lastClose = -1;
+  for (const im of src.code.matchAll(/^import[ \t]*\(/gm)) {
+    const open = im.index! + im[0].length - 1;
+    if (open < lastClose) continue;
+    const close = goMatchClose(src, open);
+    if (close < 0) continue;
+    lastClose = close;
+    for (const l of src.code.slice(open + 1, close - 1).split(/[\n;]/)) {
+      const x = /^[ \t]*([\w.]+[ \t]+)?"([^"\n]{1,300})"/.exec(l);
+      if (x) addImp(x[1]?.trim(), x[2]);
+    }
   }
-  for (const l of src.code.matchAll(/^import\s+([\w.]+\s+)?"([^"\n]{1,300})"/gm)) addImp(l[1]?.trim(), l[2]);
+  for (const l of src.code.matchAll(/^import[ \t]+([\w.]+[ \t]+)?"([^"\n]{1,300})"/gm)) addImp(l[1]?.trim(), l[2]);
   const slash = f.path.lastIndexOf("/");
-  const gf: GoFile = { path: f.path, dir: slash < 0 ? "" : f.path.slice(0, slash), src, alias, importPaths, funcs: [] };
+  const gf: GoFile = { path: f.path, dir: slash < 0 ? "" : f.path.slice(0, slash), src, alias, importPaths, funcs: [], split: new Map() };
   const m = src.masked;
   for (const d of m.matchAll(/^func[ \t]*(\([^()\n]*\)[ \t]*)?([A-Za-z_]\w*)[ \t]*(\[[^\]\n]*\][ \t]*)?\(/gm)) {
     const open = d.index! + d[0].length - 1;
@@ -96,11 +136,15 @@ function indexFile(f: RepoFile): GoFile {
     if (bo < 0) continue;
     const bc = goMatchClose(src, bo);
     if (bc < 0) continue;
-    const params = paramTypes(src, open);
+    const ps = paramTypes(src, open);
     const routerParams = new Map<number, Kind>();
     let handlerParam = false;
-    params.forEach((p, i) => { const k = routerKind(gf, p.type); if (k) routerParams.set(i, k); if (HANDLER_TYPE.test(p.type)) handlerParam = true; });
-    gf.funcs.push({ gf, name: d[2], line: lineAt(src, d.index!), params: { start: open, end: close }, body: { start: bo, end: bc }, routerParams, handlerParam });
+    ps.forEach((p, i) => { const k = routerKind(gf, p.type); if (k) routerParams.set(i, k); if (HANDLER_TYPE.test(p.type)) handlerParam = true; });
+    const rm = d[1] ? /^\(\s*(?:([A-Za-z_]\w*)\s+)?\*?\s*([A-Za-z_]\w*)/.exec(d[1]) : null;
+    gf.funcs.push({
+      gf, key: `${f.path}:${bo}`, name: d[2], recv: rm ? rm[2] : null, recvName: rm?.[1] ?? null, line: lineAt(src, d.index!),
+      params: { start: open, end: close }, body: { start: bo, end: bc }, result: m.slice(close, bo).trim(), ps, routerParams, handlerParam,
+    });
   }
   return gf;
 }
@@ -108,7 +152,7 @@ function indexFile(f: RepoFile): GoFile {
 /** parameter names and types of the list whose "(" is at `open` (Go's `a, b T` grouping resolved). */
 function paramTypes(src: GoSource, open: number): { name: string; type: string }[] {
   const args = goSplitArgs(src, open) ?? [];
-  const raw = args.map((a) => src.masked.slice(a.start, a.end).trim());
+  const raw = args.slice(0, 64).map((a) => src.masked.slice(a.start, Math.min(a.end, a.start + 400)).trim());
   const out: { name: string; type: string }[] = [];
   let pendingNames: string[] = [];
   for (const r of raw) {
@@ -133,152 +177,402 @@ function routerKind(gf: GoFile, type: string): Kind | null {
   const k = kindOfAlias(gf, m[1]);
   return k && ROUTER_TYPE[k].test(m[2]) ? k : null;
 }
+/** the first result type of a declaration (`(chi.Router, error)` -> `chi.Router`). */
+const firstResult = (f: FuncDecl): string => f.result.replace(/^\(|\)$/g, "").split(",")[0]?.trim() ?? "";
+/** a declaration that hands back a router: a router type, or an http.Handler (a router built inside and returned). */
+function returnsRouterish(f: FuncDecl): boolean {
+  const r = firstResult(f);
+  if (routerKind(f.gf, r)) return true;
+  const h = /^([A-Za-z_]\w*)\.Handler$/.exec(r);
+  return !!h && kindOfAlias(f.gf, h[1]) === "nethttp";
+}
+/** brace depth before each offset (linear, once per file, only for files that need it). */
+function depthOf(gf: GoFile): Uint16Array {
+  if (gf.depth) return gf.depth;
+  const m = gf.src.masked;
+  const d = new Uint16Array(m.length + 1);
+  let k = 0;
+  for (let i = 0; i < m.length; i++) { d[i] = k; const c = m[i]; if (c === "{") { if (k < 65535) k++; } else if (c === "}" && k > 0) k--; }
+  d[m.length] = k;
+  gf.depth = d;
+  return d;
+}
+/** the opener of the bracket that closes just before `closeEnd` (a reverse view of the bracket table, built once per file). */
+function openOf(gf: GoFile, closeEnd: number): number {
+  if (!gf.rev) {
+    gf.rev = new Map();
+    const t = gf.src.closeAt;
+    for (let i = 0; i < t.at.length; i++) if (t.close[i] >= 0) gf.rev.set(t.close[i], t.at[i]);
+  }
+  return gf.rev.get(closeEnd) ?? -1;
+}
+/** goSplitArgs, memoised per call (a call with many router arguments is split once). */
+function splitArgs(gf: GoFile, open: number): Span[] | null {
+  if (gf.split.has(open)) return gf.split.get(open)!;
+  const r = goSplitArgs(gf.src, open);
+  gf.split.set(open, r);
+  return r;
+}
 
 export function mapGo(files: RepoFile[]): GoMapResult {
-  const mods = readGoMod(files);
-  const depTags = goDepTags(mods);
+  const allMods = readGoMod(files);
   const goList = files.filter((f) => f.path.endsWith(".go"));
-  const fwMod = [...mods].some((m) => GO_FRAMEWORK_MODS[m]);
+  const fwMod = [...allMods].some((m) => GO_FRAMEWORK_MODS[m]);
   const detected = goList.length > 0 && (fwMod || goList.some((f) => /"github\.com\/(gin-gonic\/gin|go-chi\/chi|labstack\/echo|gofiber\/fiber)[/"]/.test(f.text)
     || (/"net\/http"/.test(f.text) && /\.(HandleFunc|Handle)\s*\(/.test(f.text))));
-  if (!detected) return { detected, found: [], uncovered: [], app: null, depTags };
-  const app = goAppFacts(files, mods);
+  if (!detected) return { detected, found: [], uncovered: [], app: null, depTags: goDepTags(allMods) };
   const gfs = goList.map(indexFile);
-  const sig: GoSignals = {
-    rateLimitAnywhere: [...mods].some((m) => GO_RATE_MODS.test(m)) || gfs.some((g) => GO_RATE_ANYWHERE.test(g.src.masked)),
-    supabaseData: app.dataStore === "supabase",
-  };
   const byName = new Map<string, FuncDecl[]>();
   for (const g of gfs) for (const fn of g.funcs) { const l = byName.get(fn.name) ?? []; l.push(fn); byName.set(fn.name, l); }
 
   const nodes: Node[] = [];
-  const newNode = (kind: Kind, root: boolean): number => { nodes.push({ id: nodes.length, kind, edges: [], uses: [], root, returned: false }); return nodes.length - 1; };
+  const newNode = (kind: Kind, root: boolean): number => { nodes.push({ id: nodes.length, kind, edges: [], uses: [], root, returned: false, decl: null, overflow: false }); return nodes.length - 1; };
   const paramNode = new Map<string, number>();
-  const pNode = (fn: FuncDecl, i: number, k: Kind) => { const key = `${fn.gf.path}:${fn.body.start}#${i}`; let n = paramNode.get(key); if (n === undefined) { n = newNode(k, false); paramNode.set(key, n); } return n; };
+  const pNode = (fn: FuncDecl, i: number, k: Kind) => { const key = `${fn.key}#${i}`; let n = paramNode.get(key); if (n === undefined) { n = newNode(k, false); paramNode.set(key, n); } return n; };
   let defaultMux = -1;
+  const dmux = () => { if (defaultMux < 0) defaultMux = newNode("nethttp", true); return defaultMux; };
+  /** declaration key -> the routers it returns */
   const returnedBy = new Map<string, number[]>();
-  const pendingLinks: { callee: string; child: number | null; parent: number | null; prefix: string | null; pos: number; file: string; mw: Pieces }[] = [];
-  const callSites: { callee: string; arg: number; node: number; pos: number; file: string }[] = [];
-  interface RouteRec { node: number; gf: GoFile; pos: number; verb: string; methodArg: Span | null; path: Span | null; handlers: Span[]; mwArgs: Span[]; inline: Pieces }
+  interface RouteRec { node: number; gf: GoFile; pos: number; verb: string; methodArg: Span | null; path: Span | null; handlers: Span[]; mwArgs: Span[] }
+  interface Link { decl: FuncDecl; child: number | null; parent: number | null; prefix: string | null; pos: number; file: string; line: number; mw: Pieces; fallback: RouteRec | null }
+  const pendingLinks: Link[] = [];
+  const callSites: { key: string; arg: number; node: number; pos: number; file: string }[] = [];
+  /** names of functions / methods called somewhere the pack could not follow as a mount: their routers are never roots. */
+  const blockedNames = new Set<string>();
+  /** a Mount of something repo-local the pack cannot read at all (`r.Mount("/admin", handlers[k])`): then only a router
+   *  that is provably served (held in a variable from a resolved call) may be a root. */
+  let opaqueMount = false;
+  const aliasLinked = new Set<string>();
+  const block = (callee: string) => { const n = /([A-Za-z_]\w*)\s*$/.exec(callee)?.[1]; if (n) blockedNames.add(n); };
   const routes: RouteRec[] = [];
   /** registrations the finders consumed (file:offset of the verb): the sweep lists every other one as not understood. */
   const consumed = new Set<string>();
   const found: FoundRoute[] = [];
   const uncovered: CoverageEntry[] = [];
-  const cover = (file: string, line: number, reason: CoverageReason, method?: string) => uncovered.push(method ? { file, line, reason, method } : { file, line, reason });
+  const cover = (file: string, line: number, reason: CoverageReason, method?: string) => uncovered.push(method ? { file, line, reason, method: methodEnum(method) } : { file, line, reason });
 
-  /* ---------------- middleware and handler resolution ---------------- */
+  /* ---------------- resolving names to declarations (same package, or the imported package; never "any") ---------------- */
+  const pkgDirMatch = (p: string, f: FuncDecl) => { const last = f.gf.dir.split("/").slice(-1)[0]; return f.gf.dir !== "" && p.endsWith("/" + last) && last === p.split("/").pop(); };
+  const ffMemo = new Map<string, FuncDecl[]>();
   const funcsFor = (gf: GoFile, ref: string): FuncDecl[] => {
+    const mk = `${gf.path}\u0000${ref}`;
+    let hit = ffMemo.get(mk);
+    if (!hit) { hit = funcsFor0(gf, ref); ffMemo.set(mk, hit); }
+    return hit;
+  };
+  const funcsFor0 = (gf: GoFile, ref: string): FuncDecl[] => {
     const parts = ref.split(".");
+    if (parts.length > 2) return [];
     const name = parts[parts.length - 1];
     const all = byName.get(name) ?? [];
-    if (parts.length === 2 && gf.alias.has(parts[0])) {
-      const p = gf.alias.get(parts[0])!;
-      return all.filter((f) => f.gf.dir !== "" && p.endsWith("/" + f.gf.dir.split("/").slice(-1)[0]) && f.gf.dir.split("/").slice(-1)[0] === p.split("/").pop());
+    if (parts.length === 2) {
+      if (gf.alias.has(parts[0])) { const p = gf.alias.get(parts[0])!; return all.filter((f) => f.recv === null && pkgDirMatch(p, f)); }
+      return all.filter((f) => f.recv !== null && f.gf.dir === gf.dir); // a method value `h.list`: this package's methods
     }
-    const same = all.filter((f) => f.gf.dir === gf.dir);
-    return same.length ? same : all;
+    return all.filter((f) => f.recv === null && f.gf.dir === gf.dir);
   };
+  const mfMemo = new Map<string, FuncDecl[]>();
+  const methodsOf = (gf: GoFile, type: string, name: string): FuncDecl[] => {
+    const mk = `${gf.path}\u0000${type}\u0000${name}`;
+    let hit = mfMemo.get(mk);
+    if (!hit) { hit = methodsOf0(gf, type, name); mfMemo.set(mk, hit); }
+    return hit;
+  };
+  const methodsOf0 = (gf: GoFile, type: string, name: string): FuncDecl[] => {
+    const t = type.replace(/^[\s*&(]+|[\s)]+$/g, "").replace(/\[[^\]]*\]$/, "");
+    const all = (byName.get(name) ?? []).filter((f) => f.recv !== null);
+    const q = /^([A-Za-z_]\w*)\.([A-Za-z_]\w*)$/.exec(t);
+    if (q && gf.alias.has(q[1])) { const p = gf.alias.get(q[1])!; return all.filter((f) => f.recv === q[2] && pkgDirMatch(p, f)); }
+    if (/^[A-Za-z_]\w*$/.test(t)) return all.filter((f) => f.recv === t && f.gf.dir === gf.dir);
+    return [];
+  };
+  /** the type of a receiver expression: `(&T{})`, `T{}`, a variable, the method's own receiver, a parameter, or a call's result. */
+  const typeOfRecv = (gf: GoFile, fn: FuncDecl | null, vt: VarTypes, expr: string): { gf: GoFile; type: string } | null => {
+    const c = /^\(?\s*&?\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)\s*\{/.exec(expr);
+    if (c) return { gf, type: c[1] };
+    if (/^[A-Za-z_]\w*$/.test(expr)) {
+      if (fn && fn.recvName === expr && fn.recv) return { gf, type: fn.recv };
+      const p = fn?.ps.find((x) => x.name === expr);
+      if (p) return { gf, type: p.type };
+      const t = vt.types.get(expr);
+      return t ? { gf, type: t } : null;
+    }
+    const call = /^([A-Za-z_][\w.]*)\s*\(/.exec(expr);
+    if (call && expr.endsWith(")")) { const fs = funcsFor(gf, call[1]); if (fs.length === 1) return { gf: fs[0].gf, type: firstResult(fs[0]) }; }
+    return null;
+  };
+  /** the declarations a call names. `external` = a call into an imported package that is not in the repo. */
+  const resolveCall = (gf: GoFile, fn: FuncDecl | null, vt: VarTypes, callee: string): { decls: FuncDecl[]; name: string; external: boolean } => {
+    const dm = /^(.*?)\s*\.\s*([A-Za-z_]\w*)$/s.exec(callee);
+    if (!dm) { const name = callee.trim(); return { decls: /^[A-Za-z_]\w*$/.test(name) ? funcsFor(gf, name) : [], name, external: false }; }
+    const recv = dm[1].trim(), name = dm[2];
+    if (/^[A-Za-z_]\w*$/.test(recv) && gf.alias.has(recv) && !(fn && (fn.recvName === recv || fn.ps.some((p) => p.name === recv)))) {
+      const decls = funcsFor(gf, `${recv}.${name}`);
+      return { decls, name, external: decls.length === 0 };
+    }
+    const t = typeOfRecv(gf, fn, vt, recv);
+    if (t) {
+      const d = methodsOf(t.gf, t.type, name);
+      const q = /^\*?([A-Za-z_]\w*)\./.exec(t.type.trim());
+      return { decls: d, name, external: d.length === 0 && !!q && t.gf.alias.has(q[1]) && !(byName.get(name) ?? []).some((f) => pkgDirMatch(t.gf.alias.get(q[1])!, f)) };
+    }
+    // receiver type unknown: this package's methods of that name (one = resolved; several = ambiguous, never all)
+    return { decls: (byName.get(name) ?? []).filter((f) => f.recv !== null && f.gf.dir === gf.dir), name, external: false };
+  };
+  /** an alias-qualified call into the standard library or a router framework: never a sign-in wrap. */
+  const stdOrFramework = (gf: GoFile, callee: string): boolean => {
+    const head = /^([A-Za-z_]\w*)\./.exec(callee)?.[1];
+    if (!head || !gf.alias.has(head)) return false;
+    const p = gf.alias.get(head)!;
+    return !p.split("/")[0].includes(".") || kindOfAlias(gf, head) !== null;
+  };
+
+  /* ---------------- middleware and handler resolution ---------------- */
   const text = (gf: GoFile, s: Span) => ({ code: gf.src.code.slice(s.start, s.end), masked: gf.src.masked.slice(s.start, s.end) });
   const NAMED_GUARD = /\b(Require|require|Must|must|Ensure|ensure|Only|only|Verify|verify|Check|check)?\w*(Auth|auth|Admin|admin|APIKey|ApiKey|apiKey|JWT|jwt|Login|login|Session|session|Role|role|Signature|signature|BasicAuth|KeyAuth)\w*\b|\b(jwtauth|echojwt|jwtware|keyauth|basicauth)\./;
-  /** sort one middleware expression: clear, a named guard (pos), or maybe (weak). */
+  /** middleware that reads a token but never rejects a request (chi's jwtauth.Verifier): may only block a "none". */
+  const NON_REJECTING = /^jwtauth\.(Verifier|Verify)\w*$|^\w*Verifier$/;
+  const LIB_GUARD = /\bjwtauth\.Authenticator\w*|\bechojwt\.|\bjwtware\.New\b|\bkeyauth\.New\b|\bbasicauth\.New\b|\bgin\.BasicAuth\w*|\bmiddleware\.(JWT|BasicAuth|KeyAuth)\w*/;
+  const REJECTS = /\b40[13]\b|\bStatus(Unauthorized|Forbidden|Found|SeeOther|TemporaryRedirect|NotFound)\b|\bAbort\w*\s*\(|\bErr(Unauthorized|Forbidden)\b|\bRedirect\s*\(|\bNotFound\s*\(|\bNewHTTPError\s*\(|\bhttp\.Error\s*\(/;
+  /** a guard that lets some paths through by looking at the path: not certain for any route. */
+  const PATH_SKIP = /\bURL\.Path\b|\bURL\.RawPath\b|\bHasPrefix\s*\(|\bSkipper\b|\bRequestURI\b|\.Path\s*\(\s*\)|\bFullPath\s*\(|\.OriginalURL\s*\(|\bstrings\.Contains\s*\(\s*\w+\.URL/;
+  /** anything a middleware body could gate on: a body with none of it is a pass-through (logger, timer). */
+  const MAYBE_GATE = /\b(if|switch|select|panic)\b|\bRedirect\s*\(|\bNotFound\s*\(|\bError\s*\(|\bWriteHeader\s*\(|\bAbort\w*\s*\(|\bStatus\w*\s*\(|\b40[13]\b|\w*(auth|Auth|token|Token|session|Session|jwt|JWT|user|User|role|Role|admin|Admin|key|Key|claims|Claims)\w*|\.Header\b|\.Cookie\s*\(|\.BasicAuth\s*\(/;
+  const bodyTraits = new Map<string, { rejects: boolean; pathSkip: boolean; gate: boolean }>();
+  const traitsOf = (fn: FuncDecl) => {
+    let t = bodyTraits.get(fn.key);
+    if (!t) {
+      const b = fn.gf.src.masked.slice(fn.body.start, Math.min(fn.body.end, fn.body.start + BODY_CAP));
+      const cut = fn.body.end - fn.body.start > BODY_CAP;
+      t = { rejects: !cut && (REJECTS.test(b) || LIB_GUARD.test(b)), pathSkip: cut || PATH_SKIP.test(b), gate: cut || MAYBE_GATE.test(b) };
+      bodyTraits.set(fn.key, t);
+    }
+    return t;
+  };
+  /** sort one middleware expression: clear, a named guard that certainly rejects (pos), or maybe (weak). */
   const classify = (gf: GoFile, s: Span): Pieces => {
-    const t = text(gf, s);
+    const t = text(gf, { start: s.start, end: Math.min(s.end, s.start + PIECE_CAP) });
     const name = (/^\s*&?([\w.]+)/.exec(t.masked)?.[1] ?? "").trim();
-    if (!name) return { ...EMPTY, weak: t.masked || "?" };
+    if (!name) return { ...EMPTY, weak: t.masked.trim() || "?" };
     if (CLEAR_MW.test(name)) return { ...EMPTY, clear: t.masked };
-    if (NAMED_GUARD.test(name)) return { ...EMPTY, posMasked: t.masked, posCode: t.code };
+    if (NON_REJECTING.test(name) || /\bSkipper\b/.test(t.masked)) return { ...EMPTY, weak: t.masked };
     const fns = funcsFor(gf, name);
-    if (fns.length && fns.every((fn) => { const b = text(fn.gf, fn.body).masked; return !/\b40[13]\b|Status(Unauthorized|Forbidden)|Abort|\bErr(Unauthorized|Forbidden)\b|\w*(auth|Auth|token|Token|session|Session|jwt|JWT|user|User|role|Role|admin|Admin|key|Key|claims|Claims)\w*|\.Header\b|\.Cookie\s*\(|\.BasicAuth\s*\(/.test(b); })) return EMPTY;
+    if (NAMED_GUARD.test(name)) {
+      // a library guard (no body in the repo) is trusted by name; a repo guard must reject, and for every path
+      if (!fns.length || fns.every((fn) => { const x = traitsOf(fn); return x.rejects && !x.pathSkip; })) return { ...EMPTY, posMasked: t.masked, posCode: t.code };
+      return { ...EMPTY, weak: t.masked };
+    }
+    if (fns.length && fns.every((fn) => !traitsOf(fn).gate)) return EMPTY;
     return { ...EMPTY, weak: t.masked };
   };
-  const mwOf = (gf: GoFile, spans: Span[]): Pieces => spans.reduce((acc, s) => join2(acc, classify(gf, s)), EMPTY);
+  const mwOf = (gf: GoFile, spans: Span[]): Pieces => spans.slice(0, MAX_USES).reduce((acc, s) => join2(acc, classify(gf, s)), spans.length > MAX_USES ? OVERFLOW : EMPTY);
 
+  interface Resolved { code: string; masked: string; bodyKnown: boolean; mw: Pieces; imports: string[]; ref?: object }
+  const handlerMemo = new Map<string, Resolved>();
+  const ofDecl = (fn: FuncDecl): Resolved => {
+    let r = handlerMemo.get(fn.key);
+    if (!r) {
+      const s = { start: fn.params.start, end: fn.body.end };
+      const cut = s.end - s.start > BODY_CAP;
+      r = { ...text(fn.gf, { start: s.start, end: cut ? s.start + BODY_CAP : s.end }), bodyKnown: !cut, mw: EMPTY, imports: fn.gf.importPaths };
+      handlerMemo.set(fn.key, r);
+    }
+    return r;
+  };
+  /** an argument that is itself a handler: a func literal, or a name that resolves to one function. */
+  const isHandlerArg = (gf: GoFile, s: Span): boolean => {
+    const e = gf.src.masked.slice(s.start, s.end).trim();
+    if (/^func\s*\(/.test(e)) return true;
+    return /^&?[A-Za-z_]\w*(\.[A-Za-z_]\w*)?$/.test(e) && funcsFor(gf, e.replace(/^&/, "")).length === 1;
+  };
   /** the handler an expression names: an inline func literal, a func by name, a factory call, or wrapped by middleware calls. */
-  const resolveHandler = (gf: GoFile, s: Span, depth = 0): { code: string; masked: string; bodyKnown: boolean; mw: Pieces; imports: string[] } => {
+  const resolveHandler = (gf: GoFile, s: Span, depth = 0): Resolved => {
     const m = gf.src.masked;
     let a = s.start; while (a < s.end && /\s/.test(m[a])) a++;
-    const expr = m.slice(a, s.end).trim();
-    const none = { code: "", masked: "", bodyKnown: false, mw: EMPTY, imports: gf.importPaths };
+    const expr = m.slice(a, Math.min(s.end, a + 400)).trim();
+    const none: Resolved = { code: "", masked: "", bodyKnown: false, mw: EMPTY, imports: gf.importPaths };
     if (depth > 6 || !expr) return none;
-    if (/^func\s*\(/.test(expr)) return { ...text(gf, { start: a, end: s.end }), bodyKnown: true, mw: EMPTY, imports: gf.importPaths };
-    if (/^&?[A-Za-z_][\w.]*$/.test(expr)) {
+    if (/^func\s*\(/.test(expr)) {
+      const key = `${gf.path}@${a}:${s.end}`;
+      let r = handlerMemo.get(key);
+      if (!r) { const cut = s.end - a > BODY_CAP; r = { ...text(gf, { start: a, end: cut ? a + BODY_CAP : s.end }), bodyKnown: !cut, mw: EMPTY, imports: gf.importPaths }; handlerMemo.set(key, r); }
+      return r;
+    }
+    if (/^&?[A-Za-z_][\w.]*$/.test(m.slice(a, s.end).trim())) {
       const fns = funcsFor(gf, expr.replace(/^&/, ""));
-      if (fns.length !== 1) return none;
-      const fn = fns[0];
-      return { ...text(fn.gf, { start: fn.params.start, end: fn.body.end }), bodyKnown: true, mw: EMPTY, imports: fn.gf.importPaths };
+      return fns.length === 1 ? ofDecl(fns[0]) : none;
     }
     const call = /^([A-Za-z_][\w.]*)\s*\(/.exec(expr);
     if (!call) return none;
     const open = a + call[0].length - 1;
-    const args = goSplitArgs(gf.src, open);
-    if (!args || goMatchClose(gf.src, open) !== s.end && m.slice(goMatchClose(gf.src, open), s.end).trim() !== "") return none;
+    const args = splitArgs(gf, open);
+    const close = goMatchClose(gf.src, open);
+    if (!args || close < 0 || m.slice(close, s.end).trim() !== "") return none;
     const callee = call[1];
     if (/^(\w+\.)?(HandlerFunc|Handler)$/.test(callee) && args.length === 1) return resolveHandler(gf, args[0], depth + 1);
     if (/(^|\.)TimeoutHandler$/.test(callee) && args.length >= 1) return resolveHandler(gf, args[0], depth + 1);
     const fns = funcsFor(gf, callee);
-    if (fns.length === 1 && !fns[0].handlerParam) {
-      // a factory: the handler is the closure its body returns
-      const fn = fns[0];
-      return { ...text(fn.gf, { start: fn.params.start, end: fn.body.end }), bodyKnown: true, mw: EMPTY, imports: fn.gf.importPaths };
+    // a wrap: one of the arguments is itself a handler (`logged(deleteUser)`, whatever the wrapper's parameter type);
+    // the facts come from the wrapped handler, the wrapper adds its own guard behaviour
+    let hi = -1;
+    for (let i = args.length - 1; i >= 0 && hi < 0; i--) if (isHandlerArg(gf, args[i])) hi = i;
+    if (hi < 0 && args.length >= 1 && (fns.length === 0 || fns.every((f) => f.handlerParam))) {
+      for (let i = args.length - 1; i >= 0 && hi < 0; i--) if (/^[A-Za-z_(&]/.test(m.slice(args[i].start, args[i].end).trim())) hi = i;
     }
-    if (args.length >= 1 && (fns.length === 0 || fns.every((f) => f.handlerParam))) {
-      const inner = resolveHandler(gf, args[args.length - 1], depth + 1);
-      return { ...inner, mw: join2(classify(gf, { start: a, end: open }), inner.mw) };
+    if (hi >= 0) {
+      const inner = resolveHandler(gf, args[hi], depth + 1);
+      return { ...inner, mw: join2(classify(gf, { start: a, end: open }), inner.mw), ref: inner.ref ?? inner };
     }
+    // a factory: the handler is the closure its body returns
+    if (fns.length === 1) return ofDecl(fns[0]);
     return none;
   };
 
   /* ---------------- scanning function bodies ---------------- */
   const literalOf = (gf: GoFile, s: Span): string | null => {
     const lit = literalAt(gf.src, s.start);
-    if (!lit || lit.quote === "'" ) return null;
+    if (!lit || lit.quote === "'") return null;
     return gf.src.masked.slice(lit.end, s.end).trim() === "" ? lit.value : null;
   };
+  /** the variable an expression at `at` is assigned to (`x :=`, `x =`, `var x T =`), from at most 160 chars of its line. */
   const lhsAt = (gf: GoFile, at: number): string | null => {
-    const ls = gf.src.masked.lastIndexOf("\n", at - 1) + 1;
-    const x = /(?:^|[\s;{(])(?:var\s+)?([A-Za-z_]\w*)\s*(?::=|=)\s*$/.exec(gf.src.masked.slice(ls, at));
-    return x ? x[1] : null;
-  };
-  const CHAIN = /(?<![\w.])([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(/g;
-  let budgetScan = 0;
-
-  const scan = (gf: GoFile, body: Span, env: Map<string, number>, fnName: string): void => {
-    if (++budgetScan > 20_000) return;
     const m = gf.src.masked;
+    const ls = Math.max(m.lastIndexOf("\n", at - 1) + 1, at - 160);
+    const t = m.slice(ls, at).trimEnd();
+    const x = /(?:^|[\s;{(])(?:var\s+)?([A-Za-z_]\w*)(?:\s+[\w.*[\]]+)?\s*:?=$/.exec(t);
+    return x && !/[=!<>]=$/.test(t) ? x[1] : null;
+  };
+  const varTypes = (gf: GoFile, body: Span): VarTypes => {
+    const vt: VarTypes = { types: new Map(), calls: new Map() };
+    const s = gf.src.masked.slice(body.start, body.end);
+    for (const x of s.matchAll(/(?<![\w.])([A-Za-z_]\w*)[ \t]*:?=[ \t]*&?[ \t]*([A-Za-z_][\w.]*)[ \t]*([{(])/g)) {
+      if (x[3] === "{") vt.types.set(x[1], x[2]); else vt.calls.set(x[1], x[2]);
+    }
+    for (const x of s.matchAll(/\bvar[ \t]+([A-Za-z_]\w*)[ \t]+(\*?[A-Za-z_][\w.]*)/g)) vt.types.set(x[1], x[2]);
+    return vt;
+  };
+  const CHAIN_SRC = /(?<![\w.])([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(/.source;
+  let budgetScan = 0;
+  const markReturned = (n: number, fn: FuncDecl) => {
+    nodes[n].returned = true; nodes[n].root = false; nodes[n].decl = fn;
+    const l = returnedBy.get(fn.key) ?? []; if (!l.includes(n)) l.push(n); returnedBy.set(fn.key, l);
+  };
+  /** a wrap or flow that may guard every route of `n`: blocks a "none" (a cleared wrap, a logger, adds nothing). */
+  const weakUse = (n: number, file: string, w: Pieces) => { if (w.weak || w.posMasked) nodes[n].uses.push({ pos: Number.MAX_SAFE_INTEGER, file, mw: asWeak(w), scoped: true }); };
+
+  /** an expression that is a router: a router variable, `http.DefaultServeMux`, `http.StripPrefix("/p", x)`, a wrap
+   *  `auth(x)`, or a call to a function / method that returns one (resolved by declaration, linked after every body is
+   *  scanned). `blocked` = a repo call the pack could not pin to one declaration. */
+  interface Sub { node: number | null; decl: FuncDecl | null; blocked: boolean; strip: string | null; mw: Pieces }
+  const routerExpr = (gf: GoFile, s: Span, env: Map<string, number>, fn: FuncDecl, vt: VarTypes, depth = 0): Sub | null => {
+    if (depth > 4) return null;
+    const m = gf.src.masked;
+    let a = s.start; while (a < s.end && /\s/.test(m[a])) a++;
+    let e = s.end; while (e > a && /\s/.test(m[e - 1])) e--;
+    if (e <= a) return null;
+    const head = m.slice(a, Math.min(e, a + 200));
+    if (/^[A-Za-z_]\w*$/.test(head) && e - a === head.length) {
+      if (env.has(head)) return { node: env.get(head)!, decl: null, blocked: false, strip: "", mw: EMPTY };
+      const vc = vt.calls.get(head);
+      if (vc && !stdOrFramework(gf, vc)) block(vc); // a router held in a variable from a call we cannot follow
+      return null;
+    }
+    const dm = /^([A-Za-z_]\w*)\s*\.\s*DefaultServeMux$/.exec(head);
+    if (dm && e - a === head.length && kindOfAlias(gf, dm[1]) === "nethttp") return { node: dmux(), decl: null, blocked: false, strip: "", mw: EMPTY };
+    if (m[e - 1] !== ")") return null;
+    const open = openOf(gf, e);
+    if (open < a) return null;
+    const callee = m.slice(a, open).trim();
+    if (!callee || callee.length > 400) return null;
+    const args = splitArgs(gf, open) ?? [];
+    const last = /([A-Za-z_]\w*)$/.exec(callee)?.[1] ?? "";
+    if (last === "StripPrefix" && args.length === 2) {
+      const inner = routerExpr(gf, args[1], env, fn, vt, depth + 1);
+      return inner ? { ...inner, strip: literalOf(gf, args[0]) } : null;
+    }
+    const rc = resolveCall(gf, fn, vt, callee);
+    const rr = rc.decls.filter(returnsRouterish);
+    if (rr.length === 1 && rc.decls.length === 1) return { node: null, decl: rr[0], blocked: false, strip: "", mw: EMPTY };
+    if (rr.length >= 1) { blockedNames.add(rc.name); return { node: null, decl: null, blocked: true, strip: "", mw: EMPTY }; }
+    if (args.length === 1) {
+      const inner = routerExpr(gf, args[0], env, fn, vt, depth + 1);
+      if (inner) return { ...inner, mw: join2(classify(gf, { start: a, end: open }), inner.mw) };
+    }
+    if (rc.decls.length === 0 && !rc.external && !stdOrFramework(gf, callee)) blockedNames.add(rc.name);
+    return null;
+  };
+
+  /** a router value used as an argument: a router parameter (a link, by declaration), served, or wrapped (weak). */
+  const callArg = (gf: GoFile, body: Span, fn: FuncDecl, vt: VarTypes, env: Map<string, number>, p: number, n: number) => {
+    const m = gf.src.masked;
+    let k = p - 1;
+    while (k >= body.start && /\s/.test(m[k])) k--;
+    if (m[k] === ",") {
+      k--;
+      for (let steps = 0; k >= body.start && steps < 400; k--, steps++) {
+        const c = m[k];
+        if (c === ")" || c === "]" || c === "}") { const o = openOf(gf, k + 1); if (o < 0) { k = -1; break; } k = o; continue; }
+        if (c === "(" || c === "[" || c === "{") break;
+      }
+    }
+    if (k < body.start || m[k] !== "(") return;
+    let j = k - 1;
+    while (j >= body.start && /\s/.test(m[j])) j--;
+    const ce = j + 1;
+    while (j >= body.start && ce - j < 200 && /[\w.]/.test(m[j])) j--;
+    const callee = m.slice(j + 1, ce);
+    if (!/^[A-Za-z_]/.test(callee)) return;
+    const last = callee.split(".").pop()!;
+    if (/^(Mount|Handle|HandleFunc|Group|Route|With|Use|StripPrefix)$/.test(last)) return;
+    const args = splitArgs(gf, k) ?? [];
+    const idx = args.findIndex((x) => x.start <= p && p < x.end);
+    if (idx < 0) return;
+    const rc = resolveCall(gf, fn, vt, callee);
+    const targets = rc.decls.filter((f) => f.routerParams.has(idx));
+    if (targets.length === 1) { callSites.push({ key: targets[0].key, arg: idx, node: n, pos: k, file: gf.path }); return; }
+    if (targets.length > 1) return; // ambiguous helper: its parameter routers stay unresolved (listed, never cross-wired)
+    if (SERVE.test(last) || stdOrFramework(gf, callee)) return;
+    // a wrap around the whole router (ListenAndServe(addr, auth(mux)), h := auth(mux)): may only block a "none"
+    const w = classify(gf, { start: j + 1, end: ce });
+    if (w.weak || w.posMasked) weakUse(n, gf.path, w);
+    const lhs = lhsAt(gf, j + 1);
+    if (lhs) env.set(lhs, n); // the wrapped value is the same router: later wraps of it are seen too
+  };
+
+  const scan = (gf: GoFile, body: Span, env: Map<string, number>, fn: FuncDecl, vt: VarTypes, level = 0): void => {
+    if (++budgetScan > 20_000 || level > MAX_NEST) return;
+    const m = gf.src.masked;
+    const slice = m.slice(body.start, body.end);
     const nested: Span[] = [];
-    const inNested = (i: number) => nested.some((x) => i >= x.start && i < x.end);
-    CHAIN.lastIndex = body.start;
-    for (let mt = CHAIN.exec(m); mt && mt.index < body.end; mt = CHAIN.exec(m)) {
+    const re = new RegExp(CHAIN_SRC, "g");
+    for (let mt = re.exec(slice); mt; mt = re.exec(slice)) {
+      const at0 = body.start + mt.index;
       const recv = mt[1];
       let meth = mt[2];
-      let open = mt.index + mt[0].length - 1;
-      let metAt = mt.index + mt[0].lastIndexOf(meth);
+      let open = at0 + mt[0].length - 1;
+      let metAt = at0 + mt[0].lastIndexOf(meth);
       let cur: number | undefined;
-      const kAlias = kindOfAlias(gf, recv);
-      if (!env.has(recv) && kAlias) {
+      const kAlias = env.has(recv) ? null : kindOfAlias(gf, recv);
+      if (kAlias) {
         if (CTORS[kAlias].test(meth)) {
           const n = newNode(kAlias, true);
-          const lhs = lhsAt(gf, mt.index);
+          const lhs = lhsAt(gf, at0);
           if (lhs) env.set(lhs, n);
-          const before = m.slice(Math.max(body.start, mt.index - 12), mt.index);
-          if (/\breturn\s+$/.test(before)) { nodes[n].returned = true; nodes[n].root = false; (returnedBy.get(fnName) ?? returnedBy.set(fnName, []).get(fnName)!).push(n); }
+          if (/\breturn\s+$/.test(m.slice(Math.max(body.start, at0 - 12), at0))) markReturned(n, fn);
           continue;
         }
-        if (kAlias === "nethttp" && (meth === "Handle" || meth === "HandleFunc")) {
-          if (defaultMux < 0) defaultMux = newNode("nethttp", true);
-          cur = defaultMux;
-        } else continue;
+        if (kAlias === "nethttp" && (meth === "Handle" || meth === "HandleFunc")) cur = dmux();
+        else continue;
       } else if (env.has(recv)) cur = env.get(recv)!;
       else continue;
-      const lhs = lhsAt(gf, mt.index);
+      const lhs = lhsAt(gf, at0);
       // walk the chain: r.With(a).Group(...).Get(...)
       for (let hop = 0; hop < 8 && cur !== undefined; hop++) {
         const node = nodes[cur];
         const close = goMatchClose(gf.src, open);
         if (close < 0) break;
-        const args = goSplitArgs(gf.src, open) ?? [];
-        CHAIN.lastIndex = Math.max(CHAIN.lastIndex, close);
+        const args = splitArgs(gf, open) ?? [];
+        re.lastIndex = Math.max(re.lastIndex, close - body.start);
         const verb = verbOf(node.kind, meth);
         let next: number | undefined;
         if (verb) {
@@ -290,15 +584,25 @@ export function mapGo(files: RepoFile[]): GoMapResult {
           if (rest.length) {
             if (node.kind === "echo") { handlers = [rest[0]]; mwArgs = rest.slice(1); } else { handlers = [rest[rest.length - 1]]; mwArgs = rest.slice(0, -1); }
           }
-          // net/http or chi Mount-like: a Handle whose handler is a router
-          const sub = handlers.length ? routerExpr(gf, handlers[0], env) : null;
-          if (sub && (node.kind === "nethttp")) {
-            pendingOrLink(sub, cur, sub.strip, metAt, gf.path, EMPTY);
+          const rec: RouteRec = { node: cur, gf, pos: metAt, verb, methodArg, path: pathArg, handlers, mwArgs };
+          // net/http Handle whose handler is a router (a Mount); other kinds: a router handed to Handle is listed
+          const sub = handlers.length ? routerExpr(gf, handlers[0], env, fn, vt) : null;
+          const line = lineAt(gf.src, metAt);
+          if (sub && node.kind === "nethttp") {
             consumed.add(`${gf.path}:${metAt}`);
-          } else routes.push({ node: cur, gf, pos: metAt, verb, methodArg, path: pathArg, handlers, mwArgs, inline: EMPTY });
+            if (sub.node !== null) nodes[sub.node].edges.push({ parent: cur, prefix: sub.strip, pos: metAt, file: gf.path, mw: sub.mw });
+            else if (sub.decl) pendingLinks.push({ decl: sub.decl, child: null, parent: cur, prefix: sub.strip, pos: metAt, file: gf.path, line, mw: sub.mw, fallback: rec });
+            else cover(gf.path, line, "mount_unresolved");
+          } else {
+            if (sub?.decl) blockedNames.add(sub.decl.name);
+            routes.push(rec);
+          }
         } else if (meth === "Use" || meth === "Pre") {
-          const scoped = node.kind === "fiber" && args.length > 0 && literalOf(gf, args[0]) !== null;
-          node.uses.push({ pos: metAt, file: gf.path, mw: mwOf(gf, scoped ? args.slice(1) : args), scoped });
+          // certain only when it runs unconditionally: a Use inside an if / switch / loop / closure is conditional
+          const dep = depthOf(gf);
+          const conditional = dep[metAt] !== dep[body.start] + 1;
+          const fiberScoped = node.kind === "fiber" && (args.length !== 1 || literalOf(gf, args[0]) !== null || /^\s*\[\]string\b/.test(m.slice(args[0].start, args[0].end)));
+          node.uses.push({ pos: metAt, file: gf.path, mw: mwOf(gf, args), scoped: conditional || fiberScoped });
         } else if (meth === "Group" && node.kind !== "chi") {
           const p = args[0] ? literalOf(gf, args[0]) : null;
           next = newNode(node.kind, false);
@@ -312,21 +616,27 @@ export function mapGo(files: RepoFile[]): GoMapResult {
           const fnArg = isRoute ? args[1] : args[0];
           const child = newNode(node.kind, false);
           nodes[child].edges.push({ parent: cur, prefix: p, pos: metAt, file: gf.path, mw: EMPTY });
-          const sp = fnArg ? closure(gf, fnArg, env, child, fnName) : null;
+          const sp = fnArg ? closure(gf, fnArg, env, child, fn, vt, level) : null;
           if (sp) nested.push(sp);
           next = child;
         } else if (meth === "Mount" && (node.kind === "chi" || node.kind === "fiber")) {
           const p = args[0] ? literalOf(gf, args[0]) : null;
-          const sub = args[1] ? routerExpr(gf, args[1], env) : null;
+          const sub = args[1] ? routerExpr(gf, args[1], env, fn, vt) : null;
           consumed.add(`${gf.path}:${metAt}`);
-          if (sub) pendingOrLink(sub, cur, p, metAt, gf.path, sub.mw);
-          else routes.push({ node: cur, gf, pos: metAt, verb: "ANY", methodArg: null, path: args[0] ?? null, handlers: args[1] ? [args[1]] : [], mwArgs: [], inline: EMPTY });
+          const line = lineAt(gf.src, metAt);
+          if (sub?.node != null) nodes[sub.node].edges.push({ parent: cur, prefix: p, pos: metAt, file: gf.path, mw: sub.mw });
+          else if (sub?.decl) pendingLinks.push({ decl: sub.decl, child: null, parent: cur, prefix: p, pos: metAt, file: gf.path, line, mw: sub.mw, fallback: null });
+          else if (sub?.blocked) cover(gf.path, line, "mount_unresolved");
+          else {
+            const st = args[1] ? m.slice(args[1].start, Math.min(args[1].end, args[1].start + 200)).trim() : "";
+            if (st && !stdOrFramework(gf, st) && !(/^([A-Za-z_]\w*)\./.test(st) && resolveCall(gf, fn, vt, /^([\w.]+)/.exec(st)![1]).external)) opaqueMount = true;
+            routes.push({ node: cur, gf, pos: metAt, verb: "ANY", methodArg: null, path: args[0] ?? null, handlers: args[1] ? [args[1]] : [], mwArgs: [] });
+          }
         }
         // continue the chain?
         const after = /^\s*\.\s*([A-Za-z_]\w*)\s*\(/.exec(m.slice(close, close + 200));
         if (!after || next === undefined) {
-          if (next !== undefined && lhs && hop === 0) env.set(lhs, next);
-          else if (next !== undefined && lhs) env.set(lhs, next);
+          if (next !== undefined && lhs) env.set(lhs, next);
           break;
         }
         meth = after[1];
@@ -335,42 +645,74 @@ export function mapGo(files: RepoFile[]): GoMapResult {
         cur = next;
       }
     }
-    // return X: the router this function hands back; X passed to a call: a call site (router parameter or a wrap)
-    for (const [name, n] of env) {
-      const re = new RegExp(`\\breturn\\s+${name}\\s*(?:[\\n;}]|,\\s*nil\\b)`, "g");
-      re.lastIndex = body.start;
-      for (let r = re.exec(m); r && r.index < body.end; r = re.exec(m)) { if (inNested(r.index)) continue; nodes[n].returned = true; (returnedBy.get(fnName) ?? returnedBy.set(fnName, []).get(fnName)!).push(n); }
-      const ar = new RegExp(`[(,]\\s*${name}\\s*(?=[,)])`, "g");
-      ar.lastIndex = body.start;
-      for (let r = ar.exec(m); r && r.index < body.end; r = ar.exec(m)) {
-        if (inNested(r.index)) continue;
-        // the enclosing call: the nearest unmatched "(" at or before r.index (bounded)
-        let depth = 0, k = r.index;
-        for (; k >= body.start && k > r.index - 2000; k--) {
-          const c = m[k];
-          if (c === ")" || c === "]" || c === "}") depth++;
-          else if (c === "(" || c === "[" || c === "{") { if (depth === 0) break; depth--; }
-        }
-        if (k < body.start || m[k] !== "(") continue;
-        const callee = /([A-Za-z_][\w.]*)\s*$/.exec(m.slice(Math.max(0, k - 200), k))?.[1];
-        if (!callee) continue;
-        const last = callee.split(".").pop()!;
-        if (/^(Mount|Handle|HandleFunc|Group|Route|With|Use|StripPrefix)$/.test(last)) continue;
-        const args = goSplitArgs(gf.src, k) ?? [];
-        const idx = args.findIndex((x) => x.start <= r!.index + 1 && r!.index + 1 <= x.end + 1 && m.slice(x.start, x.end).trim() === name);
-        if (idx < 0) continue;
-        callSites.push({ callee: last, arg: idx, node: n, pos: k, file: gf.path });
-        // a wrap around the whole router (ListenAndServe(addr, auth(mux))): may only block a "none"
-        if (!(byName.get(last) ?? []).some((f) => f.routerParams.has(idx)) && !/^(ListenAndServe|ListenAndServeTLS|Serve|ServeTLS|Run|RunTLS|Start|StartTLS|Listen|ListenTLS|NewServer|Shutdown)$/.test(last)) {
-          const w = classify(gf, { start: Math.max(0, k - callee.length), end: k });
-          if (w.weak || w.posMasked) nodes[n].uses.push({ pos: Number.MAX_SAFE_INTEGER, file: gf.path, mw: asWeak(w), scoped: true });
-        }
+    // every other use of a router value in this body (one identifier pass, env lookups only): returned, handed to a
+    // call (router parameter / served / wrapped), aliased (`h := mux`), re-assigned (`h = auth(h)`), or anything else
+    nested.sort((x, y) => x.start - y.start);
+    const reassignsHandler = /\.Handler\s*=(?!=)/.test(slice);
+    const ir = /(?<![\w.])[A-Za-z_]\w*/g;
+    let ni = 0;
+    for (let t = ir.exec(slice); t; t = ir.exec(slice)) {
+      const p = body.start + t.index;
+      while (ni < nested.length && nested[ni].end <= p) ni++;
+      if (ni < nested.length && nested[ni].start <= p) { ir.lastIndex = nested[ni].end - body.start; continue; }
+      const name = t[0];
+      let end = p + name.length;
+      if (name === "func") {
+        // a func literal whose parameters shadow a router name (`func(w, r *http.Request)`): not this router
+        const fo = /^\s*\(/.exec(m.slice(end, end + 20));
+        if (!fo) continue;
+        const open = end + fo[0].length - 1;
+        if (!paramTypes(gf.src, open).some((x) => env.has(x.name))) continue;
+        const pc = goMatchClose(gf.src, open);
+        const bo = pc < 0 ? -1 : funcBodyOpen(gf.src, pc);
+        const bc = bo < 0 ? -1 : goMatchClose(gf.src, bo);
+        if (bc > p && bc <= body.end) ir.lastIndex = bc - body.start;
+        continue;
       }
+      let n: number | undefined = env.get(name);
+      if (n === undefined) {
+        const dm = kindOfAlias(gf, name) === "nethttp" ? /^\s*\.\s*DefaultServeMux\b/.exec(m.slice(end, end + 40)) : null;
+        if (!dm) continue;
+        n = dmux(); end += dm[0].length; ir.lastIndex = end - body.start;
+      }
+      const after = m.slice(end, Math.min(end + 60, body.end));
+      const before = m.slice(Math.max(body.start, p - 80), p).trimEnd();
+      if (/^\s*\./.test(after)) continue; // a method call on it: the chain finder read it
+      const asg = /^\s*(:=|=(?!=))/.exec(after);
+      if (asg) {
+        if (asg[1] === "=") {
+          // re-assignment: `mux = withAuth(mux)` wraps the router; `h = other` re-points the name
+          const rs = end + asg[0].length;
+          const le = m.indexOf("\n", rs);
+          const rhsEnd = Math.min(le < 0 ? body.end : le, body.end, rs + 400);
+          const rhs = m.slice(rs, rhsEnd).replace(/;.*$/s, "").trim();
+          if (/^[A-Za-z_]\w*$/.test(rhs) && env.has(rhs)) env.set(name, env.get(rhs)!);
+          else {
+            const cm = /^([A-Za-z_][\w.]*)\s*\(/.exec(rhs);
+            const ws = m.indexOf(rhs, rs);
+            weakUse(n, gf.path, cm && ws >= 0 ? classify(gf, { start: ws, end: ws + cm[1].length }) : OVERFLOW);
+          }
+        }
+        continue;
+      }
+      if (/(?:^|[^\w])return$/.test(before)) {
+        if (/^\s*(?:[\n;}]|,\s*nil\b|$)/.test(after)) markReturned(n, fn);
+        else weakUse(n, gf.path, OVERFLOW);
+        continue;
+      }
+      if ((before.endsWith("(") || before.endsWith(",")) && /^\s*[,)]/.test(after)) { callArg(gf, body, fn, vt, env, p, n); continue; }
+      if (before.endsWith(":=") || (before.endsWith("=") && !/[=!<>]=$/.test(before))) {
+        const lhs = lhsAt(gf, p);
+        if (lhs) env.set(lhs, n); else weakUse(n, gf.path, OVERFLOW); // `srv.Handler = mux`, `m[k] = mux`: followed nowhere
+        continue;
+      }
+      if (/\bHandler\s*:$/.test(before.slice(-24))) { if (reassignsHandler) weakUse(n, gf.path, OVERFLOW); continue; }
+      weakUse(n, gf.path, OVERFLOW); // any other flow (a struct field, a slice, a channel): it may be wrapped later
     }
   };
 
   /** a chi Route / Group or fiber Route closure: `func(r chi.Router) { ... }` scanned with `r` bound to `child`. */
-  const closure = (gf: GoFile, s: Span, env: Map<string, number>, child: number, fnName: string): Span | null => {
+  const closure = (gf: GoFile, s: Span, env: Map<string, number>, child: number, fn: FuncDecl, vt: VarTypes, level: number): Span | null => {
     const m = gf.src.masked;
     let a = s.start; while (a < s.end && /\s/.test(m[a])) a++;
     if (!/^func\s*\(/.test(m.slice(a, a + 10))) return null;
@@ -384,98 +726,77 @@ export function mapGo(files: RepoFile[]): GoMapResult {
     if (bc < 0) return null;
     const inner = new Map(env);
     if (ps[0]?.name) inner.set(ps[0].name, child);
-    const saved = CHAIN.lastIndex;
-    scan(gf, { start: bo, end: bc }, inner, fnName);
-    CHAIN.lastIndex = Math.max(saved, bc);
-    return { start: bo, end: bc };
-  };
-
-  /** an expression that is a router: a router variable, `http.StripPrefix("/p", x)`, a wrap `auth(x)`, or a call to a
-   *  function that returns one (resolved after every body is scanned). */
-  const routerExpr = (gf: GoFile, s: Span, env: Map<string, number>, depth = 0): { node: number | null; callee: string | null; strip: string | null; mw: Pieces } | null => {
-    const m = gf.src.masked;
-    const expr = m.slice(s.start, s.end).trim();
-    if (depth > 4) return null;
-    if (/^[A-Za-z_]\w*$/.test(expr)) return env.has(expr) ? { node: env.get(expr)!, callee: null, strip: "", mw: EMPTY } : null;
-    const call = /^([A-Za-z_][\w.]*)\s*\(/.exec(expr);
-    if (!call) return null;
-    const a = s.start + m.slice(s.start, s.end).indexOf(call[0]);
-    const open = a + call[0].length - 1;
-    const args = goSplitArgs(gf.src, open) ?? [];
-    const last = call[1].split(".").pop()!;
-    if (last === "StripPrefix" && args.length === 2) {
-      const inner = routerExpr(gf, args[1], env, depth + 1);
-      return inner ? { ...inner, strip: literalOf(gf, args[0]) } : null;
-    }
-    const fns = funcsFor(gf, call[1]);
-    if (fns.some((f) => returnsRouter(f))) return { node: null, callee: last, strip: "", mw: EMPTY };
-    if (args.length === 1) {
-      const inner = routerExpr(gf, args[0], env, depth + 1);
-      if (inner) return { ...inner, mw: join2(classify(gf, { start: a, end: open }), inner.mw) };
-    }
-    return null;
-  };
-  const returnsRouter = (f: FuncDecl): boolean => {
-    const res = f.gf.src.masked.slice(f.params.end, f.body.start).trim().replace(/^\(|\)$/g, "").split(",")[0]?.trim() ?? "";
-    return routerKind(f.gf, res) !== null;
-  };
-  const pendingOrLink = (sub: { node: number | null; callee: string | null }, parent: number, prefix: string | null, pos: number, file: string, mw: Pieces) => {
-    if (sub.node !== null) nodes[sub.node].edges.push({ parent, prefix, pos, file, mw });
-    else pendingLinks.push({ callee: sub.callee!, child: null, parent, prefix, pos, file, mw });
+    scan(gf, { start: bo, end: bc }, inner, fn, vt, level + 1);
+    return { start: a, end: bc };
   };
 
   for (const gf of gfs) {
     for (const fn of gf.funcs) {
       const env = new Map<string, number>();
-      const ps = paramTypes(gf.src, fn.params.start);
-      for (const [i, k] of fn.routerParams) if (ps[i]?.name) env.set(ps[i].name, pNode(fn, i, k));
-      // `r := NewRouter()` / `api := routes.Build(deps)`: the router another function returns (linked after the scan)
-      for (const a of gf.src.masked.slice(fn.body.start, fn.body.end).matchAll(/(?:^|[\n;{])[ \t]*([A-Za-z_]\w*)\s*:?=\s*([A-Za-z_][\w.]*)\s*\(/g)) {
-        const callee = a[2].split(".").pop()!;
-        if (kindOfAlias(gf, a[2].split(".")[0]) && a[2].includes(".")) continue;
-        const fns = funcsFor(gf, a[2]).filter(returnsRouter);
-        if (!fns.length) continue;
-        const k = routerKind(fns[0].gf, fns[0].gf.src.masked.slice(fns[0].params.end, fns[0].body.start).trim().replace(/^\(|\)$/g, "").split(",")[0].trim()) ?? "nethttp";
+      for (const [i, k] of fn.routerParams) if (fn.ps[i]?.name) env.set(fn.ps[i].name, pNode(fn, i, k));
+      const vt = varTypes(gf, fn.body);
+      // `api := routes.Build(deps)` / `h := s.routes()`: the router another declaration returns (linked after the scan)
+      for (const [v, callee] of vt.calls) {
+        if (stdOrFramework(gf, callee)) continue;
+        const rc = resolveCall(gf, fn, vt, callee);
+        const rr = rc.decls.filter(returnsRouterish);
+        if (!rr.length) continue;
+        const k = routerKind(rr[0].gf, firstResult(rr[0])) ?? "nethttp";
         const alias = newNode(k, false);
-        env.set(a[1], alias);
-        pendingLinks.push({ callee, child: alias, parent: null, prefix: "", pos: fn.body.start + a.index!, file: gf.path, mw: EMPTY });
+        env.set(v, alias);
+        if (rr.length === 1 && rc.decls.length === 1) pendingLinks.push({ decl: rr[0], child: alias, parent: null, prefix: "", pos: fn.body.start, file: gf.path, line: fn.line, mw: EMPTY, fallback: null });
+        else blockedNames.add(rc.name); // ambiguous: the alias stays unlinked, its routes are listed
       }
-      scan(gf, fn.body, env, fn.name);
+      scan(gf, fn.body, env, fn, vt);
     }
   }
-  // links: Mount(prefix, sub.Routes()) -> the returned router is a child; r := NewRouter() -> r is an alias of it
+  // links, by declaration: Mount(prefix, x.Routes()) -> the returned router is a child; r := build() -> r is an alias of it
+  const mountedNodes = new Set<number>();
   for (const l of pendingLinks) {
-    const ret = returnedBy.get(l.callee) ?? [];
+    const ret = returnedBy.get(l.decl.key) ?? [];
+    if (!ret.length) {
+      if (l.child !== null) continue; // an alias of nothing we read: its routes are listed
+      if (l.fallback) routes.push(l.fallback); // a handler-returning function after all (logged(h)): a route
+      else { blockedNames.add(l.decl.name); cover(l.file, l.line, "mount_unresolved"); }
+      continue;
+    }
     for (const r of ret) {
-      if (l.child === null && l.parent !== null) nodes[r].edges.push({ parent: l.parent, prefix: l.prefix, pos: l.pos, file: l.file, mw: l.mw });
-      else if (l.child !== null) nodes[l.child].edges.push({ parent: r, prefix: "", pos: -1, file: "", mw: EMPTY });
+      if (l.child === null && l.parent !== null) { nodes[r].edges.push({ parent: l.parent, prefix: l.prefix, pos: l.pos, file: l.file, mw: l.mw }); mountedNodes.add(r); }
+      else if (l.child !== null) { nodes[l.child].edges.push({ parent: r, prefix: "", pos: -1, file: "", mw: EMPTY }); aliasLinked.add(l.decl.key); }
     }
   }
-  // a returned router nothing mounts is the app's root (it is served as is)
-  const mounted = new Set(pendingLinks.filter((l) => l.child === null).flatMap((l) => returnedBy.get(l.callee) ?? []));
-  for (const n of nodes) if (n.returned && !mounted.has(n.id) && n.edges.length === 0) n.root = true;
-  // router parameters: each call that passes a router there is an edge
+  // a returned router nothing mounts is the app's root (served as is), unless a call to its function sits somewhere we
+  // could not follow (then it may be mounted under a prefix and a guard we did not read: its routes are listed)
+  for (const n of nodes) if (n.returned && n.edges.length === 0 && !mountedNodes.has(n.id) && !(n.decl && blockedNames.has(n.decl.name))
+    && (!opaqueMount || (n.decl !== null && aliasLinked.has(n.decl.key)))) n.root = true;
+  // router parameters: each call resolved to this declaration that passes a router there is an edge
   const sitesBy = new Map<string, typeof callSites>();
-  for (const c of callSites) { const l = sitesBy.get(c.callee) ?? []; l.push(c); sitesBy.set(c.callee, l); }
+  for (const c of callSites) { const l = sitesBy.get(c.key) ?? []; l.push(c); sitesBy.set(c.key, l); }
   for (const g of gfs) for (const fn of g.funcs) for (const [i] of fn.routerParams) {
-    const n = paramNode.get(`${fn.gf.path}:${fn.body.start}#${i}`);
+    const n = paramNode.get(`${fn.key}#${i}`);
     if (n === undefined) continue;
-    for (const c of sitesBy.get(fn.name) ?? []) if (c.arg === i && c.node !== n && nodes[n].edges.length < 64) nodes[n].edges.push({ parent: c.node, prefix: "", pos: c.pos, file: c.file, mw: EMPTY });
+    for (const c of sitesBy.get(fn.key) ?? []) {
+      if (c.arg !== i || c.node === n) continue;
+      if (nodes[n].edges.length >= MAX_PARAM_EDGES) { nodes[n].overflow = true; break; }
+      nodes[n].edges.push({ parent: c.node, prefix: "", pos: c.pos, file: c.file, mw: EMPTY });
+    }
   }
 
   // a Use() inside a helper that receives the router (middlewares.Register(r)) may guard the helper's siblings too: it
   // reaches the router it was passed as a weak use (blocks a "none", never sets a guard)
-  for (const n of paramNode.values()) {
+  const paramSet = new Set(paramNode.values());
+  for (const n of paramSet) {
+    if (!nodes[n].uses.length) continue;
+    const carried: Use = { pos: Number.MAX_SAFE_INTEGER, file: "", mw: nodes[n].uses.slice(0, MAX_USES).reduce((acc, u) => join2(acc, asWeak(u.mw)), EMPTY), scoped: true };
+    if (carried.mw === EMPTY) continue;
     const seen = new Set<number>([n]);
     const queue = nodes[n].edges.map((e) => e.parent);
-    const carried = nodes[n].uses.map((u) => ({ pos: Number.MAX_SAFE_INTEGER, file: u.file, mw: asWeak(u.mw), scoped: true }));
-    if (!carried.length) continue;
     for (let i = 0; i < queue.length && i < 256; i++) {
       const p = queue[i];
       if (seen.has(p)) continue;
       seen.add(p);
-      nodes[p].uses.push(...carried);
-      if (paramNode.size && [...paramNode.values()].includes(p)) queue.push(...nodes[p].edges.map((e) => e.parent));
+      nodes[p].uses.push(carried);
+      if (paramSet.has(p)) queue.push(...nodes[p].edges.map((e) => e.parent));
     }
   }
 
@@ -483,25 +804,47 @@ export function mapGo(files: RepoFile[]): GoMapResult {
   const memo = new Map<number, Paths[]>();
   const busy = new Set<number>();
   let budget = MOUNT_BUDGET;
-  /** uses of node `n` seen from position `pos` in `file`: before it = certain; after it, prefix-scoped or elsewhere = weak. */
-  const usesAt = (n: number, pos: number, file: string): Pieces => nodes[n].uses.reduce((acc, u) => join2(acc, !u.scoped && u.file === file && u.pos < pos ? u.mw : asWeak(u.mw)), EMPTY);
+  /** uses of node `n` seen from position `pos` in `file`: before it = certain; after it, conditional, prefix-scoped or
+   *  elsewhere = weak. At most MAX_USES are folded (the rest add a weak marker); memoised per (node, file, how many). */
+  const certPos = new Map<string, number[]>();
+  const useMemo = new Map<string, { p: Pieces; key: string }>();
+  const usesAt = (n: number, pos: number, file: string): { p: Pieces; key: string } => {
+    const us = nodes[n].uses;
+    if (!us.length) return { p: EMPTY, key: "" };
+    const ck = `${n}|${file}`;
+    let arr = certPos.get(ck);
+    if (!arr) { arr = []; for (let i = 0; i < us.length && i < MAX_USES; i++) { const u = us[i]; if (!u.scoped && u.file === file) arr.push(u.pos); } arr.sort((x, y) => x - y); certPos.set(ck, arr); }
+    let lo = 0, hi = arr.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid] < pos) lo = mid + 1; else hi = mid; }
+    const key = `${ck}|${lo}`;
+    let got = useMemo.get(key);
+    if (!got) {
+      let acc = us.length > MAX_USES ? OVERFLOW : EMPTY;
+      for (let i = 0; i < us.length && i < MAX_USES; i++) { const u = us[i]; acc = join2(acc, !u.scoped && u.file === file && u.pos < pos ? u.mw : asWeak(u.mw)); }
+      got = { p: acc, key };
+      useMemo.set(key, got);
+    }
+    return got;
+  };
   const paths = (n: number): Paths[] => {
     const hit = memo.get(n);
     if (hit) return hit;
-    if (busy.has(n) || --budget < 0) return [{ prefix: null, pos: EMPTY }];
+    if (busy.has(n) || --budget < 0) return [{ prefix: null, pos: EMPTY, key: "x" }];
     busy.add(n);
     const node = nodes[n];
     const out: Paths[] = [];
-    if (node.root && node.edges.length === 0) out.push({ prefix: "", pos: EMPTY });
+    let cut = node.overflow;
+    if (node.root && node.edges.length === 0) out.push({ prefix: "", pos: EMPTY, key: `${n}.r` });
     for (const e of node.edges) {
-      if (out.length >= MAX_MOUNTS) break;
+      if (out.length >= MAX_MOUNTS) { cut = true; break; }
       for (const p of paths(e.parent)) {
-        if (out.length >= MAX_MOUNTS) break;
+        if (out.length >= MAX_MOUNTS) { cut = true; break; }
         const prefix = p.prefix === null || e.prefix === null ? null : joinPath(p.prefix, e.prefix);
-        out.push({ prefix, pos: join2(join2(p.pos, e.pos < 0 ? EMPTY : usesAt(e.parent, e.pos, e.file)), e.mw) });
+        out.push({ prefix, pos: join2(join2(p.pos, e.pos < 0 ? EMPTY : usesAt(e.parent, e.pos, e.file).p), e.mw), key: `${n}.${out.length}` });
       }
     }
-    if (!out.length) out.push({ prefix: null, pos: EMPTY });
+    // a cap that cut an edge (or a parameter with too many callers) lists the routes: never a silent drop
+    if (cut || !out.length) out.push({ prefix: null, pos: EMPTY, key: `${n}.x` });
     busy.delete(n);
     memo.set(n, out);
     return out;
@@ -511,23 +854,49 @@ export function mapGo(files: RepoFile[]): GoMapResult {
   for (const r of routes) consumed.add(`${r.gf.path}:${r.pos}`);
   // the sweep: a registration-looking call (`x.y.Get("/path", ...)`, gorilla/mux `r.HandleFunc("/x", h)`, a package-level
   // router) that no finder placed is listed as not understood, never dropped
+  const ROUTERISH_RECV = /^(r|e|g|app|api|v\d+|mux|router|rtr|engine|grp|group|admin|routes?|srv|server|\w*(Router|router|Mux|mux|Group|group|App|Api|API|Engine|engine))$/;
   for (const gf of gfs) {
     const m = gf.src.masked;
-    for (const s of m.matchAll(/\.\s*(Get|Post|Put|Patch|Delete|Head|Options|Connect|Trace|GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE|Handle|HandleFunc|Any|All|Add|Match|Method|MethodFunc)\s*\(/g)) {
-      const at = s.index! + s[0].indexOf(s[1]);
+    const webFile = [...gf.alias.keys()].some((a) => kindOfAlias(gf, a) !== null) || gf.importPaths.some((p) => /^github\.com\/gorilla\/mux(\/|$)/.test(p));
+    for (const s0 of m.matchAll(/\.\s*(Get|Post|Put|Patch|Delete|Head|Options|Connect|Trace|GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE|Handle|HandleFunc|Any|All|Add|Match|Method|MethodFunc)\s*\(/g)) {
+      // the receiver token just before the ".", read backwards (bounded)
+      let rb = s0.index! - 1;
+      while (rb >= 0 && s0.index! - rb < 64 && /\w/.test(m[rb])) rb--;
+      const s = [s0[0], m.slice(rb + 1, s0.index!), s0[1]] as const;
+      const at = s0.index! + s0[0].indexOf(s0[1]);
       if (consumed.has(`${gf.path}:${at}`)) continue;
-      const args = goSplitArgs(gf.src, s.index! + s[0].length - 1);
+      const args = splitArgs(gf, s0.index! + s0[0].length - 1);
       if (!args || !args.length) continue;
       const a0 = literalOf(gf, args[0]);
       const a1 = args[1] ? literalOf(gf, args[1]) : null;
       let meth: string | undefined;
       if (a0 !== null && /^\/|^[A-Z]+[ \t]+\S*\//.test(a0)) meth = /^([A-Z]+)[ \t]/.exec(a0)?.[1];
       else if (a0 !== null && /^[A-Z]{3,7}$/.test(a0) && a1 !== null && a1.startsWith("/")) meth = a0;
-      else continue;
-      if (!meth && /^[A-Za-z]+$/.test(s[1]) && verbOf("chi", s[1]) && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)$/.test(s[1].toUpperCase())) meth = s[1].toUpperCase();
+      else {
+        // a non-literal path on a router-looking receiver nobody tracks (`s.router.Get(prefix+"/x", h)`): dynamic_path
+        if (webFile && args.length >= 2 && ROUTERISH_RECV.test(s[1]) && a0 === null && !/^[A-Z]/.test(s[1])) cover(gf.path, lineAt(gf.src, at), "dynamic_path");
+        continue;
+      }
+      if (!meth && /^[A-Za-z]+$/.test(s[2]) && verbOf("chi", s[2]) && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)$/.test(s[2].toUpperCase())) meth = s[2].toUpperCase();
       cover(gf.path, lineAt(gf.src, at), "mount_unresolved", meth);
     }
   }
+
+  // app facts from the go.mod of the module(s) that hold the mapped code (a tools/ or examples/ module is not the app)
+  const modDirs = files.filter((f) => /(^|\/)go\.mod$/.test(f.path)).map((f) => f.path.replace(/(^|\/)go\.mod$/, ""));
+  const nearest = (dir: string): string | null => { let best: string | null = null; for (const d of modDirs) if ((d === "" || dir === d || dir.startsWith(d + "/")) && (best === null || d.length > best.length)) best = d; return best; };
+  const used = new Set<string>();
+  for (const r of routes) { const d = nearest(r.gf.dir); if (d !== null) used.add(d); }
+  const modFiles = used.size ? files.filter((f) => /(^|\/)go\.mod$/.test(f.path) && used.has(f.path.replace(/(^|\/)go\.mod$/, ""))) : files;
+  const mods = used.size ? readGoMod(modFiles) : allMods;
+  const app = goAppFacts(files, mods);
+  const sig: GoSignals = {
+    rateLimitAnywhere: [...mods].some((m) => GO_RATE_MODS.test(m)) || gfs.some((g) => GO_RATE_ANYWHERE.test(g.src.masked)),
+    supabaseData: app.dataStore === "supabase",
+  };
+
+  const wrapMemo = new Map<string, WrapPart>();
+  const methodsMemo = new WeakMap<object, string[] | null>();
   for (const r of routes) {
     const line = lineAt(r.gf.src, r.pos);
     const file = r.gf.path;
@@ -545,36 +914,43 @@ export function mapGo(files: RepoFile[]): GoMapResult {
       if (v === null) { cover(file, line, "dynamic_method"); continue; }
       methods = [v];
     } else if (r.verb === "MATCH") {
-      const s = r.methodArg ? r.gf.src.code.slice(r.methodArg.start, r.methodArg.end) : "";
+      const s = r.methodArg ? r.gf.src.code.slice(r.methodArg.start, Math.min(r.methodArg.end, r.methodArg.start + 2000)) : "";
       const list = /^\s*\[\]string\s*\{([^}]*)\}\s*$/.exec(s);
       if (!list) { cover(file, line, "dynamic_method"); continue; }
       methods = [...list[1].matchAll(/"([A-Za-z]+)"|\bhttp\.Method(\w+)|\bfiber\.Method(\w+)/g)].map((x) => (x[1] ?? x[2] ?? x[3]).toUpperCase());
       if (!methods.length) { cover(file, line, "dynamic_method"); continue; }
     } else if (r.verb !== "ANY") methods = [r.verb];
 
-    const h = r.handlers.length ? resolveHandler(r.gf, r.handlers[0]) : { code: "", masked: "", bodyKnown: false, mw: EMPTY, imports: r.gf.importPaths };
+    const h: Resolved = r.handlers.length ? resolveHandler(r.gf, r.handlers[0]) : { code: "", masked: "", bodyKnown: false, mw: EMPTY, imports: r.gf.importPaths };
     if (!methods.length) {
       // no method in the pattern (net/http) or every method (Any / All / chi Handle): a method check in the body may say which
-      const bm = h.bodyKnown ? bodyMethods(h.masked, h.code) : null;
+      let bm: string[] | null = null;
+      const ref: object = (h as Resolved).ref ?? h;
+      if (h.bodyKnown) { if (methodsMemo.has(ref)) bm = methodsMemo.get(ref)!; else { bm = bodyMethods(h.masked, h.code); methodsMemo.set(ref, bm); } }
       if (!bm || !bm.length) { cover(file, line, "any_method"); continue; }
       methods = bm;
     }
     const routeMw = join2(mwOf(r.gf, r.mwArgs), h.mw);
+    const routeKey = routeMw === EMPTY ? "" : routeMw.posMasked + "\u0001" + routeMw.weak + "\u0001" + routeMw.clear + "\u0001" + routeMw.posCode;
     for (const p of paths(r.node)) {
+      const ua = usesAt(r.node, r.pos, file);
+      const wk = `${p.key}\u0002${ua.key}\u0002${routeKey}`;
+      let wrap = wrapMemo.get(wk);
+      let own: Pieces | null = null;
+      if (!wrap) { own = join2(join2(p.pos, ua.p), routeMw); wrap = goWrapPart(own.posMasked, own.posCode, own.weak, own.clear); wrapMemo.set(wk, wrap); }
       for (const meth of [...new Set(methods)]) {
         if (UNSUPPORTED.has(meth)) { cover(file, line, "unsupported_method", meth); continue; }
-        if (!(METHODS as readonly string[]).includes(meth)) { cover(file, line, "unsupported_method", meth.slice(0, 16)); continue; }
+        if (!(METHODS as readonly string[]).includes(meth)) { cover(file, line, "unsupported_method", "OTHER"); continue; }
         if (p.prefix === null) { cover(file, line, "mount_unresolved", meth); continue; }
         const full = joinPath(p.prefix, path);
         const segments = full.split("/").filter((x) => x !== "" && x !== "{$}").map((x) => (x === "+" ? "*" : x));
         const shape = shapeOf(segments);
-        const own = join2(join2(p.pos, usesAt(r.node, r.pos, file)), routeMw);
-        const facts = goHandlerFacts({ method: meth as Method, shape, segments, code: h.code, masked: h.masked, wrapMasked: own.posMasked, wrapCode: own.posCode, wrapClear: own.clear, weakMasked: own.weak, imports: h.imports, bodyKnown: h.bodyKnown }, sig);
+        const facts = goHandlerFacts({ method: meth as Method, shape, segments, code: h.code, masked: h.masked, wrapMasked: "", wrapCode: "", wrapClear: "", weakMasked: "", imports: h.imports, bodyKnown: h.bodyKnown, bodyRef: (h as Resolved).ref ?? h }, sig, wrap);
         found.push({ file, line, method: meth as Method, segments, code: h.code, masked: h.masked, wrappers: "", imports: h.imports, bodyKnown: h.bodyKnown, facts, lang: "go" });
       }
     }
   }
-  return { detected, found, uncovered, app, depTags };
+  return { detected, found, uncovered, app, depTags: goDepTags(mods) };
 }
 
 function joinPath(a: string, b: string): string {
@@ -583,7 +959,7 @@ function joinPath(a: string, b: string): string {
 }
 
 function methodLit(gf: GoFile, s: Span): string | null {
-  const t = gf.src.code.slice(s.start, s.end).trim();
+  const t = gf.src.code.slice(s.start, Math.min(s.end, s.start + 200)).trim();
   const lit = /^"([A-Za-z]{1,16})"$/.exec(t);
   if (lit) return lit[1].toUpperCase();
   const c = /^(?:http|fiber|echo)\.Method([A-Z][a-z]+)$/.exec(t);
@@ -594,11 +970,14 @@ function methodLit(gf: GoFile, s: Span): string | null {
 function bodyMethods(masked: string, code: string): string[] | null {
   const out = new Set<string>();
   const tok = (s: string) => { for (const x of s.matchAll(/\bhttp\.Method([A-Z][a-z]+)\b|"([A-Z]{3,7})"/g)) out.add((x[1] ?? x[2]).toUpperCase()); };
+  let after = 0;
   for (const sw of masked.matchAll(/\bswitch\s+\w+\.Method\s*\{/g)) {
+    if (sw.index! < after) continue;
     let depth = 0, e = sw.index! + sw[0].length - 1;
     for (; e < masked.length && e < sw.index! + 20_000; e++) { const c = masked[e]; if (c === "{") depth++; else if (c === "}") { depth--; if (depth === 0) break; } }
-    for (const cs of code.slice(sw.index!, e).matchAll(/^\s*case\s+([^:\n]+):/gm)) tok(cs[1]);
+    after = e;
+    for (const cs of code.slice(sw.index!, e).matchAll(/^[ \t]*case[ \t]+([^:\n]+):/gm)) tok(cs[1]);
   }
   for (const ifm of code.matchAll(/\bif\s+\w+\.Method\s*!=\s*(http\.Method[A-Z][a-z]+|"[A-Z]{3,7}")\s*\{/g)) tok(ifm[1]);
-  return out.size ? [...out] : null;
+  return out.size ? [...out].filter((m) => /^[A-Z]{3,7}$/.test(m)) : null;
 }
