@@ -10,6 +10,7 @@
 import type { AuthKind, Method, Segment, Touch, Tri } from "../../summary-v1.ts";
 import { TOUCHES } from "../../summary-v1.ts";
 import type { HandlerFacts } from "../../facts.ts";
+import { prepareRb } from "./source.ts";
 
 /** What a before-filter, route block, helper or body amounts to. "maybe" blocks a "none" and never gives a guard. */
 export type GuardKind = "signature" | "admin" | "api_key" | "session" | "maybe" | "clear";
@@ -45,14 +46,27 @@ export function certainAt(masked: string, idx: number, len: number): boolean {
   while (b < masked.length && masked[b] !== "\n" && masked[b] !== ";" && b - idx < 400) b++;
   return !MODIFIER.test(masked.slice(idx + len, b));
 }
+const COND_BLOCK = new Set(["if", "unless", "case", "while", "until", "for", "begin"]);
+/** A checker: is offset `idx` of this code nested in an `if` / `unless` / `case` / `while` / `until` / `for` / `begin`
+ *  block (so a call there may not run)? The code is lexed once, lazily, from `code` (strings kept, so heredoc
+ *  terminators are seen); a slice whose blocks do not balance counts as nested everywhere. */
+export function nestedIn(code: string): (idx: number) => boolean {
+  let blocks: { word: string; start: number; end: number }[] | null | undefined;
+  return (idx) => {
+    if (blocks === undefined) { const p = prepareRb(code); blocks = p.blocksOk ? p.blocks.filter((b) => COND_BLOCK.has(b.word)) : null; }
+    return !blocks || blocks.some((b) => b.start < idx && idx < b.end);
+  };
+}
+
 /** "yes" when some match of `re` is a certain statement, "cond" when it only appears conditionally, null when absent. */
-function namedCall(masked: string, re: RegExp): "yes" | "cond" | null {
+function namedCall(masked: string, code: string, re: RegExp): "yes" | "cond" | null {
   const g = new RegExp(re.source, "g");
   let seen = false;
   let n = 0;
+  let nested: ((idx: number) => boolean) | null = null;
   for (const m of masked.matchAll(g)) {
     seen = true;
-    if (certainAt(masked, m.index!, m[0].length)) return "yes";
+    if (certainAt(masked, m.index!, m[0].length) && !(nested ??= nestedIn(code))(m.index!)) return "yes";
     if (++n > 256) break;
   }
   return seen ? "cond" : null;
@@ -130,9 +144,9 @@ export function inCheck(masked: string, code: string, hit: (condMasked: string, 
 export function classifyText(masked: string, code: string): GuardKind {
   if (!/\S/.test(masked)) return "clear";
   if (SIG.test(masked)) return "signature";
-  // a named guard counts only as a whole, unconditional statement (`authenticate_user! if request.format.html?` lets
-  // JSON callers through: maybe)
-  const adm = namedCall(masked, ADMIN_NAMED), key = namedCall(masked, APIKEY_NAMED), ses = namedCall(masked, SESSION_NAMED);
+  // a named guard counts only as a whole, unconditional statement, not nested in an `if` / `unless` / `case` block
+  // (`authenticate_user! if request.format.html?` lets JSON callers through: maybe)
+  const adm = namedCall(masked, code, ADMIN_NAMED), key = namedCall(masked, code, APIKEY_NAMED), ses = namedCall(masked, code, SESSION_NAMED);
   if (adm === "yes" || inCheck(masked, code, (m, c) => ADMIN_HIT.test(m) || ADMIN_ROLE.test(c))) return "admin";
   if (key === "yes" || inCheck(masked, code, (_m, c) => APIKEY_HIT.test(c))) return "api_key";
   if (ses === "yes" || inCheck(masked, code, (m) => SESSION_HIT.test(m))) return "session";

@@ -19,7 +19,7 @@ import { lineAt, literalAt } from "../../source.ts";
 import { closeWithin, prepareRb, splitTop, stmtEnd } from "./source.ts";
 import type { RbBlock, RbLiteral, RbSource } from "./source.ts";
 import { RB_RATE_GEMS, rbAppFacts, rbDepTags, rbLayout, readGems } from "./manifest.ts";
-import { REFUSE, STRENGTH, certainAt, classifyText, namedKind, rbHandlerFacts } from "./facts.ts";
+import { REFUSE, STRENGTH, certainAt, classifyText, nestedIn, namedKind, rbHandlerFacts } from "./facts.ts";
 import type { GuardKind, RbGuard, RbSignals } from "./facts.ts";
 
 export interface RbMapResult {
@@ -376,9 +376,11 @@ function bodyKind(t: { code: string; masked: string }, named: GuardKind | null):
 }
 
 /** guard helpers a body calls (bare `name` / `name!` / `name(...)` calls resolved through `find`); clear helpers are
- *  folded into the extra text (strong params, loaders). A guard helper called under a condition is weak. One level
- *  deep, capped. */
-function helperCalls(masked: string, find: Find, self: string): { guards: RbGuard[]; code: string; masked: string } {
+ *  folded into the extra text (strong params, loaders). A guard helper called under a modifier or inside an `if` /
+ *  `unless` / `case` block is weak. One level deep, capped. */
+function helperCalls(src: { code: string; masked: string }, find: Find, self: string): { guards: RbGuard[]; code: string; masked: string } {
+  const masked = src.masked;
+  const nested = nestedIn(src.code);
   const guards: RbGuard[] = [];
   let code = "", mk = "";
   const seen = new Set<string>();
@@ -392,7 +394,7 @@ function helperCalls(masked: string, find: Find, self: string): { guards: RbGuar
     if (d === "ambiguous") { guards.push(MAYBE); continue; }
     const k = defKind(d);
     if (k === "clear") { const t = defText(d); code += "\n" + t.code; mk += "\n" + t.masked; }
-    else guards.push({ kind: k, weak: k === "maybe" || !certainAt(masked, m.index!, n.length) });
+    else guards.push({ kind: k, weak: k === "maybe" || !certainAt(masked, m.index!, n.length) || nested(m.index!) });
   }
   return { guards, code, masked: mk };
 }
@@ -545,7 +547,7 @@ function memoFor(ctx: Ctx, cls: ClassInfo, action: string, root: string): Memo {
     const chain = chainFor(ctx, cls, action, root);
     const d = chain.find(action);
     const body = d ? defText(d) : { code: "", masked: "" };
-    m = { chain, body, bodyKnown: !!d, hc: d ? helperCalls(body.masked, chain.find, action) : { guards: [], code: "", masked: "" } };
+    m = { chain, body, bodyKnown: !!d, hc: d ? helperCalls(body, chain.find, action) : { guards: [], code: "", masked: "" } };
     byAction.set(action, m);
   }
   return m;
@@ -848,7 +850,7 @@ function filtersOf(rf: RbFile, stmts: Stmt[], prefix: string[], find: Find): SFi
     const v = p ? str(p.val) : null;
     const t = text(rf, s.block.start + 2, innerEnd(rf, s.block));
     let kind = bodyKind(t, null);
-    for (const g of helperCalls(t.masked, find, "").guards) {
+    for (const g of helperCalls(t, find, "").guards) {
       if (!g.weak && STRENGTH[g.kind] > STRENGTH[kind]) kind = g.kind;
       else if (kind === "clear") kind = "maybe";
     }
@@ -903,7 +905,7 @@ function walkSinatra(ctx: Ctx, rf: RbFile, from: number, to: number, prefix: str
         if (m === "none") continue;
         guards.push({ kind: f.kind, weak: f.weak || m === "partial" || f.kind === "maybe" });
       }
-      const hc = helperCalls(body.masked, find, "");
+      const hc = helperCalls(body, find, "");
       guards.push(...hc.guards);
       emit(ctx, at, method, segs, { ...body, extraCode: hc.code, extraMasked: hc.masked, guards, bodyKnown: true, rateYes: false, authz: false });
       continue;

@@ -28,7 +28,7 @@ const guard = (r: RbMapResult, method: string, path: string) => route(r, method,
 
 /** every verb statement in a routes file or a Sinatra file is a found route or a coverage entry (at its line, or the
  *  file is listed whole). */
-function accounted(files: Record<string, string>, r: RbMapResult): void {
+function accounted(files: Record<string, string>, r: RbMapResult, opts: { allowWalkCut?: boolean } = {}): void {
   for (const [path, text] of Object.entries(files)) {
     if (!/\.rb$|config\.ru$/.test(path) || !(/config\/routes/.test(path) || /sinatra/i.test(text))) continue;
     const whole = r.uncovered.some((u) => u.file === path && u.line === 1);
@@ -36,8 +36,8 @@ function accounted(files: Record<string, string>, r: RbMapResult): void {
       if (!/^\s*(?:get|post|put|patch|delete)\s+["':]/.test(l)) return;
       const line = i + 1;
       const ok = whole || r.found.some((f) => f.file === path && f.line === line) || r.uncovered.some((u) => u.file === path && u.line === line)
-        // a statement inside a concern or a cut walk is listed at its use / walk site
-        || r.uncovered.some((u) => u.file === path && u.reason === "mount_unresolved");
+        // opt-in: a statement inside a concern or a cut walk is listed at its use / walk site
+        || (!!opts.allowWalkCut && r.uncovered.some((u) => u.file === path && u.reason === "mount_unresolved"));
       assert.ok(ok, `${path}:${line} found or covered`);
     });
   }
@@ -139,6 +139,14 @@ test("XW-RUBY 6: a guard call under a modifier is maybe; inline lambdas still co
   assert.equal(guard(l, "GET", "orders/:id"), "session");
   const lc = run({ ...GEM, ...routes("resources :orders, only: [:show]"), ...AC("  before_action -> { authenticate_user! if request.format.html? }"), "app/controllers/orders_controller.rb": SHOW });
   assert.equal(guard(lc, "GET", "orders/:id"), "unknown");
+  // the block form: a guard nested in `if` is not certain either
+  const blk = run({ ...GEM, ...routes("resources :orders, only: [:show]"), ...AC(),
+    "app/controllers/orders_controller.rb": `class OrdersController < ApplicationController\n  def show\n    if request.format.html?\n      authenticate_user!\n    end\n    render json: Order.find(params[:id])\n  end\nend\n` });
+  assert.equal(guard(blk, "GET", "orders/:id"), "unknown");
+  const hb = run({ ...GEM, ...routes("resources :orders, only: [:show]"), ...AC("  before_action :gate\n  def gate\n    unless request.format.json?\n      require_admin!\n    end\n  end"), "app/controllers/orders_controller.rb": SHOW });
+  assert.equal(guard(hb, "GET", "orders/:id"), "unknown");
+  const sf = run({ ...SGEM, "app.rb": 'require "sinatra"\nbefore do\n  if request.path.start_with?("/admin")\n    authenticate!\n  end\nend\nget "/public" do\n  1\nend\n' });
+  assert.equal(guard(sf, "GET", "public"), "unknown");
   const one = run({ ...GEM, ...routes("resources :orders, only: [:show]"), ...AC(),
     "app/controllers/orders_controller.rb": `class OrdersController < ApplicationController\n  def show; authenticate_user!; render json: Order.find(params[:id]); end\nend\n` });
   assert.equal(guard(one, "GET", "orders/:id"), "session");
