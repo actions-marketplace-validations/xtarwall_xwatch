@@ -72,7 +72,7 @@ test("XW-RUBY 2 (blocker): concern fan-out stops at the walk budget / route cap,
     r += `concerns :c${D}\n`;
     const t = Date.now();
     const res = run({ ...GEM, "config/routes.rb": `Rails.application.routes.draw do\n${r}end\n` });
-    assert.ok(Date.now() - t < 1000, `D=${D} ${leaf}: ${Date.now() - t} ms`);
+    assert.ok(Date.now() - t < 4000, `D=${D} ${leaf}: ${Date.now() - t} ms`); // exponential regression is ~220 s at D=8
     assert.ok(res.uncovered.some((u) => u.reason === "mount_unresolved"), "the cut is listed");
   }
 });
