@@ -290,9 +290,30 @@ test("dotnet mapper: app-wide guards, [AllowAnonymous] precedence, middleware, u
     [{ path: "E.cs", text: `static class E { public static RouteGroupBuilder MapThings(this RouteGroupBuilder g) { g.MapPost("/t", (int x) => x); return g; } }` }]);
   assert.equal(two.summary.routes.length, 0);
   assert.deepEqual(two.coverage.map((c) => `${c.file}:${c.reason}`), ["E.cs:mount_unresolved"]);
+  // a fallback policy built earlier (or with roles / claims) still refuses anonymous calls
+  const fb2 = map(base + `var policy = new AuthorizationPolicyBuilder().RequireClaim("scp", "api").Build();\nbuilder.Services.AddAuthorization(o => o.FallbackPolicy = policy);\nvar app = builder.Build();\napp.MapPost("/a", (int x) => x);\n`);
+  assert.equal(guardOf(fb2, "/a"), "session");
+  // a custom sign-in convention written as a statement on the group keeps its routes out of "none"
+  const cv = map(base + `var app = builder.Build();\nvar api = app.MapGroup("/api");\napi.RequireApiKey();\napi.MapPost("/a", (int x) => x);\n`);
+  assert.equal(guardOf(cv, "/api/a"), "unknown");
+  // a constant-time compare without an HMAC is not a webhook signature; an owner read through a helper is never "no"
+  const ft = map(base + `var app = builder.Build();\napp.MapPost("/k/{id}", (int id, HttpRequest r, AppDb db) => { if (!CryptographicOperations.FixedTimeEquals(a, b)) return Results.Unauthorized(); return db.Orders.Find(id); });\napp.MapGet("/o/{id}", (int id, AppDb db) => db.Orders.FirstOrDefault(o => o.Id == id && o.Owner == _currentUser.Id));\n`);
+  assert.notEqual(guardOf(ft, "/k/:id"), "signature");
+  { const [h] = [...ft.handles].find(([, t]) => t.path === "/o/:id")!; assert.equal(ft.summary.routes.find((x) => x.h === h)!.ownerCheck, "unknown"); }
   // AutoMapper's mapper.Map<T>(x) is not a route; Map("/x", h) answers any method
   const am = map(base + `var app = builder.Build();\nvar dto = mapper.Map<OrderDto>(order);\nvar y = mapper.Map(order, dto);\napp.Map("/any", () => 1);\n`);
   assert.deepEqual(am.coverage.map((c) => c.reason), ["any_method"]);
+});
+
+test("dotnet mapper: a wide repo (1,500 handler files, method-group endpoints) stays fast", { timeout: 30_000 }, () => {
+  const n = 1500;
+  const files = [{ path: "App.csproj", text: `<Project Sdk="Microsoft.NET.Sdk.Web"></Project>` },
+    { path: "Program.cs", text: `var app = WebApplication.CreateBuilder(args).Build();\nvar api = app.MapGroup("/api");\napi.RequireAuthorization();\n` + Array.from({ length: n }, (_, i) => `api.MapGet("/r${i}/{id}", H${i}.Get${i});`).join("\n") + "\n" },
+    ...Array.from({ length: n }, (_, i) => ({ path: `H/H${i}.cs`, text: `static class H${i} {\n  public static async Task<IResult> Get${i}(int id, AppDb db) { var x = await db.Items.FindAsync(id); return Results.Ok(x); }\n}\n` }))];
+  const t0 = Date.now();
+  const r = mapFiles(files);
+  assert.ok(Date.now() - t0 < 10_000, `took ${Date.now() - t0} ms`);
+  assert.equal(r.stats.summarised + r.stats.notUnderstood, n);
 });
 
 test("JS apps and plain C# projects are unchanged by the .NET pack", () => {

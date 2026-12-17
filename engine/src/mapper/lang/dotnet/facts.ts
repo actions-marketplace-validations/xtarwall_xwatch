@@ -48,7 +48,9 @@ export interface NetSignals {
   supabaseData: boolean;
 }
 
-const SIG = /\bEventUtility\s*\.\s*(ConstructEvent|ValidateSignature)\w*\s*\(|\bFixedTimeEquals\s*\(|\bVerify(Signature|Webhook\w*|Header)\s*\(|\bValidateSignature\s*\(|\bWebhook\s*\.\s*Verify\s*\(|\bRequestValidator\s*\(\s*[\w.]+\s*\)\s*\.\s*Validate\s*\(/;
+const SIG = /\bEventUtility\s*\.\s*(ConstructEvent|ValidateSignature)\w*\s*\(|\bVerify(Signature|Webhook\w*|Header)\s*\(|\bValidateSignature\s*\(|\bWebhook\s*\.\s*Verify\s*\(|\bRequestValidator\s*\(\s*[\w.]+\s*\)\s*\.\s*Validate\s*\(/;
+/** a constant-time compare is a signature check only next to an HMAC (alone it is usually an API-key compare). */
+const HMAC = /\bHMACSHA\d+\b|\bComputeHash\s*\(|\bHashData\s*\(/;
 const ADMIN_NAMED = /\b(RequireAdmin|AdminOnly|AdminRequired|RequiresAdmin|AdminFilter|IsAdminFilter)\b/;
 const APIKEY_NAMED = /\b\w*(ApiKey|APIKey)\w*(Filter|Attribute|Auth\w*|Required|Guard)\b|\[\s*(?:[\w.]+\s*,\s*)*(ApiKey|RequireApiKey)\b/;
 const ALLOW_ANON = /\[\s*(?:[\w.]+(?:\([^\]]*\))?\s*,\s*)*AllowAnonymous\b|\.\s*AllowAnonymous\s*\(/;
@@ -63,7 +65,7 @@ const ADMIN_STR = /admin|owner|superuser|superadmin|staff/i;
 const SESSION_ATTR = /\bIdentity\s*\??\s*\.\s*IsAuthenticated\b/;
 
 const OWNER_KEY = "(?:UserId|OwnerId|AuthorId|CreatedBy(?:Id)?|AccountId|TenantId|OrgId|OrganizationId|WorkspaceId|CustomerId|MemberId)";
-const OWNER_MENTION = /\b(UserId|OwnerId|AuthorId|CreatedBy|CreatedById|AccountId|TenantId|OrgId|OrganizationId|WorkspaceId)\b|\bUser\s*\.\s*(FindFirst\w*|Identity|Claims|GetUserId)\b|\bHttpContext\s*\.\s*User\b|\bClaimTypes\b|\bGetUserId\w*\s*\(/;
+const OWNER_MENTION = /\b(UserId|OwnerId|AuthorId|CreatedBy|CreatedById|AccountId|TenantId|OrgId|OrganizationId|WorkspaceId)\b|\bUser\s*\.\s*(FindFirst\w*|Identity|Claims|GetUserId)\b|\bHttpContext\s*\.\s*User\b|\bClaimTypes\b|\bGetUserId\w*\s*\(|(?<![.\w])User\s*[,)]|\b\w*[Cc]urrentUser\w*\b/;
 const DB_BY_ID = /\.\s*(Find|FindAsync|FirstOrDefault|FirstOrDefaultAsync|SingleOrDefault|SingleOrDefaultAsync|First|FirstAsync|Single|SingleAsync|Where|Remove|ExecuteDelete|ExecuteDeleteAsync|ExecuteUpdate|ExecuteUpdateAsync)\s*\(|\b(Query|QueryAsync|QueryFirst\w*|QuerySingle\w*|Execute|ExecuteAsync|ExecuteScalar\w*|FromSql\w*|ExecuteSql\w*)\s*[<(]/;
 
 const MONEY = /\bStripe\b|\bPaymentIntent\w*|\b(Charge|Refund|Subscription|Invoice|Payout|Transfer)Service\b|\b(Charge|Refund|PaymentIntent)CreateOptions\b|\bCheckout\b|\bPaddle\b/;
@@ -109,7 +111,7 @@ export function netHandlerFacts(h: NetHandler, sig: NetSignals): HandlerFacts {
   const attrMasked = anon ? "" : h.wrapMasked + "\n" + attrsOf(h.masked);
 
   let guard: AuthKind = "unknown";
-  if (SIG.test(h.masked)) guard = "signature";
+  if (SIG.test(h.masked) || (/\bFixedTimeEquals\s*\(/.test(h.masked) && HMAC.test(h.masked))) guard = "signature";
   else if (ADMIN_NAMED.test(attrMasked) || adminAttr(attrMasked, attrCode, h.adminPolicies)
     || inCheck(h.masked, h.code, (m, c) => (ADMIN_ATTR.test(m) && (ADMIN_STR.test(c) || /\bIsAdmin\b/.test(m))))) guard = "admin";
   else if (APIKEY_NAMED.test(attrMasked) || inCheck(h.masked, h.code, (m, c) => /(["'])x-api-key\1/i.test(c) || /\bapi_?key\b/i.test(m))) guard = "api_key";

@@ -48,6 +48,8 @@ const FRAMEWORK_OWNED = /^Map(Hub|HealthChecks|GrpcService|RazorPages|IdentityAp
 const MAP_CALL = /\.\s*(Map(?:Get|Post|Put|Patch|Delete|Methods|Fallback|Hub|HealthChecks|GrpcService|RazorPages|IdentityApi|OpenApi|Swagger\w*|StaticAssets|BlazorHub|RazorComponents)?)\s*(<[^<>()]{0,200}>)?\s*\(/g;
 const ROOT_CALL = /^(Build|Create|CreateBuilder|CreateSlimBuilder|CreateEmptyBuilder)$/;
 const CONVENTION = /^(RequireAuthorization|AllowAnonymous|RequireRateLimiting|DisableRateLimiting|AddEndpointFilter\w*|RequireHost|RequireCors|WithMetadata)$/;
+/** a convention method whose name says it may check sign-in (`api.RequireApiKey()`): kept in the wrap. */
+const AUTHISH_NAME = /auth|login|token|jwt|api_?key|permission|role|guard|protect|admin|secure|policy|user|claim|session|signature/i;
 const ENDPOINT_TYPES = /^(IEndpointRouteBuilder|WebApplication|RouteGroupBuilder|IApplicationBuilder)$/;
 
 const text = (f: CsFile, a: number, b: number): Wrap => ({ code: f.src.code.slice(a, b), masked: f.src.masked.slice(a, b) });
@@ -117,6 +119,10 @@ class Repo {
   files: CsFile[];
   classes = new Map<string, ClassInfo[]>();
   budget = RESOLVE_BUDGET;
+  private calls: Map<string, { f: CsFile; at: number; open: number }[]> | null = null;
+  private methodMemo = new Map<string, Wrap | null>();
+  private convMemo = new Map<string, Wrap>();
+  private sitesMemo = new Map<string, { f: CsFile; dot: number | null; arg: { start: number; end: number } | null }[] | null>();
   constructor(files: CsFile[]) {
     this.files = files;
     for (const f of files) {
@@ -134,16 +140,39 @@ class Repo {
     }
   }
 
+  /** Every `name(` / `name<T>(` in the repo, indexed once (one pass per file), so lookups never rescan the repo. */
+  occurrences(name: string): { f: CsFile; at: number; open: number }[] {
+    if (!this.calls) {
+      this.calls = new Map();
+      let total = 0;
+      for (const f of this.files) {
+        for (const x of f.src.masked.matchAll(/\b([A-Za-z_]\w*)\s*(<[^<>()]{0,200}>)?\s*\(/g)) {
+          if (++total > 2_000_000) break;
+          const list = this.calls.get(x[1]) ?? [];
+          list.push({ f, at: x.index!, open: x.index! + x[0].length - 1 });
+          this.calls.set(x[1], list);
+        }
+      }
+    }
+    return this.calls.get(name) ?? [];
+  }
+
   /** The declaration of a method named `name` (attributes + signature + body), when exactly one exists. */
   findMethod(name: string): Wrap | null {
+    if (this.methodMemo.has(name)) return this.methodMemo.get(name)!;
+    const got = this.findMethodOnce(name);
+    this.methodMemo.set(name, got);
+    return got;
+  }
+  private findMethodOnce(name: string): Wrap | null {
     const hits: Wrap[] = [];
-    const re = new RegExp(`\\b${name}\\s*(<[^<>()]{0,200}>)?\\s*\\(`, "g");
-    for (const f of this.files) {
-      const m = f.src.masked;
-      for (const x of m.matchAll(re)) {
-        const before = skipWsBack(m, x.index!);
+    {
+      for (const x of this.occurrences(name)) {
+        const f = x.f;
+        const m = f.src.masked;
+        const before = skipWsBack(m, x.at);
         if (!/[\w>\]?]/.test(m[before - 1] ?? "") || /\b(new|return|await|throw|is|as|in|nameof|typeof)$/.test(m.slice(Math.max(0, before - 8), before))) continue;
-        const open = x.index! + x[0].length - 1;
+        const open = x.open;
         const close = f.pair[open];
         if (close < 0) continue;
         const after = skipWs(m, close + 1);
@@ -211,20 +240,25 @@ class Repo {
       const mn = /(\w+)\s*(<[^<>]{0,200}>)?\s*$/.exec(m.slice(Math.max(0, open - 300), open));
       if (!mn) return { ok: false, reason: "mount_unresolved" };
       const index = p[1] ? (p[1].match(/,/g) ?? []).length : 0;
-      const sites: { f: CsFile; dot: number | null; arg: { start: number; end: number } | null }[] = [];
-      const call = new RegExp(`(\\.\\s*)?\\b${mn[1]}\\s*(<[^<>()]{0,200}>)?\\s*\\(`, "g");
-      for (const g of this.files) {
-        for (const c of g.src.masked.matchAll(call)) {
-          const o = c.index! + c[0].length - 1;
-          if (g === f && o === open) continue; // the declaration itself
-          const args = splitTop(g.src.masked, g.pair, o);
+      const key = `${f.path}\0${open}\0${mn[1]}\0${p[2] ? "this" : index}`;
+      let sites = this.sitesMemo.get(key);
+      if (sites === undefined) {
+        const found: { f: CsFile; dot: number | null; arg: { start: number; end: number } | null }[] = [];
+        for (const c of this.occurrences(mn[1])) {
+          const g = c.f;
+          if (g === f && c.open === open) continue; // the declaration itself
+          const args = splitTop(g.src.masked, g.pair, c.open);
           if (!args) continue;
-          if (p[2]) { if (!c[1]) continue; sites.push({ f: g, dot: c.index!, arg: null }); }
-          else { const a = args[index]; if (c[1] || !a) continue; sites.push({ f: g, dot: null, arg: a }); }
-          if (sites.length > 1) return { ok: false, reason: "mount_unresolved" };
+          const db = skipWsBack(g.src.masked, c.at);
+          const dotted = g.src.masked[db - 1] === ".";
+          if (p[2]) { if (!dotted) continue; found.push({ f: g, dot: db - 1, arg: null }); }
+          else { const a = args[index]; if (dotted || !a) continue; found.push({ f: g, dot: null, arg: a }); }
+          if (found.length > 1) break;
         }
+        sites = found.length === 1 ? found : null;
+        this.sitesMemo.set(key, sites);
       }
-      if (sites.length !== 1) return { ok: false, reason: "mount_unresolved" };
+      if (!sites) return { ok: false, reason: "mount_unresolved" };
       const s = sites[0];
       const base = s.dot !== null ? this.resolveEnd(s.f, s.dot, depth + 1) : this.resolveEnd(s.f, skipWsBack(s.f.src.masked, s.arg!.end), depth + 1);
       return base.ok ? { ...base, wrap: addWrap(base.wrap, this.conventions(f, name)) } : base;
@@ -241,12 +275,17 @@ class Repo {
 
   /** Convention statements on a group variable: `api.RequireAuthorization();` */
   conventions(f: CsFile, name: string): Wrap {
+    const key = `${f.path}\0${name}`;
+    const hit = this.convMemo.get(key);
+    if (hit) return hit;
     let w = EMPTY;
     for (const c of f.src.masked.matchAll(new RegExp(`\\b${name}\\s*\\.\\s*(\\w+)\\s*(<[^<>()]{0,200}>)?\\s*\\(`, "g"))) {
-      if (!CONVENTION.test(c[1])) continue;
+      // pipeline setup on the app (UseAuthentication, AddX, MapX, Run) is not an endpoint convention
+      if (!CONVENTION.test(c[1]) && (/^(Map|Use|Add|Run|Build)/.test(c[1]) || !AUTHISH_NAME.test(c[1]))) continue;
       const o = c.index! + c[0].length - 1;
       if (f.pair[o] > o) w = addWrap(w, text(f, c.index!, f.pair[o] + 1));
     }
+    this.convMemo.set(key, w);
     return w;
   }
 
@@ -330,7 +369,9 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
       if (cls && cls.length === 1) weak += "\n" + cls[0].file.src.masked.slice(cls[0].open, cls[0].close);
     }
   }
-  const fallbackGuard = /\b(FallbackPolicy\s*=|SetFallbackPolicy\s*\()[^;]{0,800}?(RequireAuthenticatedUser\s*\(|DefaultPolicy\b)/.test(allCode);
+  // any fallback policy (built in place, built earlier, roles, claims, requirements) refuses an anonymous call to an
+  // endpoint with no authorization metadata; only `= null` turns it off
+  const fallbackGuard = /\b(FallbackPolicy\s*=(?![=>])|SetFallbackPolicy\s*\()\s*(?!null\b)\S/.test(allCode);
   const controllersGuard = fallbackGuard || /\bMapControllers\s*\(\s*\)\s*\.\s*RequireAuthorization\s*\(|\bFilters\s*\.\s*Add\s*\(\s*new\s+AuthorizeFilter\s*\(|\bFilters\s*\.\s*Add\s*<\s*AuthorizeFilter\s*>/.test(allCode);
   const globalRate = cs.some((f) => NET_GLOBAL_RATE.test(f.src.masked));
   const rateLimitAnywhere = globalRate || [...man.packages].some((n) => NET_RATE_PKGS.test(n)) || cs.some((f) => NET_RATE_ANYWHERE.test(f.src.masked));
