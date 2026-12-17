@@ -127,11 +127,13 @@ class Parser {
     if (depth > MAX_DEPTH) throw new DepthExceeded("depth");
     const m = new Map<string, Value>();
     for (;;) {
+      this.budget.spend();
       this.skipNl();
+      const at = this.i;
       const t = this.peek();
       if (!t) { if (depth > 0) throw new HclUnreadable("eof"); break; }
       if (this.isP(t, "}")) { if (depth === 0) throw new HclUnreadable("brace"); this.next(); break; }
-      if (t.t !== "id" && t.t !== "str") { this.skipLine(); continue; }
+      if (t.t !== "id" && t.t !== "str") { this.skipLine(); if (this.i === at) this.next(); continue; } // always move on
       this.next();
       if (this.isP(this.peek(), "=")) {
         this.next();
@@ -141,7 +143,7 @@ class Parser {
       // a block: labels, then "{"
       const labels: string[] = [];
       while (this.peek() && (this.peek()!.t === "str" || this.peek()!.t === "id")) labels.push(this.next()!.v);
-      if (!this.isP(this.peek(), "{")) { this.skipLine(); continue; }
+      if (!this.isP(this.peek(), "{")) { this.skipLine(); if (this.i === at) this.next(); continue; }
       this.next();
       const b = this.body(depth + 1, t.line);
       if (b.k === "obj" && labels.length) b.entries.set("__labels", { k: "list", items: labels.map((v) => ({ k: "str", v, line: t.line })), line: t.line });
@@ -198,7 +200,12 @@ class Parser {
       this.next();
       return this.rest(t);
     }
-    if (v === null) { this.next(); return this.rest(t); }
+    if (v === null) {
+      // an opening bracket is left for rest() to count; a close / end of line means an empty value
+      if (t.t === "nl" || (t.t === "p" && (CLOSE.has(t.v) || t.v === ","))) return { k: "unknown", ref: "", line: t.line };
+      if (!(t.t === "p" && OPEN.has(t.v))) this.next();
+      return this.rest(t);
+    }
     if (!this.atEnd()) return this.rest(t); // an operator follows: the whole thing is an expression
     return v;
   }

@@ -21,7 +21,8 @@ const plain = (v: Value | undefined) => (isIntrinsic(v) ? undefined : v);
 export function checkCfn(root: Value, ctx: Ctx, text: string | null): void {
   const res = get(root, "Resources");
   if (!res || res.k !== "obj") return;
-  const lineFor = (id: string, r: Value) => (text === null ? r.line : jsonLineOf(text, `"${id}"`).line);
+  let cursor = 0; // resources come in file order: search onward, so lines cost one pass per file
+  const lineFor = (id: string, r: Value) => { if (text === null) return r.line; const h = jsonLineOf(text, `"${id}"`, cursor); cursor = h.at + 1; return h.line; };
   const entries: { id: string; type: string; p: Value | undefined; line: number }[] = [];
   for (const [id, r] of res.entries) {
     ctx.budget.spend();

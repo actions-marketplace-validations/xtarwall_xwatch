@@ -139,7 +139,7 @@ same with or without these files.
 ARM JSON, Bicep, Kubernetes manifests and Helm `values.yaml`. Folders named `test`, `tests`, `fixtures`, `testdata`,
 `node_modules`, `vendor`, `.terraform` and `.github` are skipped.
 
-**What is found** (tested on AWS, Google Cloud and Azure resources where each one applies):
+**What is found.** Each kind below has a planted fixture and a safe twin in the tests for every format it applies to (Terraform on AWS, Google Cloud and Azure; CloudFormation; CDK output; ARM; Bicep; Kubernetes; Helm values). Some resource types in the examples are checked by the same code but not yet planted in a fixture of their own: EFS, Redshift and ElastiCache encryption, `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule`, Cloud Functions, App Service settings, classic Front Door and CloudFormation API Gateway stages.
 
 | Finding | Examples of what triggers it |
 |---|---|
@@ -155,6 +155,8 @@ ARM JSON, Bicep, Kubernetes manifests and Helm `values.yaml`. Folders named `tes
 `[detected]`, SARIF writes them at the `note` level with the message "Detected, not proven" (never warning or error),
 and they never change `scan`'s exit code. `xwatch scan --only-proven` leaves them out of SARIF. In CI the terminal
 prints counts per finding and the fix (no file names); file and line are in `--sarif`, `--json` and `xwatch check`.
+The GitHub Action runs XWatch from source with no install, so there the YAML formats (CloudFormation YAML,
+Kubernetes, Helm values) are listed as not understood; Terraform, Bicep, ARM and JSON templates are read.
 
 **Listed as not understood, never guessed:** Helm `templates/` (not rendered), Pulumi programs (`Pulumi.yaml` is noted;
 the program code is read by the language packs, not as infrastructure), Terraform JSON (`.tf.json`), module calls

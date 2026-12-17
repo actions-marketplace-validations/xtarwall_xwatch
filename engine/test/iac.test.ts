@@ -6,7 +6,7 @@
  */
 import { test, after, before } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -205,5 +205,40 @@ for (const [name, text] of Object.entries(HOSTILE)) {
     const ms = performance.now() - t0;
     assert.ok(ms < 3000, `${name} took ${ms.toFixed(0)} ms`);
     assert.ok(Array.isArray(r.notUnderstood));
+  });
+}
+
+// ---- everyday constructs the readers do not evaluate must never stop them (run in a child: a hang fails, not freezes) ----
+test("Terraform / Bicep: for expressions, parentheses and stray brackets are skipped, and parsing continues", () => {
+  const HERE2 = dirname(fileURLToPath(import.meta.url));
+  const code = `
+    const { scanIacFiles, loadYamlLib } = await import(${JSON.stringify(join(HERE2, "..", "src", "iac", "index.ts"))});
+    await loadYamlLib();
+    const cases = {
+      "a/for-list.tf": 'resource "aws_s3_bucket" "b" {\\n  x = [for s in var.l : s]\\n  acl = "public-read"\\n}\\n',
+      "b/for-obj.tf": 'resource "aws_s3_bucket" "b" {\\n  for_each = { for k, v in var.m : k => v }\\n  acl = "public-read"\\n}\\n',
+      "c/paren.tf": 'resource "aws_s3_bucket" "b" {\\n  count = (var.n)\\n  acl = "public-read"\\n}\\n',
+      "d/stray.tf": ']\\n)\\nresource "aws_s3_bucket" "b" {\\n  ]\\n  )\\n  acl = "public-read"\\n}\\n',
+      "e/for.bicep": "resource sa 'Microsoft.Storage/storageAccounts@2023-01-01' = {\\n  name: 'x'\\n  properties: {\\n    ips: [for ip in ips: { value: ip }]\\n    n: (1 + 2)\\n    allowBlobPublicAccess: true\\n  }\\n}\\n",
+    };
+    const out = {};
+    for (const [p, text] of Object.entries(cases)) out[p] = scanIacFiles([{ path: p, text }]).findings.map((f) => f.rule);
+    process.stdout.write(JSON.stringify(out));
+  `;
+  const r = spawnSync(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", "--input-type=module", "-e", code], { encoding: "utf8", timeout: 20_000 });
+  assert.equal(r.signal, null, "a reader hung");
+  assert.equal(r.status, 0, r.stderr);
+  const got = JSON.parse(r.stdout);
+  for (const p of ["a/for-list.tf", "b/for-obj.tf", "c/paren.tf", "d/stray.tf", "e/for.bicep"]) assert.deepEqual(got[p], ["XW-IAC-PUBLIC-STORAGE"], p);
+});
+
+for (const [name, text] of Object.entries({
+  "wide.template.json": '{"AWSTemplateFormatVersion":"x","Resources":{' + Array.from({ length: 20_000 }, (_, i) => `"R${i}":{"Type":"AWS::SNS::Topic"}`).join(",\n") + "}}",
+  "wide-arm.json": '{"$schema":"deploymentTemplate.json","resources":[' + Array.from({ length: 20_000 }, () => '{"type":"Microsoft.X/y","name":"n"}').join(",\n") + "]}",
+})) {
+  test(`hostile input stays bounded: ${name}`, () => {
+    const t0 = performance.now();
+    scanIacFiles([{ path: `h/${name}`, text }]);
+    assert.ok(performance.now() - t0 < 3000);
   });
 }

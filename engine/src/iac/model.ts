@@ -241,10 +241,17 @@ export function fromJson(x: unknown, budget: Budget, depth = 0, line = 1): Value
 
 /** Best-effort line numbers for JSON: the line of the first `"key"` occurrence at or after `from` (a plain indexOf,
  *  no RegExp from file text). */
+let nlText: string | null = null;
+let nlAt: number[] = [];
 export function jsonLineOf(text: string, needle: string, from = 0): { line: number; at: number } {
-  const at = text.indexOf(needle, from);
+  let at = text.indexOf(needle, from);
+  if (at < 0 && from > 0) at = text.indexOf(needle);
   if (at < 0) return { line: 1, at: from };
-  let line = 1;
-  for (let i = 0; i < at; i++) if (text.charCodeAt(i) === 10) line++;
-  return { line, at };
+  if (nlText !== text) { // one pass per file, then a binary search per lookup
+    nlText = text; nlAt = [];
+    for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) nlAt.push(i);
+  }
+  let lo = 0, hi = nlAt.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (nlAt[m]! < at) lo = m + 1; else hi = m; }
+  return { line: lo + 1, at };
 }

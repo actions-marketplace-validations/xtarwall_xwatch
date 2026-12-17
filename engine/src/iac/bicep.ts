@@ -74,6 +74,7 @@ class Parser {
 
   file() {
     for (;;) {
+      this.budget.spend();
       this.skipNl();
       const t = this.peek();
       if (!t) break;
@@ -142,7 +143,11 @@ class Parser {
     else if (t.t === "id" && t.v === "null") { this.next(); v = { k: "null", line: t.line }; }
     else if (this.isP(t, "{")) v = this.object(depth + 1, type);
     else if (this.isP(t, "[") && this.peek(1)?.v !== "for") v = this.array(depth + 1, type);
-    if (v === null) { this.next(); return this.rest(t); }
+    if (v === null) {
+      if (t.t === "nl" || (t.t === "p" && (CLOSE.has(t.v) || t.v === ","))) return { k: "unknown", ref: "", line: t.line };
+      if (!(t.t === "p" && OPEN.has(t.v))) this.next();
+      return this.rest(t);
+    }
     if (!this.atEnd()) return this.rest(t);
     return v;
   }
@@ -156,7 +161,9 @@ class Parser {
       if (!t) throw new BicepUnreadable("eof");
       if (this.isP(t, "]")) { this.next(); break; }
       if (this.isP(t, ",")) { this.next(); continue; }
+      const at = this.i;
       items.push(this.value(depth + 1, type));
+      if (this.i === at) throw new BicepUnreadable("array"); // no progress: a stray close bracket
     }
     return { k: "list", items, line: open.line };
   }
