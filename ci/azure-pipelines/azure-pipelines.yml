@@ -12,7 +12,7 @@ variables:
   XWATCH_IMAGE: ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
 steps:
   - checkout: self
-    fetchDepth: 0
+    fetchDepth: "0"
   - script: |
       set -uo pipefail
       out="$(Agent.TempDirectory)/xwatch"; mkdir -p "$out"
