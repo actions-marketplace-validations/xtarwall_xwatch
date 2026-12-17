@@ -87,10 +87,11 @@ test("annotation, owner-finder and auth-word readers are linear on hostile handl
   const body = (s: string) => [POM, PERMIT, ctrl(`  @GetMapping("/h") public String h() { ${s} return "x"; }`)];
   timed("@Secured( a*20k (", () => mapJvm(body(`int y = 1; /* */ String z = "@Secured(" ; Object q = ${"a".repeat(20_000)}(;`)));
   timed(".x ByUser*3333", () => mapJvm(body(`.x${"ByUser".repeat(3333)};`)));
-  timed(".x ByUser*80000 (512 KB)", () => mapJvm(body(`.x${"ByUser".repeat(80_000)};`)), 3000);
+  timed(".x ByUser*80000 (480 KB)", () => mapJvm(body(`.x${"ByUser".repeat(80_000)};`)));
   timed(".findByUserId( a*20k", () => mapJvm(body(`repo.findByUserId(${"a".repeat(20_000)};`)));
-  timed("auth*100k", () => mapJvm(body(`${"auth".repeat(100_000)} = 1;`)), 2000);
-  timed("Webhook( on one line", () => mapJvm(body(`${"Webhook(".repeat(20_000)};`)), 2000);
+  timed("auth*5000", () => mapJvm(body(`${"auth".repeat(5_000)} = 1;`)));
+  timed("auth*100k", () => mapJvm(body(`${"auth".repeat(100_000)} = 1;`)));
+  timed("Webhook( on one line", () => mapJvm(body(`${"Webhook(".repeat(20_000)};`)));
   const ann = [POM, PERMIT, { path: "src/main/java/x/C.java", text: `package x;\n@RestController\npublic class C {\n  @Secured(${"a".repeat(20_000)}(\n  @GetMapping("/h") public String h() { return "x"; }\n}\n` }];
   timed("@Secured( unclosed", () => mapJvm(ann));
 });
@@ -203,6 +204,13 @@ test("ktor: unknown lambdas, route(path, HttpMethod.X) { handle } and method(...
   assert.ok(keys.includes("GET /x") && keys.includes("POST /y"), keys.join(","));
   assert.ok(r.uncovered.some((c) => c.reason === "mount_unresolved" && c.method === "GET"), "withRole { get } is listed");
   assert.ok(!keys.includes("GET /admin/stats"), "never emitted under a prefix we cannot vouch for");
+});
+
+test("ktor accounting: functions named get/delete/put/handle and property getters are never listed as routes", () => {
+  const svc = { path: "src/main/kotlin/x/Svc.kt", text: `package x\nclass Svc : Route {\n  fun delete(id: Long) { repo.remove(id) }\n  fun handle(event: Event) { log(event) }\n  override fun put(k: String, v: String) { map[k] = v }\n  val size: Int get() { return 1 }\n}\n` };
+  const r = mapJvm([KTOR_GRADLE, kt(`    get("/ok") { call.respondText("x") }`), svc]);
+  assert.deepEqual(r.uncovered.filter((c) => c.file === svc.path), []);
+  assert.equal(r.found.length, 1);
 });
 
 test("spring: nested controllers, unannotated base classes and unbalanced files are routes or coverage (items 11-13)", () => {

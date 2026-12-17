@@ -478,11 +478,14 @@ function mapJvmUnsafe(files: RepoFile[]): JvmMapResult {
   for (const jf of list) {
     const m = jf.src.masked;
     if (lay.spring) for (const a of m.matchAll(MAP_ANNO)) if (!consumed.has(`${jf.path}:${a.index}`)) cover(jf.path, lineAt(jf.src, a.index!), "mount_unresolved");
-    if (!lay.ktor || !jf.kotlin) continue;
+    // Ktor: only files that build routes; a function named get/delete/handle, or a property getter, is not a verb
+    if (!lay.ktor || !jf.kotlin || !/\brouting\b|\bRoute\b|(?<![\w.])route\s*\(/.test(m)) continue;
     for (const v of m.matchAll(KTOR_SITE)) {
       const at = v.index!;
       if (consumed.has(`${jf.path}:${at}`)) continue;
+      if (/\bfun\s+(<[^>\n]{0,40}>\s*)?([\w.]{1,80}\.)?$/.test(m.slice(Math.max(0, at - 60), at))) continue;
       let k = skipWs(m, at + v[0].length, m.length);
+      if ((v[1] === "get" || v[1] === "set") && /^\(\s*\)/.test(m.slice(k, k + 20))) continue;
       if (m[k] === "<") { const gt = m.indexOf(">", k); if (gt < 0 || gt - k > 200) continue; k = skipWs(m, gt + 1, m.length); }
       if (m[k] === "(") { const c = jvmClose(jf.src, k); if (c < 0) { cover(jf.path, lineAt(jf.src, at), "mount_unresolved", KTOR_VERBS[v[1]]); continue; } k = skipWs(m, c, m.length); }
       if (m[k] !== "{") continue;
