@@ -161,6 +161,8 @@ export function mapGo(files: RepoFile[]): GoMapResult {
   const callSites: { callee: string; arg: number; node: number; pos: number; file: string }[] = [];
   interface RouteRec { node: number; gf: GoFile; pos: number; verb: string; methodArg: Span | null; path: Span | null; handlers: Span[]; mwArgs: Span[]; inline: Pieces }
   const routes: RouteRec[] = [];
+  /** registrations the finders consumed (file:offset of the verb): the sweep lists every other one as not understood. */
+  const consumed = new Set<string>();
   const found: FoundRoute[] = [];
   const uncovered: CoverageEntry[] = [];
   const cover = (file: string, line: number, reason: CoverageReason, method?: string) => uncovered.push(method ? { file, line, reason, method } : { file, line, reason });
@@ -292,6 +294,7 @@ export function mapGo(files: RepoFile[]): GoMapResult {
           const sub = handlers.length ? routerExpr(gf, handlers[0], env) : null;
           if (sub && (node.kind === "nethttp")) {
             pendingOrLink(sub, cur, sub.strip, metAt, gf.path, EMPTY);
+            consumed.add(`${gf.path}:${metAt}`);
           } else routes.push({ node: cur, gf, pos: metAt, verb, methodArg, path: pathArg, handlers, mwArgs, inline: EMPTY });
         } else if (meth === "Use" || meth === "Pre") {
           const scoped = node.kind === "fiber" && args.length > 0 && literalOf(gf, args[0]) !== null;
@@ -315,6 +318,7 @@ export function mapGo(files: RepoFile[]): GoMapResult {
         } else if (meth === "Mount" && (node.kind === "chi" || node.kind === "fiber")) {
           const p = args[0] ? literalOf(gf, args[0]) : null;
           const sub = args[1] ? routerExpr(gf, args[1], env) : null;
+          consumed.add(`${gf.path}:${metAt}`);
           if (sub) pendingOrLink(sub, cur, p, metAt, gf.path, sub.mw);
           else routes.push({ node: cur, gf, pos: metAt, verb: "ANY", methodArg: null, path: args[0] ?? null, handlers: args[1] ? [args[1]] : [], mwArgs: [], inline: EMPTY });
         }
@@ -459,6 +463,22 @@ export function mapGo(files: RepoFile[]): GoMapResult {
     for (const c of sitesBy.get(fn.name) ?? []) if (c.arg === i && c.node !== n && nodes[n].edges.length < 64) nodes[n].edges.push({ parent: c.node, prefix: "", pos: c.pos, file: c.file, mw: EMPTY });
   }
 
+  // a Use() inside a helper that receives the router (middlewares.Register(r)) may guard the helper's siblings too: it
+  // reaches the router it was passed as a weak use (blocks a "none", never sets a guard)
+  for (const n of paramNode.values()) {
+    const seen = new Set<number>([n]);
+    const queue = nodes[n].edges.map((e) => e.parent);
+    const carried = nodes[n].uses.map((u) => ({ pos: Number.MAX_SAFE_INTEGER, file: u.file, mw: asWeak(u.mw), scoped: true }));
+    if (!carried.length) continue;
+    for (let i = 0; i < queue.length && i < 256; i++) {
+      const p = queue[i];
+      if (seen.has(p)) continue;
+      seen.add(p);
+      nodes[p].uses.push(...carried);
+      if (paramNode.size && [...paramNode.values()].includes(p)) queue.push(...nodes[p].edges.map((e) => e.parent));
+    }
+  }
+
   /* ---------------- prefixes ---------------- */
   const memo = new Map<number, Paths[]>();
   const busy = new Set<number>();
@@ -488,6 +508,26 @@ export function mapGo(files: RepoFile[]): GoMapResult {
   };
 
   /* ---------------- routes ---------------- */
+  for (const r of routes) consumed.add(`${r.gf.path}:${r.pos}`);
+  // the sweep: a registration-looking call (`x.y.Get("/path", ...)`, gorilla/mux `r.HandleFunc("/x", h)`, a package-level
+  // router) that no finder placed is listed as not understood, never dropped
+  for (const gf of gfs) {
+    const m = gf.src.masked;
+    for (const s of m.matchAll(/\.\s*(Get|Post|Put|Patch|Delete|Head|Options|Connect|Trace|GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE|Handle|HandleFunc|Any|All|Add|Match|Method|MethodFunc)\s*\(/g)) {
+      const at = s.index! + s[0].indexOf(s[1]);
+      if (consumed.has(`${gf.path}:${at}`)) continue;
+      const args = goSplitArgs(gf.src, s.index! + s[0].length - 1);
+      if (!args || !args.length) continue;
+      const a0 = literalOf(gf, args[0]);
+      const a1 = args[1] ? literalOf(gf, args[1]) : null;
+      let meth: string | undefined;
+      if (a0 !== null && /^\/|^[A-Z]+[ \t]+\S*\//.test(a0)) meth = /^([A-Z]+)[ \t]/.exec(a0)?.[1];
+      else if (a0 !== null && /^[A-Z]{3,7}$/.test(a0) && a1 !== null && a1.startsWith("/")) meth = a0;
+      else continue;
+      if (!meth && /^[A-Za-z]+$/.test(s[1]) && verbOf("chi", s[1]) && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)$/.test(s[1].toUpperCase())) meth = s[1].toUpperCase();
+      cover(gf.path, lineAt(gf.src, at), "mount_unresolved", meth);
+    }
+  }
   for (const r of routes) {
     const line = lineAt(r.gf.src, r.pos);
     const file = r.gf.path;

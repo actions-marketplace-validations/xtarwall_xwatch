@@ -358,3 +358,51 @@ test("JS apps are unchanged by the Go pack; a skipped .go file is a gap only in 
   const goApp = mapFiles([{ path: "go.mod", text: "module x\nrequire github.com/gin-gonic/gin v1.10.0\n" }, { path: "main.go", text: "package main\n" }], [{ path: "tools/huge.go", reason: "file_too_large" }]);
   assert.ok(goApp.coverage.some((c) => c.file === "tools/huge.go"));
 });
+
+test("go: routers the finders cannot follow (struct field, package-level var, gorilla/mux) are listed, never dropped", () => {
+  const r = mapFiles([
+    { path: "go.mod", text: "module x\n\ngo 1.22\n\nrequire (\n\tgithub.com/go-chi/chi/v5 v5.1.0\n\tgithub.com/gorilla/mux v1.8.1\n)\n" },
+    { path: "server.go", text: [
+      `package main`,
+      `import (\n\t"net/http"\n\t"github.com/go-chi/chi/v5"\n\t"github.com/gorilla/mux"\n)`,
+      `type server struct{ router chi.Router }`,
+      `var pkgRouter = chi.NewRouter()`,
+      `func (s *server) routes() {`,
+      `\ts.router.Get("/api/items", s.items)`,
+      `\tpkgRouter.Post("/api/pkg", s.items)`,
+      `}`,
+      `func gorilla() {`,
+      `\tr := mux.NewRouter()`,
+      `\tr.HandleFunc("/api/g/{id}", h).Methods("GET")`,
+      `\thttp.ListenAndServe(":1", r)`,
+      `}`,
+      `func (s *server) items(w http.ResponseWriter, r *http.Request) {}`,
+      `func h(w http.ResponseWriter, r *http.Request) {}`,
+      ``,
+    ].join("\n") },
+  ]);
+  const why = r.coverage.map((c) => `${c.line}:${c.reason}:${c.method ?? ""}`).sort();
+  assert.deepEqual(why, ["10:mount_unresolved:GET", "11:mount_unresolved:POST", "15:mount_unresolved:"]);
+  assert.equal(r.summary.routes.length, 0);
+});
+
+test("go: a Use() inside a helper that receives the router blocks a 'none' on its sibling routes", () => {
+  const r = mapFiles([
+    { path: "go.mod", text: "module x\n\ngo 1.22\n\nrequire github.com/gin-gonic/gin v1.10.0\n" },
+    { path: "main.go", text: [
+      `package main`,
+      `import "github.com/gin-gonic/gin"`,
+      `func main() {`,
+      `\tr := gin.New()`,
+      `\tsetupMiddleware(r)`,
+      `\tsetupRoutes(r)`,
+      `\tr.Run()`,
+      `}`,
+      `func setupMiddleware(r *gin.Engine) { r.Use(checkCaller()) }`,
+      `func setupRoutes(r *gin.Engine) { r.DELETE("/admin/users/:id", func(c *gin.Context) { c.Status(204) }) }`,
+      `func checkCaller() gin.HandlerFunc { return func(c *gin.Context) { if c.GetHeader("X-Token") == "" { c.AbortWithStatus(401) } } }`,
+      ``,
+    ].join("\n") },
+  ]);
+  assert.notEqual(factsOf(r, "DELETE", "/admin/users/:id").guard, "none");
+});
