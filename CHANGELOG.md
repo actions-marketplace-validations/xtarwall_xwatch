@@ -17,6 +17,12 @@
   method, a run-time path, a router nothing mounts) are listed under coverage, never dropped. `go.mod` modules count
   toward the same dependency tags (for example `stripe-go` -> `stripe`); `vendor/`, `testdata/` and `_test.go` files
   are never read. The summary sent to the brain is unchanged (schema v1, framework `unknown`).
+- **Send results to your security tools.** `xwatch check` and `xwatch scan` take `--format
+  sarif|asff|ocsf|scc|sentinel` and `--out <dir>`: SARIF 2.1.0 (now for `check` results too), AWS Security Hub ASFF,
+  OCSF 1.10.0 Detection Finding, Google SCC findings and Sentinel / Log Analytics rows. Files only: no cloud SDK, no
+  cloud credentials; the upload is one line of your own cloud CLI (README, setup shown for, not tested). Proven
+  results keep their severity; everything else is the lowest level of each format, labelled "detected, not proven";
+  `--only-proven` keeps the strict mode. Stable ids, so re-imports update instead of duplicating.
 
 ## 0.2.4 (17 Dec 2026)
 
