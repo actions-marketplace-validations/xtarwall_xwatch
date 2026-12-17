@@ -164,9 +164,10 @@ export async function loadWatchConfig(env: WatchEnv, seams: { candidates?: Engin
   }
   warnings.push(...models.warnings);
   if (models.adapters.length > 0 && budgetCents === undefined) {
-    // a key with no run budget: every paid call would be refused (SEC-10), so the scan would assess nothing.
-    // Keep the offline mock instead and say why; the tiers stay visible in status.
-    warnings.push(`a model key is set but ${RUN_BUDGET_ENV} is not: real model calls are off, the offline mock is used ($0)`);
+    // a model with no run budget: every paid call would be refused (SEC-10), so the scan would assess nothing.
+    // Keep the offline mock instead and say why; the tiers stay visible in status. A keyless local model (Ollama) and
+    // Bedrock signing from AWS env / profile have no MODEL_KEY_VARS entry, so the wording is about the model, not a key.
+    warnings.push(`a model is configured (${models.tiers.map((t) => `${t.tier} = ${t.adapter}`).join(", ")}) but ${RUN_BUDGET_ENV} is not: real model calls are off, the offline mock is used ($0). For a free model on this machine set ${RUN_BUDGET_ENV}=0`);
     models = { ...models, adapters: [] };
   }
   const modelKeyVars = models.keyVars;
@@ -286,11 +287,16 @@ export class XtarwallWatch {
       transport: "stdio (local only, no network listener)",
       model: {
         mode: c.models.adapters.length > 0 ? "provider" : "mock",
-        keyPresent: c.modelKeyVars.length > 0,
+        // a credential is in use: a model key variable, or a tier with its own credential (AWS env / profile, a token
+        // file). A keyless local model (keyFrom "none ...") is configured but has no key.
+        keyPresent: c.modelKeyVars.length > 0 || c.models.tiers.some((t) => !t.keyFrom.startsWith("none")),
+        configured: c.models.tiers.length > 0,
         keyVars: c.modelKeyVars,
         tiers: c.models.tiers,
         note: c.models.adapters.length > 0
-          ? `your own key: ${c.models.tiers.map((t) => `${t.tier} = ${t.adapter}`).join(", ")}; the offline mock is the last fallback. Paid calls need ${RUN_BUDGET_ENV}`
+          ? `your own model: ${c.models.tiers.map((t) => `${t.tier} = ${t.adapter} (credential: ${t.keyFrom})`).join(", ")}; the offline mock is the last fallback. Paid calls need ${RUN_BUDGET_ENV} (0 for a free model on this machine)`
+          : c.models.tiers.length > 0
+            ? `a model is configured (${c.models.tiers.map((t) => t.adapter).join(" + ")}) but real calls are off (see warnings): offline mock ($0)`
           : c.modelKeyVars.length > 0
             ? "a model key variable is set but no provider tier could use it (see warnings): offline mock ($0)"
             : "no model key set: mock/static mode, $0. Add your own key (e.g. ANTHROPIC_API_KEY_FILE) to the server's env to use a real model",
@@ -344,7 +350,8 @@ export class XtarwallWatch {
     const grants: ScopeGrant[] = activeAllowed ? c.grants : c.grants.map((g) => ({ ...g, tier: "passive" as const }));
     const mode = activeAllowed ? "active" : c.candidates.length === 0 ? "static" : "passive";
     if (c.candidates.length === 0) notes.push("no candidates configured (DH_CANDIDATES): change summary only, nothing assessed");
-    notes.push(c.models.adapters.length > 0 ? `model: your key, ${c.models.tiers.map((t) => t.adapter).join(" + ")} (mock last)`
+    notes.push(c.models.adapters.length > 0 ? `model: yours, ${c.models.tiers.map((t) => t.adapter).join(" + ")} (mock last)`
+      : c.models.tiers.length > 0 ? "model: configured but off (see status warnings), offline mock ($0)"
       : c.modelKeyVars.length > 0 ? "model: key present but unused (see status warnings), offline mock ($0)" : "model: no key, offline mock ($0)");
 
     const runId = randomUUID();

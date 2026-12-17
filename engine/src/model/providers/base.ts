@@ -1,11 +1,14 @@
 /**
- * F8: the shared shape of a real model-provider adapter (one subclass per vendor: anthropic.ts, openai.ts, google.ts).
+ * F8: the shared shape of a real model-provider adapter (one subclass per vendor: anthropic.ts, openai.ts, google.ts,
+ * groq.ts; XW-MODEL adds openai-compatible.ts (+ the ollama: shorthand), azure-openai.ts, vertex.ts, bedrock.ts).
  *
  * Rules every vendor adapter keeps:
  *   • the key lives in a #private field: it is never enumerable, never in JSON.stringify / util.inspect of a config,
  *     never in a log line, never in an error message (errors carry the HTTP status + a mapped kind, never the body);
  *   • outbound only to the vendor's fixed host. A different base URL is accepted ONLY as a constructor option and only
- *     when it is a loopback test server (http://127.0.0.1:<port>); the env factory never passes one;
+ *     when it is a loopback test server (http://127.0.0.1:<port>); the env factory never passes one. XW-MODEL: the
+ *     user-endpoint providers (openai-compatible, ollama, azure-openai) take the user's own endpoint, checked by
+ *     endpoint.ts (https, or plain http only to this machine's loopback; no userinfo, query or fragment);
  *   • no redirects (fetch `redirect: "error"`), a 60 s timeout, a request-size cap, a response-size cap;
  *   • only `system` and `prompt` go on the wire, never the routing hint, org, target or any id;
  *   • nothing is kept after the call returns (no prompt or response is stored by the adapter);
@@ -17,7 +20,7 @@
  *     a reply with no usable usage is charged the estimate, never 0.
  */
 import type { ModelAdapter, ModelKind, ModelRequest, ModelResult } from "../router.ts";
-import { centsFor, type ModelPrice, type Vendor } from "./prices.ts";
+import { centsFor, type ModelPrice, type ProviderId } from "./prices.ts";
 
 export const DEFAULT_TIMEOUT_MS = 60_000;
 /** system + prompt, UTF-8 bytes. Also keeps every request inside the short-context price tiers (<= 272K tokens). */
@@ -36,7 +39,7 @@ export type ProviderErrorKind = "rate_limit" | "server" | "auth" | "bad_request"
 export class ModelProviderError extends Error {
   readonly status: number | undefined;
   readonly kind: ProviderErrorKind;
-  constructor(vendor: Vendor, kind: ProviderErrorKind, status?: number) {
+  constructor(vendor: ProviderId, kind: ProviderErrorKind, status?: number) {
     super(`${vendor}: ${status !== undefined ? `HTTP ${status} ` : ""}(${kind})`);
     this.name = "ModelProviderError";
     this.kind = kind;
@@ -45,7 +48,9 @@ export class ModelProviderError extends Error {
 }
 
 /** What a vendor's reply parses to. `inputTokens`/`outputTokens` undefined = usage missing (charged the estimate). */
-export interface ParsedReply { text: string; refused: boolean; inputTokens?: number; outputTokens?: number }
+/** `malformed`: a 200 of valid JSON in the wrong shape (no choices / output): thrown as bad_response so the router
+ *  falls back instead of passing an empty answer on (the reserved estimate stays charged). */
+export interface ParsedReply { text: string; refused: boolean; inputTokens?: number; outputTokens?: number; malformed?: boolean }
 
 export interface VendorAdapterOptions {
   model: string;
@@ -56,7 +61,14 @@ export interface VendorAdapterOptions {
   timeoutMs?: number;
   /** tests only: a loopback fake server (http://127.0.0.1:<port>). Anything else is refused. */
   baseUrl?: string;
+  /** XW-MODEL: a provider that needs no key (a local OpenAI-compatible server). No auth header is sent then. */
+  keyOptional?: boolean;
+  /** XW-MODEL: read the secret again before every call (a short-lived bearer token in a file). Never logged. */
+  keyProvider?: () => Promise<string>;
 }
+
+/** what a subclass may need to build its auth headers (SigV4 signs the URL and the exact body). */
+export interface RequestContext { url: URL; body: string }
 
 const LOOPBACK = /^http:\/\/127\.0\.0\.1:\d{1,5}$/;
 
@@ -64,7 +76,7 @@ const tokenCount = (v: unknown): number | undefined => (typeof v === "number" &&
 export { tokenCount };
 
 export abstract class VendorAdapter implements ModelAdapter {
-  abstract readonly vendor: Vendor;
+  abstract readonly vendor: ProviderId;
   readonly name: string;
   readonly kind: ModelKind;
   readonly hasKey = true;
@@ -74,9 +86,10 @@ export abstract class VendorAdapter implements ModelAdapter {
   protected readonly timeoutMs: number;
   protected readonly origin: string;
   #key: string;
+  #keyProvider: (() => Promise<string>) | undefined;
 
-  constructor(vendor: Vendor, defaultOrigin: string, o: VendorAdapterOptions) {
-    if (typeof o.apiKey !== "string" || o.apiKey.trim() === "") throw new Error(`${vendor}: no API key (spend is gated)`);
+  constructor(vendor: ProviderId, defaultOrigin: string, o: VendorAdapterOptions) {
+    if (typeof o.apiKey !== "string" || (o.apiKey.trim() === "" && !o.keyOptional && !o.keyProvider)) throw new Error(`${vendor}: no API key (spend is gated)`);
     if (o.baseUrl !== undefined && o.baseUrl !== defaultOrigin && !LOOPBACK.test(o.baseUrl)) {
       throw new Error(`${vendor}: base URL must be the vendor's own host`);
     }
@@ -91,6 +104,7 @@ export abstract class VendorAdapter implements ModelAdapter {
     this.timeoutMs = o.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.origin = o.baseUrl ?? defaultOrigin;
     this.#key = o.apiKey.trim();
+    this.#keyProvider = o.keyProvider;
   }
 
   /** worst case for one call at the request-size cap (display only; the router uses estimateFor). */
@@ -104,23 +118,33 @@ export abstract class VendorAdapter implements ModelAdapter {
   }
 
   protected abstract path(): string;
-  protected abstract headers(key: string): Record<string, string>;
+  /** `key` is "" only for a keyless provider (keyOptional): send no auth header then. */
+  protected abstract headers(key: string, ctx: RequestContext): Record<string, string>;
+  /** every secret part this adapter holds besides the key (e.g. an AWS session token): none may appear in a prompt. */
+  protected extraSecrets(): string[] { return []; }
   protected abstract body(req: { system?: string; prompt: string }): unknown;
   protected abstract parse(json: unknown): ParsedReply;
 
   async complete(req: ModelRequest): Promise<ModelResult> {
     if (inputBytes(req) > MAX_REQUEST_BYTES) throw new ModelProviderError(this.vendor, "too_large");
-    const key = this.#key;
-    if ((req.system ?? "").includes(key) || req.prompt.includes(key)) throw new ModelProviderError(this.vendor, "key_in_prompt");
+    let key = this.#key;
+    if (this.#keyProvider) {
+      try { key = (await this.#keyProvider()).trim(); } catch { throw new ModelProviderError(this.vendor, "auth"); }
+      if (key === "") throw new ModelProviderError(this.vendor, "auth");
+    }
+    for (const s of [key, ...this.extraSecrets()]) {
+      if (s !== "" && ((req.system ?? "").includes(s) || req.prompt.includes(s))) throw new ModelProviderError(this.vendor, "key_in_prompt");
+    }
     // only system + prompt leave the process (never hint / ids)
     const wire = { system: req.system, prompt: req.prompt };
     const body = JSON.stringify(this.body(wire));
     if (Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) throw new ModelProviderError(this.vendor, "too_large");
     let res: Response;
     try {
-      res = await fetch(this.origin + this.path(), {
+      const url = new URL(this.origin + this.path());
+      res = await fetch(url, {
         method: "POST",
-        headers: { "content-type": "application/json", ...this.headers(key) },
+        headers: { "content-type": "application/json", ...this.headers(key, { url, body }) },
         body,
         redirect: "error",
         signal: AbortSignal.timeout(this.timeoutMs),
@@ -143,6 +167,7 @@ export abstract class VendorAdapter implements ModelAdapter {
       throw new ModelProviderError(this.vendor, n === "TimeoutError" || n === "AbortError" ? "timeout" : "bad_response", 200);
     }
     const p = this.parse(json);
+    if (p.malformed && !p.refused) throw new ModelProviderError(this.vendor, "bad_response", 200);
     const costCents = p.inputTokens !== undefined && p.outputTokens !== undefined
       ? centsFor(this.price, p.inputTokens, p.outputTokens)
       : this.estimateFor(req); // usage missing: charge the bound, never 0

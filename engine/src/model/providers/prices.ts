@@ -11,6 +11,11 @@
  */
 
 export type Vendor = "anthropic" | "openai" | "google" | "groq";
+/** XW-MODEL: providers with NO row in this table and no default models. They are never auto-picked (only an explicit
+ *  XTARWALL_MODEL_CHEAP / _FRONTIER names one) and are never priced here: the user declares the price, or the tier is
+ *  refused. No price is ever invented for them. */
+export type OpenProvider = "openai-compatible" | "ollama" | "azure-openai" | "vertex" | "bedrock";
+export type ProviderId = Vendor | OpenProvider;
 
 export interface ModelPrice {
   /** $ per 1M input tokens */
@@ -72,10 +77,14 @@ export function priceOf(vendor: Vendor, model: string): ModelPrice | undefined {
 }
 
 /** "<in>,<out>" in $ per 1M tokens (a user override). Throws on anything else. */
-export function parsePriceOverride(s: string, what: string): ModelPrice {
+export function parsePriceOverride(s: string, what: string, opts: { allowFree?: boolean } = {}): ModelPrice {
   const m = /^\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*$/.exec(s);
   if (!m) throw new Error(`${what} must be "<input $ per 1M tokens>,<output $ per 1M tokens>", e.g. "3,15"`);
   const inUsdPerM = Number(m[1]), outUsdPerM = Number(m[2]);
+  // XW-MODEL: "0,0" is the USER's declaration that a model on THIS machine's loopback (Ollama, LM Studio, a local vLLM
+  // or llama.cpp server) bills nothing. Never a default (a loopback URL can be a proxy to a paid API), never for a
+  // remote endpoint, never for the four priced vendors.
+  if (opts.allowFree && inUsdPerM === 0 && outUsdPerM === 0) return { inUsdPerM: 0, outUsdPerM: 0, source: `user declared free (${what}, loopback endpoint)`, readOn: "user" };
   // > 0: a zero price would read as free and let a real call skip the run budget
   if (!(inUsdPerM > 0 && outUsdPerM > 0 && inUsdPerM <= 1000 && outUsdPerM <= 1000)) throw new Error(`${what}: each price must be > 0 and <= 1000`);
   return { inUsdPerM, outUsdPerM, source: `user override (${what})`, readOn: "user" };

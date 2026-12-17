@@ -52,6 +52,10 @@
   framework `unknown`). A filter's body decides whether it guards (a stub named like a guard does not; a guard called under
   `if` / `unless`, or a `before_action` inside an `if`, is never certain); controllers resolve only inside their own
   Rails app; Sinatra subclasses, `Sinatra.new` apps and `config.ru` `map` blocks are read or listed.
+- **Any model provider for the expert path:** `openai-compatible:<model>` (any OpenAI-compatible endpoint, local
+  ones included), `ollama:<model>`, `azure-openai:<deployment>`, `vertex:<model>` and `bedrock:<model id>` (SigV4 signed
+  with no new dependency). Named explicitly, priced by you, tested against local fake servers and AWS's SigV4 vectors
+  only. See "Any other model provider" in the README.
 
 ## 0.2.4 (17 Dec 2026)
 
