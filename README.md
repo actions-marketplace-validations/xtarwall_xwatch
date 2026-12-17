@@ -1,7 +1,7 @@
-<h1 align="center">XWatch: open-source app security for coding agents that alerts only on a proven exploit</h1>
+<h1 align="center">XWatch: open-source app security that alerts only on a proven exploit</h1>
 
 <p align="center">
-  No exploit, no alert. Runs on your laptop, in CI, or inside any coding agent that can run a local MCP server.
+  No exploit, no alert. Runs on your laptop, in any CI, or inside your coding agent.
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 | At a glance | |
 |---|---|
 | **What it is** | A security check for your app and every change you make to it. It maps the app, finds the weak spots and writes the fix; only a problem a test actually reproduced is an alert. |
-| **Where it runs** | On your laptop (the `xwatch` command), in CI (a [GitHub Action](#github-action)) or inside any coding agent that can run a local MCP server. Setup is shown for Claude Code, Codex and Cursor as examples. |
+| **Where it runs** | On your laptop (the `xwatch` command), in CI (a [GitHub Action](#github-action) is ready-made) or inside any coding agent that can run a local MCP server (setup shown for Claude Code, Codex and Cursor as examples). It reads JavaScript and TypeScript apps today; more languages and cloud setup files are being added. |
 | **What leaves your machine** | Nothing until you allow it once. Then only a coded summary of your app's map, with a random install id and a repository tag that cannot identify the repository: no code, no file names, no route names. The optional expert path calls the AI provider you choose, with your own key. Details: [How XWatch works](#how-xwatch-works). |
 | **Licence** | AGPL-3.0 for the client in this repository. Its brain is a free Xtarwall service. |
 | **Cost** | Free. The brain has daily limits; over them, XWatch runs its offline checks. |
