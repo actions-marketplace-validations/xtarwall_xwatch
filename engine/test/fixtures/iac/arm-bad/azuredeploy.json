@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "resources": [
+    { "type": "Microsoft.Storage/storageAccounts", "apiVersion": "2023-01-01", "name": "sa", "properties": { "allowBlobPublicAccess": true },
+      "resources": [ { "type": "blobServices/containers", "apiVersion": "2023-01-01", "name": "default/pub", "properties": { "publicAccess": "Container" } } ] },
+    { "type": "Microsoft.Network/networkSecurityGroups", "apiVersion": "2023-04-01", "name": "nsg",
+      "properties": { "securityRules": [ { "name": "ssh", "properties": { "direction": "Inbound", "access": "Allow", "protocol": "Tcp", "sourceAddressPrefix": "Internet", "destinationPortRange": "22" } } ] } },
+    { "type": "Microsoft.Authorization/roleDefinitions", "apiVersion": "2022-04-01", "name": "god", "properties": { "permissions": [ { "actions": ["*"] } ] } },
+    { "type": "Microsoft.Sql/servers/databases/transparentDataEncryption", "apiVersion": "2023-05-01-preview", "name": "s/db/current", "properties": { "state": "Disabled" } },
+    { "type": "Microsoft.Cdn/profiles", "apiVersion": "2023-05-01", "name": "fd", "sku": { "name": "Premium_AzureFrontDoor" } },
+    { "type": "Microsoft.Web/sites", "apiVersion": "2023-01-01", "name": "app",
+      "properties": { "siteConfig": { "appSettings": [ { "name": "PAYMENT_API_KEY", "value": "Canary-Paym3nt-Key" } ] } } }
+  ]
+}

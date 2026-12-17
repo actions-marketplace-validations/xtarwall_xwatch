@@ -1,0 +1,14 @@
+securityContext:
+  privileged: false
+  runAsNonRoot: true
+ingress:
+  enabled: true
+  tls:
+    - secretName: web-tls
+      hosts: [web.example.com]
+networkPolicy:
+  enabled: true
+extraEnv:
+  - name: SMTP_PASSWORD
+    valueFrom:
+      secretKeyRef: { name: smtp, key: password }

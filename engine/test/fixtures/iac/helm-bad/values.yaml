@@ -1,0 +1,10 @@
+securityContext:
+  privileged: true
+ingress:
+  enabled: true
+  tls: []
+networkPolicy:
+  enabled: false
+extraEnv:
+  - name: SMTP_PASSWORD
+    value: Canary-Smtp-Passw0rd

@@ -18,7 +18,8 @@ import { BrainClient, NO_ANSWER_TEXT, brainEndpoint, type BrainEndpoint, type Fe
 import { METHODS, type Severity, type Summary } from "../brain/schema-v1.ts";
 import { createAppMapper } from "../mapper/adapter.ts";
 import type { CoverageEntry } from "../mapper/types.ts";
-import { RepoRefusal, within } from "../mcp/repo.ts";
+import { RepoRefusal, resolveRepo, within } from "../mcp/repo.ts";
+import { IAC_REASONS, RULES as IAC_RULES, findingText, scanIac, type IacReport } from "../iac/index.ts";
 import { XDEFEND_OFFER } from "../defend/add-xdefend.ts";
 
 export type ConsentAnswer = "allow" | "not_now" | "dismissed";
@@ -37,6 +38,8 @@ export interface AppCheckDeps {
   powBits?: number;
   /** One-line notices for the human (e.g. "setting up your free brain key…"); stderr or the MCP log, never stdout. */
   onNotice?: (line: string) => void;
+  /** Infrastructure as code (engine/src/iac): local only, never sent. false = skip; a function = test seam. */
+  iac?: false | ((repoTop: string) => Promise<IacReport>);
 }
 
 /** A route a local code check flagged (mapper `localChecks`): read from code on this machine, never sent. */
@@ -61,6 +64,8 @@ export interface AppCheckResult {
    *  here from this result. Empty when XWATCH_NO_TIPS is set. */
   tips: string[];
   sentLog: string | null;
+  /** Infrastructure as code read on this machine: "detected, not proven", never sent (null = not run or failed). */
+  infra?: IacReport | null;
 }
 
 const SEV_ORDER: Severity[] = ["critical", "high", "medium", "low"];
@@ -175,6 +180,8 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
   const mapper = deps.mapper ?? createAppMapper();
   const facts = await mapper.map(repoTop);
   const built = buildSummary(facts, { repoTag: tag });
+  // infrastructure as code: read locally after the summary is built, from its own module; it never touches `built`
+  const infra = deps.iac === false ? null : await (deps.iac ?? (async (top: string) => scanIac(await resolveRepo(top))))(repoTop).catch(() => null);
 
   // Coverage: the mapper's not-understood list (minus its own cap entries: buildSummary applies the caps and lists
   // those routes itself) + what buildSummary left out.
@@ -243,14 +250,14 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
         }
         return {
           mode: "online", offlineWhy: null, consent, picture, checked: res.answer.coverage.routesChecked, areas: res.answer.coverage.areas,
-          findings, notAssessed, closing, tips: noTips ? [] : tips, sentLog,
+          findings, notAssessed, closing, tips: noTips ? [] : tips, sentLog, infra,
         };
       }
       why = res.why;
     }
   }
   const findings = [...baselineFindings(built.summary).map((f) => toReport(f, "baseline")).filter((f): f is ReportFinding => f !== null), ...local].sort(sortF);
-  return { mode: "offline", offlineWhy: why, consent, picture, checked: built.summary.routes.length, areas: null, findings, notAssessed, closing: [], tips: noTips ? [] : clientTips(findings, picture, liveRoutes), sentLog };
+  return { mode: "offline", offlineWhy: why, consent, picture, checked: built.summary.routes.length, areas: null, findings, notAssessed, closing: [], tips: noTips ? [] : clientTips(findings, picture, liveRoutes), sentLog, infra };
 }
 
 // ---- rendering ----
@@ -308,7 +315,27 @@ export function renderReport(r: AppCheckResult, esc: Escapers = PLAIN): string {
   }
   if (r.notAssessed.length > NA_SHOWN) L.push(`   ... and ${r.notAssessed.length - NA_SHOWN} more`);
   L.push("");
+  const inf = r.infra;
+  if (inf && (inf.filesRead > 0 || inf.notUnderstood.length > 0)) {
+    const fm = Object.entries(inf.formats).map(([k, n]) => `${n} ${k}`).join(", ");
+    L.push(`5. Infrastructure as code: ${inf.findings.length} detected, not proven  (${inf.filesRead} file${inf.filesRead === 1 ? "" : "s"} read${fm ? `: ${fm}` : ""})`);
+    if (inf.findings.length === 0 && inf.filesRead > 0) L.push("   Nothing found by these checks. That is not proof there is nothing (see what was not understood).");
+    for (const f of inf.findings) {
+      const rule = IAC_RULES[f.rule];
+      L.push(`   [detected]  ${esc.code(f.resource)}   ${esc.code(`${f.file}:${f.line}`)}`);
+      L.push(`           ${esc.text(findingText(f))} (${rule.cwe}, ${f.rule})`);
+      L.push("           Fix:");
+      rule.fix.forEach((s, i) => L.push(`             ${i + 1}. ${esc.text(s)}`));
+    }
+    if (inf.notUnderstood.length) {
+      L.push(`   Not understood: ${inf.notUnderstood.length}`);
+      for (const a of inf.notUnderstood.slice(0, NA_SHOWN)) L.push(`   ${esc.code(`${a.file}${a.line ? `:${a.line}` : ""}`)}  ${IAC_REASONS[a.reason] ?? a.reason}`);
+      if (inf.notUnderstood.length > NA_SHOWN) L.push(`   ... and ${inf.notUnderstood.length - NA_SHOWN} more`);
+    }
+    L.push("");
+  }
   L.push("Suspected means it looks weak in the code; nothing was attacked or proven.");
+  if (inf && inf.findings.length) L.push("Detected (infrastructure) means a setting in a file looks exposed; nothing was attacked or proven, and nothing about it was sent.");
   if (r.sentLog) L.push("", `What was sent to the brain: ${esc.code(r.sentLog)} (no code, no file names, no route names)`);
   if (r.mode === "offline" && r.offlineWhy === "consent" && r.consent !== "off") L.push("", CONSENT_FALLBACK);
   L.push("", XDEFEND_OFFER);

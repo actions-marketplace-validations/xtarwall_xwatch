@@ -1,0 +1,16 @@
+{
+  "Resources": {
+    "DbCluster": { "Type": "AWS::RDS::DBCluster", "Properties": { "Engine": "aurora-postgresql", "StorageEncrypted": true } },
+    "AppRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "Policies": [{ "PolicyName": "read", "PolicyDocument": { "Statement": [{ "Effect": "Allow", "Action": "s3:GetObject", "Resource": { "Fn::Join": ["", ["arn:aws:s3:::b/*"]] } }] } }]
+      }
+    },
+    "WebIngress": { "Type": "AWS::EC2::SecurityGroupIngress", "Properties": { "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "CidrIp": "0.0.0.0/0" } },
+    "Task": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Properties": { "ContainerDefinitions": [{ "Name": "app", "Environment": [{ "Name": "ADMIN_PASSWORD", "Value": { "Ref": "AdminPasswordParam" } }] }] }
+    }
+  }
+}

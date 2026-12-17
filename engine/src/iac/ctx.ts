@@ -1,0 +1,89 @@
+/** Per-file check context, and the checks shared by several formats (IAM policy documents, environment maps). */
+import { Budget, get, getCI, items, str, strs, secretShaped, type IacCoverage, type IacFinding, type IacFormat, type RuleId, type Value } from "./model.ts";
+
+export const MAX_FINDINGS_PER_FILE = 200;
+
+export class Ctx {
+  findings: IacFinding[] = [];
+  coverage: IacCoverage[] = [];
+  readonly file: string;
+  readonly format: IacFormat;
+  readonly budget: Budget;
+  constructor(file: string, format: IacFormat, budget: Budget) { this.file = file; this.format = format; this.budget = budget; }
+  hit(rule: RuleId, line: number, resource: string, detail?: string): void {
+    this.budget.spend();
+    if (this.findings.length >= MAX_FINDINGS_PER_FILE) return;
+    const resourceShort = resource.slice(0, 160);
+    const key = `${rule}\0${line}\0${resourceShort}\0${detail ?? ""}`;
+    if (this.findings.some((f) => `${f.rule}\0${f.line}\0${f.resource}\0${f.detail ?? ""}` === key)) return;
+    this.findings.push({ rule, file: this.file, line: line > 0 ? line : 1, resource: resourceShort, ...(detail ? { detail: detail.slice(0, 160) } : {}), format: this.format });
+  }
+  note(line: number, reason: string): void {
+    if (this.coverage.length < 50) this.coverage.push({ file: this.file, line, reason });
+  }
+}
+
+/** case-insensitive field of a policy statement ("Effect" / "effect"). */
+const f = (s: Value, k: string) => getCI(s, k);
+
+function statements(doc: Value | undefined): Value[] {
+  const st = getCI(doc, "Statement");
+  return items(st).filter((s) => s.k === "obj");
+}
+
+const allow = (s: Value) => { const e = str(f(s, "Effect")); return e === undefined ? !f(s, "Effect") : e.toLowerCase() === "allow"; };
+
+/** a statement that allows every action on every resource. Returns its line, or 0. */
+export function wildcardStatementLine(doc: Value | undefined): number {
+  for (const s of statements(doc)) {
+    if (!allow(s)) continue;
+    if (strs(f(s, "Action")).includes("*") && strs(f(s, "Resource")).includes("*")) return s.line;
+  }
+  return 0;
+}
+
+/** a statement that allows anyone (`*` principal) with no condition. Returns its line, or 0. */
+export function publicPrincipalLine(doc: Value | undefined): number {
+  for (const s of statements(doc)) {
+    if (!allow(s) || f(s, "Condition")) continue;
+    const p = f(s, "Principal");
+    if (!p) continue;
+    if (str(p) === "*" || strs(getCI(p, "AWS")).includes("*")) return s.line;
+  }
+  return 0;
+}
+
+/** an environment map { NAME: value } with a plain secret-shaped value: the line of the first, or 0. */
+export function secretInMap(m: Value | undefined): number {
+  if (!m || m.k !== "obj") return 0;
+  for (const [name, v] of m.entries) if (v.k === "str" && secretShaped(name, v.v)) return v.line;
+  return 0;
+}
+
+/** a list of { name, value } pairs (Kubernetes env, ECS Environment, App Service appSettings, Cloud Run env). */
+export function secretInPairs(list: Value | undefined): number {
+  for (const e of items(list)) {
+    if (e.k !== "obj") continue;
+    const name = str(getCI(e, "name"));
+    const v = getCI(e, "value");
+    if (name !== undefined && v && v.k === "str" && secretShaped(name, v.v)) return v.line;
+  }
+  return 0;
+}
+
+/** every word-like token of a reference text, for matching a reference to a resource name. */
+export function refTokens(v: Value | undefined, budget: Budget, depth = 0): Set<string> {
+  const out = new Set<string>();
+  const walk = (x: Value | undefined, d: number) => {
+    if (!x || d > 8) return;
+    budget.spend();
+    const text = x.k === "unknown" ? x.ref : x.k === "str" ? x.v : "";
+    if (text) for (const t of text.slice(0, 400).split(/[^A-Za-z0-9_-]+/)) if (t) out.add(t);
+    if (x.k === "list") for (const i of x.items) walk(i, d + 1);
+    if (x.k === "obj") for (const [k, i] of x.entries) { out.add(k); walk(i, d + 1); }
+  };
+  walk(v, depth);
+  return out;
+}
+
+export { get };
