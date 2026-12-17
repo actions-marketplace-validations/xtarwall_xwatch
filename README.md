@@ -118,11 +118,14 @@ Starting with the next release, every version also ships in two forms that need 
 
 - **One executable file** per platform on each [GitHub Release](https://github.com/xtarwall/xwatch/releases):
   `xwatch-linux-x64`, `xwatch-linux-arm64`, `xwatch-darwin-arm64`, `xwatch-darwin-x64`, `xwatch-windows-x64.exe`,
-  with `SHA256SUMS`. git 2.40 or newer is still needed for `scan`.
+  with `SHA256SUMS`. git 2.40 or newer is still needed for `scan`. On Windows, `scan` and `mcp` work today; `check`
+  waits on an engine fix (it tests Unix file permissions). The macOS files are signed ad hoc, not notarized: a copy
+  downloaded through a browser is held back by Gatekeeper, so download with `curl -LO` or run
+  `xattr -d com.apple.quarantine xwatch-darwin-*` once.
 
 Both carry a GitHub build provenance attestation: `gh attestation verify <file> --repo xtarwall/xwatch` (for the image,
-`oci://ghcr.io/xtarwall/xwatch:<version>@sha256:<digest>`). Every change to this repository builds both and runs them on
-test apps (`check`, `scan` and an MCP handshake), the binaries with Node removed from the path.
+`oci://ghcr.io/xtarwall/xwatch:<version>@sha256:<digest>`). Every code change in this repository builds both and runs them on
+test apps (`check`, `scan` and an MCP handshake; `check` not yet on Windows), the binaries with Node removed from the path.
 
 **Other CI systems.** [`ci/`](ci/) has ready-to-copy setups that run the image, pinned by digest, for GitLab CI,
 Bitbucket Pipelines, Azure Pipelines, AWS CodeBuild, Google Cloud Build, Jenkins and CircleCI. They are setups shown

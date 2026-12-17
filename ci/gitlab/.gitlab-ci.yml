@@ -14,7 +14,7 @@ xwatch:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   script:
     - xwatch --version
-    - xwatch scan --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --sarif /tmp/xwatch.sarif --comment /tmp/xwatch.md --fail-on confirmed; code=$?; cp /tmp/xwatch.sarif /tmp/xwatch.md . 2>/dev/null; exit $code
+    - xwatch scan --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --sarif /tmp/xwatch.sarif --comment /tmp/xwatch.md --fail-on confirmed || code=$?; cp /tmp/xwatch.sarif /tmp/xwatch.md . 2>/dev/null || true; exit ${code:-0}
   artifacts:
     when: always
     paths:

@@ -13,7 +13,7 @@ steps:
     args: ["-R", "10001:10001", "/workspace"]
   - id: xwatch
     name: ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
-    args: ["scan", "--base", "origin/$_BASE_BRANCH", "--sarif", "/tmp/xwatch.sarif", "--fail-on", "confirmed"]
+    args: ["scan", "--base", "FETCH_HEAD", "--sarif", "/tmp/xwatch.sarif", "--fail-on", "confirmed"]
 substitutions:
   _BASE_BRANCH: main
 options:

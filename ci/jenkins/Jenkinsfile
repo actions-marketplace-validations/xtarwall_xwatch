@@ -5,7 +5,7 @@ pipeline {
   agent {
     docker {
       image 'ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST'
-      args '--entrypoint= --network none'
+      args '--entrypoint='   // network stays on: the step fetches the target branch with git
     }
   }
   environment {

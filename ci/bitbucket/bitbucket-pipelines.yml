@@ -13,7 +13,7 @@ pipelines:
           script:
             - xwatch --version
             - git fetch origin "$BITBUCKET_PR_DESTINATION_BRANCH"
-            - xwatch scan --base "origin/$BITBUCKET_PR_DESTINATION_BRANCH" --sarif /tmp/xwatch.sarif --comment /tmp/xwatch.md --fail-on confirmed
+            - xwatch scan --base FETCH_HEAD --sarif /tmp/xwatch.sarif --comment /tmp/xwatch.md --fail-on confirmed
           after-script:
             - cp /tmp/xwatch.sarif /tmp/xwatch.md . || true
           artifacts:
