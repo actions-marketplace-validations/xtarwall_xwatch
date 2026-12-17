@@ -21,12 +21,14 @@ export const MAX_FILES_READ = 4_000;
 export const MAX_PY_FILES_READ = 4_000;
 /** the JVM pack's own budget (manifests first), for the same reason. */
 export const MAX_JVM_FILES_READ = 4_000;
+/** the Go pack's own budget (engine/src/mapper/lang/go): Go sources never push JS / TS or Python files out of theirs. */
+export const MAX_GO_FILES_READ = 4_000;
 export const MAX_FILE_BYTES = 512 * 1024;
 
-/** source files of the language packs: JavaScript / TypeScript, Python (engine/src/mapper/lang/python) and Java / Kotlin
- *  (engine/src/mapper/lang/jvm). */
-export const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|py|java|kt|kts)$/;
-const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$/;
+/** source files of the language packs: JavaScript / TypeScript, Python (engine/src/mapper/lang/python), Java / Kotlin
+ *  (engine/src/mapper/lang/jvm) and Go (engine/src/mapper/lang/go). */
+export const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|py|java|kt|kts|go)$/;
+const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?|go\.mod)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$/;
 /** denied at any depth: dependencies, virtual environments, tool caches and database migrations. */
 const DENY_ANY = /(^|\/)(node_modules|\.next|\.git|\.turbo|\.output|\.wrangler|\.vercel|\.venv|venv|__pycache__|site-packages|\.tox|\.nox|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.eggs|[^/]+\.egg-info)(\/|$)|(^|\/)migrations\/[^/]+\.py$/;
 /** denied only at the repo top or a package root, so `app/api/test/route.ts` is still read. */
@@ -47,7 +49,11 @@ export function jvmDenied(p: string): boolean {
   for (let i = 0; i < segs.length - 1; i++) { if (segs[i] === "src") break; if (JVM_BUILD_ROOT.test(segs[i])) return true; }
   return false;
 }
-const TEST_FILE = /(^|\/)(__tests__|__mocks__)\/|\.(test|spec|stories)\.[a-z]+$|\.d\.ts$|(^|\/)(test_[^/]*|[^/]*_test|conftest|tests)\.py$|(^|\/)tests\/[^/]+\.py$/;
+/** Go sources and go.mod: read by the Go pack only (engine/src/mapper/lang/go). */
+export const GO_ONLY = /\.go$|(^|\/)go\.mod$/;
+/** Go only: vendored modules and testdata/ (never compiled into the app) at any depth. JS paths are not affected. */
+const DENY_GO = /(^|\/)(vendor|testdata)\/.*\.go$|(^|\/)testdata\/.*(^|\/)go\.mod$|(^|\/)vendor\/.*(^|\/)go\.mod$/;
+const TEST_FILE = /(^|\/)(__tests__|__mocks__)\/|\.(test|spec|stories)\.[a-z]+$|\.d\.ts$|(^|\/)(test_[^/]*|[^/]*_test|conftest|tests)\.py$|(^|\/)tests\/[^/]+\.py$|_test\.go$/;
 
 export interface RepoFile {
   /** root-relative path (local only; never enters the summary). */
@@ -78,7 +84,7 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
     .filter((p) => p.length <= MAX_PATH_LEN && !/[\u0000-\u001f\u007f]/.test(p))
     .filter((p) => within(repo.root, join(repo.top, p)))
     .map((p) => p.slice(rootRel.length))
-    .filter((p) => !DENY_ANY.test(p) && !DENY_TOP.test(p) && !TEST_FILE.test(p) && !(JVM_ONLY.test(p) && jvmDenied(p)) && (CODE_EXT.test(p) || META_FILE.test(p)));
+    .filter((p) => !DENY_ANY.test(p) && !DENY_TOP.test(p) && !TEST_FILE.test(p) && !(JVM_ONLY.test(p) && jvmDenied(p)) && !DENY_GO.test(p) && (CODE_EXT.test(p) || META_FILE.test(p)));
   const plan = planReads(wanted);
   for (const p of plan.capped) skipped.push({ path: p, reason: "file_cap" });
   for (const p of plan.read) {
@@ -107,14 +113,17 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
  * MAX_FILES_READ (the same set as before the Python pack), then Python manifests and sources under their own cap,
  * manifests first. Pure, so the caps are testable without thousands of files.
  */
-export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY_FILES_READ, jvmCap = MAX_JVM_FILES_READ): { read: string[]; capped: string[] } {
-  const uniq = [...new Set(wanted)];
+export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY_FILES_READ, jvmCap = MAX_JVM_FILES_READ, goCap = MAX_GO_FILES_READ): { read: string[]; capped: string[] } {
+  const all = [...new Set(wanted)];
+  // Go: go.mod first, then sources, under the Go pack's own cap
+  const goAll = [...all.filter((p) => GO_ONLY.test(p) && !p.endsWith(".go")).sort(), ...all.filter((p) => p.endsWith(".go")).sort()];
+  const uniq = all.filter((p) => !GO_ONLY.test(p));
   const js = uniq.filter((p) => !PY_ONLY.test(p) && !JVM_ONLY.test(p)).sort();
   const jvmAll = [...uniq.filter((p) => JVM_ONLY.test(p) && !/\.(java|kt)$/.test(p)).sort(), ...uniq.filter((p) => /\.(java|kt)$/.test(p)).sort()];
   const pyMeta = uniq.filter((p) => PY_ONLY.test(p) && !p.endsWith(".py")).sort();
   const py = uniq.filter((p) => p.endsWith(".py")).sort();
   const pyAll = [...pyMeta, ...py];
-  return { read: [...js.slice(0, cap), ...pyAll.slice(0, pyCap), ...jvmAll.slice(0, jvmCap)], capped: [...js.slice(cap), ...pyAll.slice(pyCap), ...jvmAll.slice(jvmCap)] };
+  return { read: [...js.slice(0, cap), ...pyAll.slice(0, pyCap), ...jvmAll.slice(0, jvmCap), ...goAll.slice(0, goCap)], capped: [...js.slice(cap), ...pyAll.slice(pyCap), ...jvmAll.slice(jvmCap), ...goAll.slice(goCap)] };
 }
 
 /** read a resolved, contained path without following a link swapped in after the check; null = over the size cap,
