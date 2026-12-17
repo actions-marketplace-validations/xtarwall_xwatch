@@ -11,13 +11,30 @@ const POM = /(^|\/)pom\.xml$/;
 const GRADLE = /(^|\/)(build|settings)\.gradle(\.kts)?$|(^|\/)gradle\/[^/]+\.versions\.toml$/;
 const COORD = /^[A-Za-z0-9][\w.-]{0,200}:[A-Za-z0-9][\w.-]{0,200}$/;
 
+/** Drop every `open ... close` block (each becomes one space) in one linear pass: indexOf from the current position
+ *  only, never a lazy regex (a file of unterminated openers made `<!--[\s\S]*?-->` quadratic). An unterminated
+ *  block runs to the end of the file (the rest is comment). */
+export function stripBlocks(text: string, open: string, close: string): string {
+  const out: string[] = [];
+  let i = 0;
+  for (;;) {
+    const a = text.indexOf(open, i);
+    if (a < 0) { out.push(text.slice(i)); break; }
+    out.push(text.slice(i, a), " ");
+    const b = text.indexOf(close, a + open.length);
+    if (b < 0) break;
+    i = b + close.length;
+  }
+  return out.join("");
+}
+
 const tag = (s: string) => /<(\w+)>\s*([^<\s]{1,200})\s*<\/\1>/g;
 
 export function readJvmManifests(files: RepoFile[]): Set<string> {
   const out = new Set<string>();
   for (const f of files) {
     if (POM.test(f.path)) {
-      const xml = f.text.replace(/<!--[\s\S]*?-->/g, " ");
+      const xml = stripBlocks(f.text, "<!--", "-->");
       for (const block of xml.matchAll(/<(dependency|parent|plugin)>([\s\S]{0,4000}?)<\/\1>/g)) {
         let g = "", a = "";
         for (const t of block[2].matchAll(tag(""))) { if (t[1] === "groupId") g = t[2]; else if (t[1] === "artifactId") a = t[2]; }
@@ -28,7 +45,9 @@ export function readJvmManifests(files: RepoFile[]): Set<string> {
       continue;
     }
     if (GRADLE.test(f.path)) {
-      const text = f.text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[^:"'])\/\/[^\n]*/g, "$1");
+      // block comments first (linear), then line comments: the `//` regex is linear (one try per position, a match
+      // runs to the end of its line and never backtracks)
+      const text = stripBlocks(f.text, "/*", "*/").replace(/(^|[^:"'])\/\/[^\n]*/g, "$1");
       for (const m of text.matchAll(/["']([A-Za-z0-9][\w.-]{0,200}:[A-Za-z0-9][\w.-]{0,200})(?::[^"'\s]{0,100})?["']/g)) out.add(m[1].toLowerCase());
       for (const m of text.matchAll(/\bgroup\s*[:=]\s*["']([\w.-]{1,200})["']\s*,\s*name\s*[:=]\s*["']([\w.-]{1,200})["']/g)) out.add(`${m[1]}:${m[2]}`.toLowerCase());
       for (const m of text.matchAll(/\bid\s*(?:\(\s*|=\s*)["']([\w.-]{1,200})["']/g)) out.add(`plugin:${m[1]}`.toLowerCase());

@@ -249,6 +249,8 @@ function matchInner(pattern: string, route: string[]): Match {
   return go(0, 0);
 }
 
+const IGNORING_MAX_SITES = 50;
+const IGNORING_BUDGET = 200_000;
 const AUTHZ_CALL = /\.\s*(authorizeHttpRequests|authorizeRequests|authorizeExchange)\s*\(/g;
 const MATCHER = /\b(requestMatchers|antMatchers|mvcMatchers|regexMatchers|pathMatchers|anyRequest|anyExchange)\s*\(/g;
 const DECIDER = /^\s*\.\s*(permitAll|authenticated|fullyAuthenticated|hasRole|hasAnyRole|hasAuthority|hasAnyAuthority|denyAll|anonymous|access|rememberMe|not|hasIpAddress)\s*\(/;
@@ -283,6 +285,9 @@ function springRules(files: JFile[], springSecurity: boolean): UrlRule[] | null 
   const sites: { jf: JFile; at: number; call: string }[] = [];
   let ambiguous = false;
   const ignored: UrlRule[] = [];
+  // `ignoring()` reads share one budget for the whole app: at most IGNORING_MAX_SITES sites, and every walked region
+  // (its real length, bracket jumps included) is charged to IGNORING_BUDGET. Past either cap the rules are "unknown".
+  let igSites = 0, igBudget = IGNORING_BUDGET;
   for (const jf of files) {
     const m = jf.src.masked;
     for (const c of m.matchAll(AUTHZ_CALL)) sites.push({ jf, at: c.index! + c[0].length - 1, call: c[1] });
@@ -292,13 +297,17 @@ function springRules(files: JFile[], springSecurity: boolean): UrlRule[] | null 
     // web.ignoring().requestMatchers(...) / .antMatchers(...): those paths skip security entirely
     const igAll = [...m.matchAll(/\bignoring\b/g)].length;
     let igRead = 0;
-    for (const g of m.matchAll(/\bignoring\s*\(\s*\)/g)) {
+    igSites += igAll;
+    if (igSites > IGNORING_MAX_SITES) ambiguous = true;
+    else for (const g of m.matchAll(/\bignoring\s*\(\s*\)/g)) {
       const start = g.index! + g[0].length;
       let e = start;
       for (; e < m.length && e < start + 20000; e++) {
         if (m[e] === "(" || m[e] === "{" || m[e] === "[") { const x = jvmClose(jf.src, e); if (x < 0) break; e = x - 1; continue; }
         if (m[e] === ";" || m[e] === "}" || m[e] === ")") break;
       }
+      igBudget -= e - start;
+      if (igBudget < 0) { ambiguous = true; break; }
       let n = 0;
       for (const mm of m.slice(start, e).matchAll(MATCHER)) {
         const open = start + mm.index! + mm[0].length - 1;
@@ -486,7 +495,7 @@ function mapJvmUnsafe(files: RepoFile[]): JvmMapResult {
       if (/\bfun\s+(<[^>\n]{0,40}>\s*)?([\w.]{1,80}\.)?$/.test(m.slice(Math.max(0, at - 60), at))) continue;
       let k = skipWs(m, at + v[0].length, m.length);
       if ((v[1] === "get" || v[1] === "set") && /^\(\s*\)/.test(m.slice(k, k + 20))) continue;
-      if (m[k] === "<") { const gt = m.indexOf(">", k); if (gt < 0 || gt - k > 200) continue; k = skipWs(m, gt + 1, m.length); }
+      if (m[k] === "<") { const w = m.slice(k + 1, k + 201).indexOf(">"); if (w < 0) continue; k = skipWs(m, k + 1 + w + 1, m.length); } // window only: never a whole-file search per `<`
       if (m[k] === "(") { const c = jvmClose(jf.src, k); if (c < 0) { cover(jf.path, lineAt(jf.src, at), "mount_unresolved", KTOR_VERBS[v[1]]); continue; } k = skipWs(m, c, m.length); }
       if (m[k] !== "{") continue;
       cover(jf.path, lineAt(jf.src, at), "mount_unresolved", KTOR_VERBS[v[1]]);
