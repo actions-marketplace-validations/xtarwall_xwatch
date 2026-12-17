@@ -202,3 +202,34 @@ test("routes inside a user macro are a coverage row; a bare .fallback(h) is list
   const fb = routes(ax(`fn app() -> Router { Router::new().route("/a", get(page)).fallback(page) }`));
   assert.ok(fb.r.uncovered.some((u) => u.reason === "any_method"), "the fallback is listed");
 });
+
+/* ---------------- second pass (advisor checks on the fix round) ---------------- */
+
+test("HttpAuthentication with a delegating or empty validator is never 'clear' (the middleware rejects without credentials)", () => {
+  for (const v of ["{ auth::check(req, c).await }", "{ Ok(req) }"]) {
+    const files: RepoFile[] = [AC, { path: "src/main.rs", text: `use actix_web::{web, App, HttpServer, HttpResponse};\n#[actix_web::main]\nasync fn main() { HttpServer::new(|| App::new().wrap(HttpAuthentication::bearer(validator)).route("/zone", web::get().to(page))).run().await; }\nasync fn validator(req: ServiceRequest, c: BearerAuth) -> Result<ServiceRequest, (Error, ServiceRequest)> ${v}\nasync fn page() -> HttpResponse { HttpResponse::Ok().finish() }\n` }];
+    assert.notEqual(guardOf(files, "GET /zone"), "none", `validator ${v}`);
+  }
+});
+
+test("per-handler memo: 1,000 routes on one ~400 KB handler stay fast", () => {
+  const rs = Array.from({ length: 1000 }, (_, i) => `.route("/r${i}", get(h))`).join("\n        ");
+  const body = `fn app() -> Router {\n    Router::new()\n        ${rs}\n}\nasync fn h() -> &'static str {\n${"    let v = a + b;\n".repeat(22_000)}    "x"\n}`;
+  const { r, list } = timed("1,000 routes x 400 KB handler", () => routes(ax(body)), 2000);
+  // one chain reads at most 500 ops; the rest are listed (receiver walk-back cap), never dropped
+  assert.ok(list.length >= 500);
+  assert.equal(list.length + r.uncovered.filter((u) => u.reason === "mount_unresolved" || u.reason === "unparsed_export").length, 1000);
+});
+
+test("guard bodies: 20,000 `if let Some(..)` blocks stay linear", () => {
+  const guard = `async fn soft(req: Request, next: Next) -> Result<Response, StatusCode> {\n${"    if let Some(a) = b { if !valid(a) { return Err(StatusCode::UNAUTHORIZED); } }\n".repeat(20_000)}    Ok(next.run(req).await)\n}`;
+  const g = timed("20k if-let", () => guardOf(ax(`fn app() -> Router { Router::new().route("/zone", get(page)).layer(middleware::from_fn(soft)) }\n${guard}`), "GET /zone"));
+  assert.ok(!POSITIVE.has(g), `optional-only guard read as ${g}`);
+});
+
+test("nested layer arguments 20,000 deep stay linear and never 'none'", () => {
+  const n = 20_000;
+  const inner = "a.layer(from_fn(".repeat(n) + "x" + "))".repeat(n);
+  const g = timed("20k nested layer args", () => guardOf(ax(`fn app() -> Router { Router::new().route("/zone", get(page)).layer(from_fn(${inner})) }`), "GET /zone"));
+  assert.notEqual(g, "none");
+});

@@ -69,45 +69,71 @@ const VALIDATES = /\.validate\s*\(|\bValid(?:ated)?(?:Json|Form|Query)?\s*[<(]|\
 export const RS_RATE = /\b(?:GovernorLayer|GovernorConfig\w{0,20}|Governor|RateLimitLayer|RateLimiter|RateLimit|rate_limit\w{0,20})\b/;
 const IDEMP = /idempotency|\bON CONFLICT\b|\bon_conflict\s*\(|\bFOR UPDATE\b|\bprocessed_events?\b|\balready_processed\b|\bis_duplicate\b/i;
 
+/** what depends only on the handler body (and its file's imports), computed once per handler: up to 1,000 routes may
+ *  point at one handler, and every regex below scans the whole body. Keyed by the body string (the pack hands the same
+ *  string object for one handler, so the lookup is a pointer compare). */
+interface BodyFacts { code: string; imps: string; body: ReturnType<typeof bodyChecks>; sig: boolean; authish: boolean; money: boolean; credits: boolean;
+  ai: boolean; db: boolean; personal: boolean; creds: boolean; upload: boolean; validates: boolean; rate: boolean; idemp: boolean; ownerMention: boolean;
+  owner: Map<string, boolean> }
+const BODY_MEMO = new Map<string, BodyFacts>();
+function bodyFacts(masked: string, code: string, imports: string[]): BodyFacts {
+  const imps = imports.join("\n");
+  const hit = BODY_MEMO.get(masked);
+  if (hit && hit.code === code && hit.imps === imps) return hit;
+  if (BODY_MEMO.size > 4096) BODY_MEMO.clear();
+  const b: BodyFacts = {
+    code, imps, body: bodyChecks(masked, code), sig: SIG.test(masked), authish: AUTHISH_BODY.test(masked), money: MONEY.test(masked),
+    credits: CREDITS.test(masked), ai: AI.test(code) || (imports.some((x) => AI_IMPORT.test(x)) && /\b(?:openai|anthropic|client|model|generate\w{0,20}|chat)\b/i.test(masked)),
+    db: DB_BY_ID.test(masked), personal: PERSONAL.test(masked) || PERSONAL_MODEL.test(masked), creds: CREDS.test(masked), upload: UPLOAD.test(masked),
+    validates: VALIDATES.test(masked), rate: RS_RATE.test(masked), idemp: IDEMP.test(code), ownerMention: OWNER_MENTION.test(code), owner: new Map(),
+  };
+  BODY_MEMO.set(masked, b);
+  return b;
+}
+
 export function rsHandlerFacts(h: RsHandler, sig: RsSignals): HandlerFacts {
   const tags = new Set(h.shape.filter((s) => s.startsWith("lit:")).map((s) => s.slice(4)));
   const kinds = new Set(h.wraps.map((w) => w.kind));
-  const body = bodyChecks(h.masked, h.code);
+  const B = bodyFacts(h.masked, h.code, h.imports);
+  const body = B.body;
   let guard: AuthKind = "unknown";
-  if (SIG.test(h.masked)) guard = "signature";
+  if (B.sig) guard = "signature";
   else if (kinds.has("admin") || body === "admin") guard = "admin";
   else if (kinds.has("api_key") || body === "api_key") guard = "api_key";
   else if (kinds.has("session") || body === "session") guard = "session";
-  else if (h.bodyKnown && !kinds.has("maybe") && !AUTHISH_BODY.test(h.masked)) guard = "none";
+  else if (h.bodyKnown && !kinds.has("maybe") && !B.authish) guard = "none";
 
   const t = new Set<Touch>();
-  if (MONEY.test(h.masked) || tags.has("billing")) t.add("money");
-  if (CREDITS.test(h.masked)) t.add("credits");
-  if (AI.test(h.code) || (h.imports.some((s) => AI_IMPORT.test(s)) && /\b(?:openai|anthropic|client|model|generate\w{0,20}|chat)\b/i.test(h.masked))) t.add("ai_call");
-  const db = DB_BY_ID.test(h.masked);
+  if (B.money || tags.has("billing")) t.add("money");
+  if (B.credits) t.add("credits");
+  if (B.ai) t.add("ai_call");
+  const db = B.db;
   const personalPath = h.segments.some((seg) => !/^[:{*]/.test(seg) && seg.toLowerCase().split(/[-_.~]+/).some((w) => PERSONAL_SEGMENT.test(w)));
-  if (PERSONAL.test(h.masked) || PERSONAL_MODEL.test(h.masked) || (db && personalPath)) t.add("personal_data");
-  if (CREDS.test(h.masked)) t.add("credentials");
+  if (B.personal || (db && personalPath)) t.add("personal_data");
+  if (B.creds) t.add("credentials");
   if (guard === "admin" || tags.has("admin")) t.add("admin");
-  if (UPLOAD.test(h.masked) || tags.has("upload")) t.add("upload");
+  if (B.upload || tags.has("upload")) t.add("upload");
   if (guard === "signature" || tags.has("webhook")) t.add("webhook");
   const touches = TOUCHES.filter((x) => t.has(x));
 
   let ownerCheck: Tri = "unknown";
-  if (ownerScoped(h.masked, h.code, h.ids)) ownerCheck = "yes";
-  else if (OWNER_MENTION.test(h.code)) ownerCheck = "unknown";
+  const idKey = [...h.ids].sort().join(",");
+  let owned = B.owner.get(idKey);
+  if (owned === undefined) { owned = ownerScoped(h.masked, h.code, h.ids); B.owner.set(idKey, owned); }
+  if (owned) ownerCheck = "yes";
+  else if (B.ownerMention) ownerCheck = "unknown";
   else if (h.bodyKnown && h.pathParam && db && guard !== "signature" && guard !== "api_key" && guard !== "admin") ownerCheck = "no";
 
   let validatesInput: Tri = "unknown";
-  if (VALIDATES.test(h.masked) || h.body === "yes") validatesInput = "yes";
+  if (B.validates || h.body === "yes") validatesInput = "yes";
   else if (h.bodyKnown && h.body === "no") validatesInput = "no";
 
   let rateLimited: Tri = "unknown";
-  if (h.wraps.some((w) => w.rate) || RS_RATE.test(h.masked)) rateLimited = "yes";
+  if (h.wraps.some((w) => w.rate) || B.rate) rateLimited = "yes";
   else if (!sig.rateLimitAnywhere) rateLimited = "no";
 
   let idempotency: Tri = "unknown";
-  if (IDEMP.test(h.code)) idempotency = "yes";
+  if (B.idemp) idempotency = "yes";
   else if (h.bodyKnown && h.method === "POST" && (t.has("money") || t.has("credits") || t.has("webhook"))) idempotency = "no";
 
   return { guard, ownerCheck, touches, validatesInput, rateLimited, idempotency, clientOnlyCheck: "unknown" };
@@ -138,12 +164,18 @@ function optionalRegions(masked: string): [number, number][] {
     }
     if (masked[e] !== "{") continue;
     let end = e, d = 0;
-    for (; end < masked.length && end < e + 4000; end++) { if (masked[end] === "{") d++; else if (masked[end] === "}" && --d === 0) break; }
+    for (; end < masked.length && end < e + 2000; end++) { if (masked[end] === "{") d++; else if (masked[end] === "}" && --d === 0) break; }
     out.push([m.index!, end + 1]);
   }
   return out;
 }
-const inRegions = (rs: [number, number][], k: number) => rs.some(([a, b]) => a <= k && k < b);
+/** merge into disjoint, sorted intervals; then a moving pointer answers "inside?" for increasing positions in O(1). */
+function regionCursor(rs: [number, number][]): (k: number) => boolean {
+  const m: [number, number][] = [];
+  for (const r of [...rs].sort((a, b) => a[0] - b[0])) { const l = m[m.length - 1]; if (l && r[0] <= l[1]) l[1] = Math.max(l[1], r[1]); else m.push([r[0], r[1]]); }
+  let i = 0;
+  return (k) => { while (i < m.length && m[i][1] <= k) i++; return i < m.length && m[i][0] <= k; };
+}
 function strip(masked: string, rs: [number, number][]): string {
   if (!rs.length) return masked;
   const a = masked.split("");
@@ -160,9 +192,10 @@ export function bodyChecks(masked: string, code: string): "admin" | "api_key" | 
   const rank = { session: 1, api_key: 2, admin: 3 } as const;
   const put = (k: "admin" | "api_key" | "session") => { if (!out || rank[k] > rank[out]) out = k; };
   const opt = optionalRegions(masked);
+  const inOpt = regionCursor(opt);
   const verifies = VERIFY.test(masked);
   for (const m of masked.matchAll(/\bif\b/g)) {
-    if (inRegions(opt, m.index!) || /^if\s+let\s+(?:Some|Ok)\b/.test(masked.slice(m.index!, m.index! + 40))) continue;
+    if (inOpt(m.index!) || /^if\s+let\s+(?:Some|Ok)\b/.test(masked.slice(m.index!, m.index! + 40))) continue;
     const s = m.index! + 2;
     let e = s, depth = 0;
     for (; e < masked.length && e < s + 400; e++) {

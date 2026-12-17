@@ -357,6 +357,7 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
 
   // ---- expansion
   let steps = 0, work = 0, aborted = false;
+  const sliceMemo = new Map<string, { code: string; masked: string }>();
   const memo = new Map<Chain, Entry[]>();
   const condMemo = new Map<Chain, boolean>();
   /** a chain under `#[cfg(..)]`, or inside an `if` / `else` / `match` block of its fn: its layers may be off. */
@@ -541,12 +542,16 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
     const key = `${rf.path}:${sp.start}:${sp.end}`;
     const hit = layerMemo.get(key);
     if (hit) return hit;
-    const t = rf.src.masked.slice(sp.start, sp.end);
+    // only the head is searched for a builder, and a long argument is "maybe" unread: nested `.layer(from_fn(a.layer(…)))`
+    // arguments would otherwise be scanned once per level (quadratic). Real layer expressions are short.
+    const headT = rf.src.masked.slice(sp.start, Math.min(sp.end, sp.start + 400));
+    const sb = /\bServiceBuilder\s*::\s*new\s*\(\s*\)/.exec(headT);
+    const long = sp.end - sp.start > 4000;
+    const t = long ? headT : rf.src.masked.slice(sp.start, sp.end);
     let out: WrapFact;
-    const sb = /\bServiceBuilder\b/.test(t) ? /\bServiceBuilder\s*::\s*new\s*\(\s*\)/.exec(t) : null;
-    if (/\bServiceBuilder\b/.test(t)) {
+    if (sb || /\bServiceBuilder\b/.test(headT)) {
       // only the builder's own top-level ops: `.layer(x)` = x (depth-capped); a known-benign op = clear; anything else = maybe
-      const rate = RS_RATE.test(t);
+      const rate = RS_RATE.test(headT);
       if (!sb || depth >= 4) out = { kind: "maybe", rate };
       else {
         const parts: WrapFact[] = [];
@@ -558,7 +563,8 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
         }
         out = combine(parts, rate);
       }
-    } else out = classifyLayerText(t, rf.src.code.slice(sp.start, sp.end), rf);
+    } else if (long) out = { kind: "maybe", rate: RS_RATE.test(headT) };
+    else out = classifyLayerText(t, rf.src.code.slice(sp.start, sp.end), rf);
     layerMemo.set(key, out);
     return out;
   }
@@ -589,8 +595,9 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
     if (ha) {
       const d = resolveFn(ha[2], ha[1].replace(/\s+/g, ""), rf);
       // the validator decides: an unreadable or optional one is "maybe", never a certain session
+      // the middleware itself rejects a request without credentials: never "clear", whatever the validator body says
       const k = d && d.body ? bodyKind(d) : "maybe";
-      return { kind: k, rate };
+      return { kind: k === "clear" ? "maybe" : k, rate };
     }
     const head = /\b([A-Z][A-Za-z0-9_]{0,60})\b/.exec(t);
     if (head && CLEAR_LAYERS.has(head[1])) {
@@ -600,6 +607,7 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
     return { kind: "maybe", rate };
   }
   function closureWrap(rf: RsFile, sp: Span): WrapFact {
+    if (sp.end - sp.start > 8000) return MAYBE;
     const t = rf.src.masked.slice(sp.start, sp.end);
     return { kind: classifyGuardBody(t, rf.src.code.slice(sp.start, sp.end)), rate: RS_RATE.test(t) };
   }
@@ -654,6 +662,12 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
 
   return { detected, found, uncovered, app, depTags };
 
+  function sliceOf(h: HRef): { code: string; masked: string } {
+    const k = `${h.rf.path}:${h.code.start}:${h.code.end}`;
+    let v = sliceMemo.get(k);
+    if (!v) { v = { code: h.rf.src.code.slice(h.code.start, h.code.end), masked: h.rf.src.masked.slice(h.code.start, h.code.end) }; sliceMemo.set(k, v); }
+    return v;
+  }
   function emit(e: Entry): void {
     if (e.cov) { cover(e.file, e.line, e.cov, e.covMethod); return; }
     if (e.path === null || e.method === null) { cover(e.file, e.line, "dynamic_path", e.method ?? undefined); return; }
@@ -662,8 +676,8 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
     const segments = e.path.split("/").filter((s) => s !== "");
     const shape = shapeOf(segments);
     const h = e.h;
-    const code = h ? h.rf.src.code.slice(h.code.start, h.code.end) : "";
-    const masked = h ? h.rf.src.masked.slice(h.code.start, h.code.end) : "";
+    const sl = h ? sliceOf(h) : { code: "", masked: "" };
+    const code = sl.code, masked = sl.masked;
     const p = h && h.params ? params(h.rf, h.params) : { wraps: [], ids: new Set<string>(), pathParam: false, body: "unknown" as Tri };
     const facts = rsHandlerFacts({
       method: e.method, shape, segments, code, masked, wraps: [...e.wraps, ...p.wraps, ...(h ? h.extra : [])], ids: p.ids,
@@ -931,7 +945,7 @@ function tupleItems(rf: RsFile, sp: Span): Span[] {
 }
 
 /** a route path argument that is one plain string literal, else null (dynamic). */
-function literalPath(src: Source, sp: Span): string | null {
+function literalPath(src: RsSource, sp: Span): string | null {
   const lit = literalAt(src, sp.start);
   if (!lit || src.masked.slice(lit.end, sp.end).trim() !== "" || lit.value.length > 2000) return null;
   return lit.value;
