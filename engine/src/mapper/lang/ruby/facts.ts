@@ -25,6 +25,39 @@ const ADMIN_ROLE = /\brole\s*==\s*["':](?:admin|owner|superadmin)\b/;
 const APIKEY_HIT = /x-api-key|http_x_api_key|\bapi_key\b/i;
 /** a branch that refuses the request. */
 const DENY = /\bhead\s*\(?\s*(?::(?:unauthorized|forbidden|not_found)|40[134])\b|\bredirect_to\b|\bredirect\b|\bhalt\b|\braise\b|\brender\b[^\n]{0,200}\bstatus:\s*(?::unauthorized|:forbidden|:not_found|40[134])|\brequest_authentication\b|\brequest_http_\w{0,20}_authentication\b|\berror!\s*\(|\bthrow\s*\(?\s*:warden/;
+/** a refusal of an unsigned-in / unauthorised caller (narrower than DENY: never a plain redirect, `raise` or 404, so a
+ *  loader filter that redirects or raises RecordNotFound stays clear). A filter / helper body that refuses is never
+ *  "clear" (item 8 of the review); it is "maybe" unless an identity check or a guard name says which kind. */
+export const REFUSE = /\bhead\s*\(?\s*(?::(?:unauthorized|forbidden)|40[13])\b|\bhalt\s*\(?\s*\[?\s*40[13]\b|\brender\b[^\n]{0,200}\bstatus:\s*(?::unauthorized|:forbidden|40[13])\b|\bredirect_to\b[^\n]{0,120}\b(?:login|log_in|sign_in|signin|new_session|new_user_session|new_\w{1,30}_session)\w{0,30}|\braise\b[^\n]{0,60}(?:NotAuthorized|AccessDenied|Forbidden|Unauthorized|NotAuthenticated)\w{0,30}|\bthrow\s*\(?\s*:warden|\brequest_(?:http_\w{0,20}_)?authentication\b|\berror!\s*\([^\n]{0,80}\b40[13]\b/;
+/** what may precede a statement on its piece of line: a lambda / block opener and its parameters. */
+const STMT_LEAD = /^\s*(?:->\s*(?:\([^()\n]{0,80}\))?\s*|(?:lambda|proc)\s*)?(?:\{|do(?![\w]))?\s*(?:\|[^|\n]{0,80}\|)?\s*/;
+const MODIFIER = /(?<![\w:.])(?:if|unless|while|until|rescue|and|or)(?![\w:?!])|&&|\|\|/;
+/** Is the call matched by `re` at `idx` (length `len`) a whole, unconditional statement: it starts its statement (after
+ *  a newline, `;`, `{`, `do |x|` or `->`) and nothing after it on the statement makes it conditional (`if`, `unless`,
+ *  `&&`, `||`, `and`, `or`, `rescue`)? */
+export function certainAt(masked: string, idx: number, len: number): boolean {
+  let a = idx;
+  while (a > 0 && masked[a - 1] !== "\n" && masked[a - 1] !== ";" && idx - a < 400) a--;
+  const lead = masked.slice(a, idx);
+  const ld = STMT_LEAD.exec(lead);
+  if (!ld || ld[0].length !== lead.length) return false;
+  let b = idx + len;
+  while (b < masked.length && masked[b] !== "\n" && masked[b] !== ";" && b - idx < 400) b++;
+  return !MODIFIER.test(masked.slice(idx + len, b));
+}
+/** "yes" when some match of `re` is a certain statement, "cond" when it only appears conditionally, null when absent. */
+function namedCall(masked: string, re: RegExp): "yes" | "cond" | null {
+  const g = new RegExp(re.source, "g");
+  let seen = false;
+  let n = 0;
+  for (const m of masked.matchAll(g)) {
+    seen = true;
+    if (certainAt(masked, m.index!, m[0].length)) return "yes";
+    if (++n > 256) break;
+  }
+  return seen ? "cond" : null;
+}
+
 /** anything that touches the caller's identity or credentials: blocks a "none". */
 const AUTHISH = /(?<![:\w])[a-z_]{0,30}(?:auth|login|logged_in|signed_in|session|token|verify|permission|role|guard|protect|admin|jwt|current_|warden)\w{0,30}[!?]?(?![\w:])|\brequest\.headers\b|\bCurrent\.(?:user|session)\b|\bsession\s*\[/;
 
@@ -97,10 +130,13 @@ export function inCheck(masked: string, code: string, hit: (condMasked: string, 
 export function classifyText(masked: string, code: string): GuardKind {
   if (!/\S/.test(masked)) return "clear";
   if (SIG.test(masked)) return "signature";
-  if (ADMIN_NAMED.test(masked) || inCheck(masked, code, (m, c) => ADMIN_HIT.test(m) || ADMIN_ROLE.test(c))) return "admin";
-  if (APIKEY_NAMED.test(masked) || inCheck(masked, code, (_m, c) => APIKEY_HIT.test(c))) return "api_key";
-  if (SESSION_NAMED.test(masked) || inCheck(masked, code, (m) => SESSION_HIT.test(m))) return "session";
-  if (AUTHISH.test(masked)) return "maybe";
+  // a named guard counts only as a whole, unconditional statement (`authenticate_user! if request.format.html?` lets
+  // JSON callers through: maybe)
+  const adm = namedCall(masked, ADMIN_NAMED), key = namedCall(masked, APIKEY_NAMED), ses = namedCall(masked, SESSION_NAMED);
+  if (adm === "yes" || inCheck(masked, code, (m, c) => ADMIN_HIT.test(m) || ADMIN_ROLE.test(c))) return "admin";
+  if (key === "yes" || inCheck(masked, code, (_m, c) => APIKEY_HIT.test(c))) return "api_key";
+  if (ses === "yes" || inCheck(masked, code, (m) => SESSION_HIT.test(m))) return "session";
+  if (adm || key || ses || AUTHISH.test(masked)) return "maybe";
   return "clear";
 }
 

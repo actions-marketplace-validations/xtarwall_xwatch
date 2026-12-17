@@ -24,7 +24,8 @@ export interface RbSource extends Source {
   literals: RbLiteral[];
   /** keyword blocks in start order; `end` is just past the closing `end` (the file length when unclosed). */
   blocks: RbBlock[];
-  /** false when the file has more blocks than the cap: its statements are not read. */
+  /** false when the file has more blocks than the cap or its blocks do not balance (an `end` with nothing open, a
+   *  block open at EOF): its statements are not read and the file is listed as not understood. */
   blocksOk: boolean;
 }
 
@@ -34,6 +35,10 @@ const MAX_BLOCKS = 20_000;
 const VALUE_PREV = new Set(["", "\n", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^"]);
 const VALUE_KW = new Set(["if", "unless", "elsif", "when", "and", "or", "not", "return", "while", "until", "then", "else", "do", "in", "yield", "case", "puts", "p", "print", "raise", "begin"]);
 const WORD = /[A-Za-z0-9_@$]/;
+/** words after which `if` / `unless` / `while` / `until` OPENS a block (a value or statement starts). After `return`,
+ *  `yield`, `raise`, `puts`, `p`, `print`, `break`, `next`, `and`, `or`, `not` … it is always a modifier. */
+const OPENER_KW = new Set(["if", "unless", "elsif", "when", "while", "until", "then", "else", "do", "in", "case", "begin"]);
+const END_LINE = /\n=end(?:[ \t\r]|$)/gm;
 
 export function prepareRb(text: string): RbSource {
   const n = text.length;
@@ -117,9 +122,11 @@ export function prepareRb(text: string): RbSource {
       continue;
     }
     if (col0 && c === "=" && text.startsWith("=begin", i) && (i + 6 >= n || /\s/.test(text[i + 6]))) {
-      const m = text.indexOf("\n=end", i);
+      // Ruby closes the comment only on a line that is exactly `=end` (optionally followed by whitespace and text)
+      END_LINE.lastIndex = i;
+      const mm = END_LINE.exec(text);
       let e = n;
-      if (m >= 0) { e = text.indexOf("\n", m + 1); if (e < 0) e = n; }
+      if (mm) { e = text.indexOf("\n", mm.index + 1); if (e < 0) e = n; }
       blankRange(i, e); i = e; continue;
     }
     if (col0 && c === "_" && text.startsWith("__END__", i) && (i + 7 >= n || text[i + 7] === "\n" || text[i + 7] === "\r")) { blankRange(i, n); break; }
@@ -145,7 +152,8 @@ export function prepareRb(text: string): RbSource {
     }
     if (c === "/") {
       const ok = VALUE_PREV.has(prevSig) || (prevSig === "a" && VALUE_KW.has(prevWord))
-        || (prevSig === "a" && i > 0 && (text[i - 1] === " " || text[i - 1] === "\t") && i + 1 < n && text[i + 1] !== " " && text[i + 1] !== "=");
+        || (prevSig === "a" && i > 0 && (text[i - 1] === " " || text[i - 1] === "\t") && i + 1 < n && text[i + 1] !== " " && text[i + 1] !== "="
+          && !/^[A-Z]/.test(prevWord) && closesOnLine(text, i + 1));
       if (ok) {
         i = lit(i, i + 1, "/", "/", true, "regex");
         while (i < n && /[a-z]/.test(text[i])) i++;
@@ -165,7 +173,8 @@ export function prepareRb(text: string): RbSource {
         continue;
       }
     }
-    if (c === "?" && !(i > 0 && WORD.test(text[i - 1])) && i + 1 < n && !/\s/.test(text[i + 1]) && (i + 2 >= n || !/\w/.test(text[i + 2]) || text[i + 1] === "\\")) {
+    if (c === "?" && !(i > 0 && WORD.test(text[i - 1])) && i + 1 < n && !/\s/.test(text[i + 1]) && (i + 2 >= n || !/\w/.test(text[i + 2]) || text[i + 1] === "\\")
+      && !((text[i + 1] === "'" || text[i + 1] === '"') && text[i + 2] === text[i + 1])) {
       const w = text[i + 1] === "\\" ? 3 : 2;
       maskRange(i + 1, i + w);
       i += w; prevSig = '"'; prevWord = "";
@@ -194,6 +203,17 @@ export function prepareRb(text: string): RbSource {
   return src;
 }
 
+/** a `/` at `from` has an unescaped closing `/` before the end of its line (ambiguous `x /2` is division otherwise). */
+function closesOnLine(text: string, from: number): boolean {
+  for (let k = from; k < text.length && k < from + 4000; k++) {
+    const c = text[k];
+    if (c === "\\") { k++; continue; }
+    if (c === "\n") return false;
+    if (c === "/") return true;
+  }
+  return false;
+}
+
 function lineIndex(src: Source, idx: number): number {
   let lo = 0, hi = src.lineStarts.length - 1;
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (src.lineStarts[mid] <= idx) lo = mid; else hi = mid - 1; }
@@ -214,7 +234,9 @@ function blocksOf(src: Source): { blocks: RbBlock[]; ok: boolean } {
     const idx = x.index!;
     if (w === "end") {
       const top = stack.pop();
-      if (top !== undefined) blocks[top].end = idx + 3;
+      // an `end` with nothing open: the lexer lost its place, so nothing in this file is trusted
+      if (top === undefined) return { blocks, ok: false };
+      blocks[top].end = idx + 3;
       continue;
     }
     if (w === "if" || w === "unless" || w === "while" || w === "until") {
@@ -222,11 +244,13 @@ function blocksOf(src: Source): { blocks: RbBlock[]; ok: boolean } {
       let k = idx - 1;
       while (k >= 0 && (m[k] === " " || m[k] === "\t")) k--;
       const p = k >= 0 ? m[k] : "\n";
-      let opener = p === "\n" || p === ";" || "=([{,|&!?:+-*/<>~^%".includes(p);
+      let opener = p === "\n" || p === ";" || "=([{,|&:+-*/<>~^%".includes(p);
+      // `!` / `?` open only as operators, never as a method-name suffix (`touch! if x`, `blank? if y`)
+      if ((p === "!" || p === "?") && !(k > 0 && /[\w]/.test(m[k - 1]))) opener = true;
       if (!opener && /\w/.test(p)) {
         let s = k;
         while (s > 0 && k - s < 16 && /\w/.test(m[s - 1])) s--;
-        opener = VALUE_KW.has(m.slice(s, k + 1)) && (s === 0 || !/[.\w]/.test(m[s - 1]));
+        opener = OPENER_KW.has(m.slice(s, k + 1)) && (s === 0 || !/[.\w]/.test(m[s - 1]));
       }
       if (!opener) continue;
     }
@@ -237,7 +261,8 @@ function blocksOf(src: Source): { blocks: RbBlock[]; ok: boolean } {
     blocks.push({ word: w, start: idx, end: m.length, parent: stack.length ? stack[stack.length - 1] : -1, line: lineIndex(src, idx) + 1 });
     stack.push(blocks.length - 1);
   }
-  return { blocks, ok: true };
+  // a block still open at the end of the file: same (statements would be mis-nested)
+  return { blocks, ok: stack.length === 0 };
 }
 
 /** End of the statement starting at `from` (masked): the first line break at bracket depth 0 that does not follow a

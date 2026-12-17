@@ -19,7 +19,7 @@ import { lineAt, literalAt } from "../../source.ts";
 import { closeWithin, prepareRb, splitTop, stmtEnd } from "./source.ts";
 import type { RbBlock, RbLiteral, RbSource } from "./source.ts";
 import { RB_RATE_GEMS, rbAppFacts, rbDepTags, rbLayout, readGems } from "./manifest.ts";
-import { STRENGTH, classifyText, namedKind, rbHandlerFacts } from "./facts.ts";
+import { REFUSE, STRENGTH, certainAt, classifyText, namedKind, rbHandlerFacts } from "./facts.ts";
 import type { GuardKind, RbGuard, RbSignals } from "./facts.ts";
 
 export interface RbMapResult {
@@ -37,6 +37,9 @@ const MAX_EXPANDED = LIMITS.maxRoutes * 2;
 const MAX_DEPTH = 16;
 const MAX_DRAW = 4;
 const MAX_SEGS = 32;
+/** statements walked across the pack (routes, concerns, draws, Sinatra blocks): a fan-out of concerns or blocks that
+ *  generates nothing must still stop. Past it, each walk site is listed as not understood. */
+const MAX_STEPS = 200_000;
 const RAILS_ROOTS = new Set(["ActionController::Base", "ActionController::API", "ActionController::Metal"]);
 /** framework modules that add helpers but no callback. */
 const BENIGN_INCLUDE = /^(?:Pundit(?:::Authorization)?|CanCan::ControllerAdditions|Devise::Controllers::Helpers|ActionController::\w{1,60}|AbstractController::\w{1,60}|ActionView::\w{1,60}|Pagy::\w{1,40}|Rails::\w{1,60})$/;
@@ -51,7 +54,9 @@ const MAYBE: RbGuard = { kind: "maybe", weak: true };
 /* ------------------------------------------------------------------ files ------------------------------------------------------------------ */
 
 interface Def { name: string; start: number; end: number; file: RbFile }
-interface Stmt { head: string; start: number; argsFrom: number; argsTo: number; block: RbBlock | null; line: number }
+/** `cond`: the statement sits inside an `if` / `unless` / `case` / `begin` / `while` / `until` / `for` block at its
+ *  level, so it may not run. */
+interface Stmt { head: string; start: number; argsFrom: number; argsTo: number; block: RbBlock | null; line: number; cond: boolean }
 interface ClassInfo { key: string; file: RbFile; block: RbBlock; ns: string[]; superName: string | null; isModule: boolean; defs: Map<string, Def>; stmts: Stmt[]; included: Stmt[] | null }
 interface RbFile { path: string; src: RbSource; defs: Def[]; classes: ClassInfo[] }
 
@@ -117,12 +122,16 @@ function statements(rf: RbFile, from: number, to: number): Stmt[] {
   const out: Stmt[] = [];
   let k = from;
   let bi = firstBlockFrom(blocks, from);
+  const open: number[] = [];
   while (k < to && out.length < 20_000) {
     while (k < to && /[\s;|]/.test(masked[k])) k++;
     if (k >= to) break;
+    while (open.length && open[open.length - 1] <= k) open.pop();
     while (bi < blocks.length && blocks[bi].start < k) bi++;
     const b0 = bi < blocks.length && blocks[bi].start === k ? blocks[bi] : null;
     if (b0 && (b0.word === "def" || b0.word === "class" || b0.word === "module")) { k = Math.max(k + 1, b0.end); continue; }
+    const cond = open.length > 0;
+    if (b0 && /^(?:if|unless|case|begin|while|until|for)$/.test(b0.word)) open.push(b0.end);
     let e = stmtEnd(masked, k);
     if (e > to) e = to;
     let blk: RbBlock | null = null;
@@ -130,7 +139,7 @@ function statements(rf: RbFile, from: number, to: number): Stmt[] {
     const hm = /^([A-Za-z_]\w{0,63}[?!]?)/.exec(masked.slice(k, k + 66));
     const head = hm ? hm[1] : "";
     if (head === "end") { k += 3; continue; }
-    out.push({ head, start: k, argsFrom: k + head.length, argsTo: blk ? blk.start : e, block: blk, line: lineAt(rf.src, k) });
+    out.push({ head, start: k, argsFrom: k + head.length, argsTo: blk ? blk.start : e, block: blk, line: lineAt(rf.src, k), cond });
     k = Math.max(k + 1, blk ? Math.max(e, blk.end) : e);
   }
   return out;
@@ -194,6 +203,14 @@ function parseArgs(rf: RbFile, from: number, to: number): Arg[] {
   return out;
 }
 
+const ARGS = new WeakMap<Stmt, Arg[]>();
+/** a statement's arguments, parsed once. */
+function argsOf(rf: RbFile, s: Stmt): Arg[] {
+  let a = ARGS.get(s);
+  if (!a) { a = parseArgs(rf, s.argsFrom, s.argsTo); ARGS.set(s, a); }
+  return a;
+}
+
 const opt = (args: Arg[], k: string): Val | undefined => args.find((a) => a.key === k)?.val;
 const positional = (args: Arg[]) => args.filter((a) => a.key === null && !a.pathKey);
 const str = (v: Val | undefined): string | null => (v && (v.t === "sym" || v.t === "str") ? v.v : null);
@@ -216,54 +233,109 @@ const defText = (d: Def) => text(d.file, d.start, d.end);
 
 /* ------------------------------------------------------------------ the pack ------------------------------------------------------------------ */
 
+type Resolved = ClassInfo | null | "ambiguous";
+type Find = (n: string) => Def | null | "ambiguous";
+interface Memo { chain: Chain; body: { code: string; masked: string }; bodyKnown: boolean; hc: { guards: RbGuard[]; code: string; masked: string } }
+
 interface Ctx {
   files: Map<string, RbFile>;
   classes: Map<string, ClassInfo[]>;
+  /** Rails app roots (folders holding config/routes.rb, engines included), longest first: a file belongs to the
+   *  longest root that prefixes its path. */
+  roots: string[];
   sig: RbSignals;
   globals: RbGuard[];
   found: FoundRoute[];
   uncovered: CoverageEntry[];
   count: number;
+  steps: number;
   cut: Set<string>;
+  /** per controller and action: the callback chain, the action body and its helper calls, worked out once. */
+  memo: Map<ClassInfo, Map<string, Memo>>;
+  sinHelpers: Map<string, Def[]>;
 }
 
+/** The Ruby pack never throws into the mapper: any failure becomes coverage for the Ruby files, and the JS / Python /
+ *  JVM results are untouched. */
 export function mapRuby(files: RepoFile[]): RbMapResult {
+  try { return mapRubyUnsafe(files); } catch {
+    const srcs = files.filter((f) => f.path.endsWith(".rb"));
+    return { detected: srcs.length > 0, found: [], uncovered: srcs.slice(0, 500).map((f) => ({ file: f.path, line: 1, reason: "mount_unresolved" as const })), app: null, depTags: [], rateLimitAnywhere: false };
+  }
+}
+
+const ROUTES_FILE = /(^|\/)config\/routes\.rb$/;
+const CONFIG_RU = /(^|\/)config\.ru$/;
+
+function mapRubyUnsafe(files: RepoFile[]): RbMapResult {
   const names = readGems(files);
   const depTags = rbDepTags(names);
   const lay = rbLayout(files, names);
   const detected = lay.rails || lay.sinatra;
   if (!detected) return { detected, found: [], uncovered: [], app: null, depTags, rateLimitAnywhere: false };
-  const rfs = files.filter((f) => f.path.endsWith(".rb")).map(indexFile);
+  const rfs = files.filter((f) => f.path.endsWith(".rb") || CONFIG_RU.test(f.path)).map(indexFile);
   const app = rbAppFacts(files, names);
   const rateLimitAnywhere = [...names].some((n) => RB_RATE_GEMS.test(n)) || rfs.some((f) => /\bRack::Attack\b|\bRack::Throttle\b|\bthrottle\b/.test(f.src.code));
+  const roots = rfs.filter((f) => ROUTES_FILE.test(f.path) && /\.routes\.draw\b/.test(f.src.masked))
+    .map((f) => f.path.slice(0, f.path.length - "config/routes.rb".length)).sort((a, b) => b.length - a.length);
   const ctx: Ctx = {
-    files: new Map(rfs.map((f) => [f.path, f])), classes: new Map(), sig: { globalRateLimit: false, rateLimitAnywhere },
-    globals: [], found: [], uncovered: [], count: 0, cut: new Set(),
+    files: new Map(rfs.map((f) => [f.path, f])), classes: new Map(), roots, sig: { globalRateLimit: false, rateLimitAnywhere },
+    globals: [], found: [], uncovered: [], count: 0, steps: 0, cut: new Set(), memo: new Map(), sinHelpers: new Map(),
   };
   for (const f of rfs) for (const c of f.classes) { const l = ctx.classes.get(c.key) ?? []; l.push(c); ctx.classes.set(c.key, l); }
+  // a file whose keyword blocks do not balance is never read (the lexer lost its place): listed, never silent
+  for (const f of rfs) if (!f.src.blocksOk) coverOnce(ctx, f.path, 1, "mount_unresolved");
   // an auth-like Rack middleware (config.middleware.use X) MAY guard every route
   for (const f of rfs) {
     for (const m of f.src.masked.matchAll(/\bmiddleware\.(?:use|insert_before|insert_after|insert)\s*\(?\s*([A-Z]\w{0,60}(?:::[A-Z]\w{0,60}){0,6})/g)) {
       if (AUTHISH_CONST.test(m[1]) && !/^(?:ActionDispatch::Session::\w+|Rack::Session::\w+|ActionDispatch::Cookies)$/.test(m[1])) ctx.globals.push(MAYBE);
     }
   }
+  // config.ru: a `map` serves an app under a prefix this pack does not apply (listed); an auth-like `use` MAY guard all
+  for (const f of rfs) {
+    if (!CONFIG_RU.test(f.path) || !f.src.blocksOk) continue;
+    for (const st of statements(f, 0, f.src.masked.length)) {
+      if (st.head === "map") coverOnce(ctx, f.path, st.line, "mount_unresolved");
+      else if (st.head === "use") {
+        const v = positional(argsOf(f, st))[0];
+        const nm = v ? constName(v.val) : null;
+        if (nm && AUTHISH_CONST.test(nm) && !/^Rack::Session::\w+$/.test(nm)) ctx.globals.push(MAYBE);
+      }
+    }
+  }
 
   if (lay.rails) {
     for (const f of rfs) {
-      if (!/(^|\/)config\/routes\.rb$/.test(f.path) || !/\.routes\.draw\b/.test(f.src.masked)) continue;
+      if (!ROUTES_FILE.test(f.path) || !/\.routes\.draw\b/.test(f.src.masked)) continue;
       const root = f.path.slice(0, f.path.length - "config/routes.rb".length);
+      // an engine's routes are served under the host's `mount` prefix (listed there), so its own file is not walked
+      const eng = /\bEngine\.routes\.draw\b/.exec(f.src.masked);
+      if (eng && !/\.application\.routes\.draw\b/.test(f.src.masked)) { coverOnce(ctx, f.path, lineAt(f.src, eng.index), "mount_unresolved"); continue; }
       const appRb = ctx.files.get(`${root}config/application.rb`);
       const rc: RailsCtx = { root, apiOnly: !!appRb && /\bconfig\.api_only\s*=\s*true\b/.test(appRb.src.masked), concerns: new Map(), drawing: [f.path] };
       const scope: Scope = { path: [], ns: [], mod: [], ctrl: null, res: null, mode: "nest", guards: [], dynamic: false, shallow: false };
       walkRoutes(ctx, rc, f, 0, f.src.masked.length, scope, 0);
     }
   }
-  if (lay.sinatra) for (const f of rfs) mapSinatraFile(ctx, f, rfs);
+  if (lay.sinatra) mapSinatra(ctx, rfs);
   return { detected, found: ctx.found, uncovered: ctx.uncovered, app, depTags, rateLimitAnywhere };
 }
 
 function cover(ctx: Ctx, file: string, line: number, reason: CoverageReason, method?: string): void {
   ctx.uncovered.push(method ? { file, line, reason, method } : { file, line, reason });
+}
+/** one entry per site and reason (a cut site is listed once, however many routes it would have generated). */
+function coverOnce(ctx: Ctx, file: string, line: number, reason: CoverageReason, method?: string): void {
+  const k = `${file}\0${line}\0${reason}`;
+  if (ctx.cut.has(k)) return;
+  ctx.cut.add(k);
+  cover(ctx, file, line, reason, method);
+}
+/** the walk budget or the route cap is spent: list the site and stop walking. */
+function spent(ctx: Ctx, file: string, line: number): boolean {
+  if (ctx.steps <= MAX_STEPS && ctx.count < MAX_EXPANDED) return false;
+  coverOnce(ctx, file, line, "mount_unresolved");
+  return true;
 }
 
 function segsOf(path: string): string[] {
@@ -276,11 +348,7 @@ function segsOf(path: string): string[] {
 function emit(ctx: Ctx, at: { file: string; line: number }, method: Method, segs: string[], h: {
   code: string; masked: string; extraCode: string; extraMasked: string; guards: RbGuard[]; bodyKnown: boolean; rateYes: boolean; authz: boolean;
 }): void {
-  if (ctx.count >= MAX_EXPANDED) {
-    const k = `${at.file}\0${at.line}`;
-    if (!ctx.cut.has(k)) { ctx.cut.add(k); cover(ctx, at.file, at.line, "mount_unresolved", method); }
-    return;
-  }
+  if (ctx.count >= MAX_EXPANDED) { coverOnce(ctx, at.file, at.line, "mount_unresolved", method); return; }
   ctx.count++;
   const shape = shapeOf(segs);
   const params = segs.filter((s) => s.startsWith(":") || s.startsWith("*")).map((s) => s.slice(1)).filter((s) => /^\w{1,64}$/.test(s));
@@ -288,9 +356,29 @@ function emit(ctx: Ctx, at: { file: string; line: number }, method: Method, segs
   ctx.found.push({ file: at.file, line: at.line, method, segments: segs, code: h.code, masked: h.masked, wrappers: "", imports: [], bodyKnown: h.bodyKnown, facts, lang: "ruby" });
 }
 
+const DEF_KIND = new WeakMap<Def, GuardKind>();
+/** what a filter / helper def amounts to, worked out once per def. */
+function defKind(d: Def): GuardKind {
+  let k = DEF_KIND.get(d);
+  if (k === undefined) { k = bodyKind(defText(d), namedKind(d.name)); DEF_KIND.set(d, k); }
+  return k;
+}
+/** A filter, callback or helper body decides (review items 7 and 8): an identity check gives its kind; a conventional
+ *  guard name counts only when the body refuses the request or defers to `super`; a body that refuses without saying
+ *  who is "maybe" (never "clear"); a stub or a body that never refuses is never a guard ("maybe" when guard-named). */
+function bodyKind(t: { code: string; masked: string }, named: GuardKind | null): GuardKind {
+  const body = classifyText(t.masked, t.code);
+  if (STRENGTH[body] >= STRENGTH.session) return body;
+  const refuses = REFUSE.test(t.masked);
+  if (named && (refuses || /(?<![\w.:@$])super(?![\w:?!])/.test(t.masked))) return named;
+  if (body === "maybe" || refuses || named) return "maybe";
+  return "clear";
+}
+
 /** guard helpers a body calls (bare `name` / `name!` / `name(...)` calls resolved through `find`); clear helpers are
- *  folded into the extra text (strong params, loaders). One level deep, capped. */
-function helperCalls(masked: string, find: (n: string) => Def | null, self: string): { guards: RbGuard[]; code: string; masked: string } {
+ *  folded into the extra text (strong params, loaders). A guard helper called under a condition is weak. One level
+ *  deep, capped. */
+function helperCalls(masked: string, find: Find, self: string): { guards: RbGuard[]; code: string; masked: string } {
   const guards: RbGuard[] = [];
   let code = "", mk = "";
   const seen = new Set<string>();
@@ -301,30 +389,39 @@ function helperCalls(masked: string, find: (n: string) => Def | null, self: stri
     if (seen.size > 256) break;
     const d = find(n);
     if (!d) continue;
-    const t = defText(d);
-    const k = strongest(classifyText(t.masked, t.code), namedKind(n));
-    if (k === "clear") { code += "\n" + t.code; mk += "\n" + t.masked; } else guards.push({ kind: k, weak: k === "maybe" });
+    if (d === "ambiguous") { guards.push(MAYBE); continue; }
+    const k = defKind(d);
+    if (k === "clear") { const t = defText(d); code += "\n" + t.code; mk += "\n" + t.masked; }
+    else guards.push({ kind: k, weak: k === "maybe" || !certainAt(masked, m.index!, n.length) });
   }
   return { guards, code, masked: mk };
 }
 
-/** a body's kind beats a name only when the body proves a guard; otherwise a conventional guard name counts. */
-function strongest(body: GuardKind, named: GuardKind | null): GuardKind {
-  if (STRENGTH[body] >= STRENGTH.session) return body;
-  return named ?? body;
-}
-
 /* ------------------------------------------------------------------ Rails: controllers ------------------------------------------------------------------ */
 
-function resolveConst(ctx: Ctx, name: string, ns: string[], near: string): ClassInfo | null {
+function ownerRoot(ctx: Ctx, path: string): string | null {
+  for (const r of ctx.roots) if (path.startsWith(r)) return r;
+  return null;
+}
+
+/** A constant as Rails would load it for the app at `root`: only classes under that root's `app/` or `lib/` (never
+ *  another app's, an engine's, or a stray file Rails never loads). Defined more than once there (a reopened class, a
+ *  decorator): "ambiguous". Never falls back to another root. */
+function resolveConst(ctx: Ctx, name: string, ns: string[], root: string): Resolved {
   for (let i = ns.length; i >= 0; i--) {
     const l = ctx.classes.get([...ns.slice(0, i), name].join("::"));
-    if (l && l.length) return l.find((c) => c.file.path.startsWith(near)) ?? l[0];
+    if (!l || !l.length) continue;
+    const mine = l.filter((c) => ownerRoot(ctx, c.file.path) === root && (c.file.path.startsWith(`${root}app/`) || c.file.path.startsWith(`${root}lib/`)));
+    if (mine.length === 1) return mine[0];
+    if (mine.length > 1) return "ambiguous";
   }
   return null;
 }
 
 interface Chain { guards: RbGuard[]; extraCode: string; extraMasked: string; rate: boolean; authz: boolean; find: (n: string) => Def | null }
+/** a module whose callbacks are added in a way not read here (old-style `def self.included(base)`, `class_eval`). */
+const UNREAD_HOOK = /\bdef\s+self\.(?:included|prepended|extended)\b|\bclass_(?:eval|exec)\b|(?<![\w.])base\.\w/;
+const CANCAN_SKIP = new Set(["skip_load_and_authorize_resource", "skip_authorize_resource", "skip_load_resource"]);
 
 function chainFor(ctx: Ctx, cls: ClassInfo, action: string, root: string): Chain {
   const lineage: ClassInfo[] = [];
@@ -338,32 +435,42 @@ function chainFor(ctx: Ctx, cls: ClassInfo, action: string, root: string): Chain
     if (!sup) { unknown = true; break; }
     if (RAILS_ROOTS.has(sup)) break;
     const p = resolveConst(ctx, sup, c.ns, root);
-    if (!p) { unknown = true; break; }
+    if (!p || p === "ambiguous") { unknown = true; break; }
     c = p;
   }
   const scopes: Map<string, Def>[] = [];
   const active = new Map<string, { weak: boolean; inline: { code: string; masked: string } | null; kind?: GuardKind }>();
-  let rate = false, authz = false, weakInclude = false, dyn = 0;
-  const run = (c: ClassInfo, stmts: Stmt[], depth: number, mods: Map<string, Def>[]) => {
+  let rate = false, authz = false, authzMaybe = false, weakInclude = false, weakAll = false, dyn = 0;
+  const run = (c: ClassInfo, stmts: Stmt[], depth: number, mods: Map<string, Def>[], condAll: boolean) => {
     for (const s of stmts) {
       const h = s.head;
+      const cond = condAll || s.cond;
       if (h === "include" || h === "prepend") {
-        for (const a of positional(parseArgs(c.file, s.argsFrom, s.argsTo))) {
+        for (const a of positional(argsOf(c.file, s))) {
           const nm = constName(a.val);
           if (!nm) continue;
           const m = resolveConst(ctx, nm, c.ns, root);
-          if (m && m.isModule && depth < 4) { mods.push(m.defs); if (m.included) run(m, m.included, depth + 1, mods); }
-          else if (!m && !BENIGN_INCLUDE.test(nm) && AUTHISH_CONST.test(nm)) weakInclude = true;
+          if (m === "ambiguous") { weakInclude = true; continue; }
+          if (m && m.isModule) {
+            if (depth >= 4) { weakInclude = true; continue; }
+            mods.push(m.defs);
+            if (m.included) run(m, m.included, depth + 1, mods, cond);
+            const all = m.file.src.masked.slice(m.block.start, m.block.end);
+            if (UNREAD_HOOK.test(all)) { weakInclude = true; if (/\bskip_\w{0,30}(?:action|filter|callback|resource)\b/.test(all)) weakAll = true; }
+          } else if (!m && !BENIGN_INCLUDE.test(nm) && AUTHISH_CONST.test(nm)) weakInclude = true;
         }
         continue;
       }
       const isBefore = BEFORE.has(h), isSkip = SKIP.has(h);
-      if (!isBefore && !isSkip && h !== "allow_unauthenticated_access" && h !== "http_basic_authenticate_with" && h !== "rate_limit"
+      if (!isBefore && !isSkip && !CANCAN_SKIP.has(h) && h !== "allow_unauthenticated_access" && h !== "http_basic_authenticate_with" && h !== "rate_limit"
         && h !== "load_and_authorize_resource" && h !== "authorize_resource") continue;
-      const args = parseArgs(c.file, s.argsFrom, s.argsTo);
-      const ap = applies(args, action);
+      const args = argsOf(c.file, s);
+      let ap = applies(args, action);
+      // inside `if ENV[…]` / `unless` / `case` / `begin`: it may not run
+      if (cond && ap === "yes") ap = "maybe";
       if (h === "rate_limit") { if (ap === "yes") rate = true; continue; }
-      if (h === "load_and_authorize_resource" || h === "authorize_resource") { if (ap !== "no") authz = true; continue; }
+      if (h === "load_and_authorize_resource" || h === "authorize_resource") { if (ap === "yes") authz = true; else if (ap === "maybe") authzMaybe = true; continue; }
+      if (CANCAN_SKIP.has(h)) { if (ap !== "no") { authz = false; if (ap === "maybe") authzMaybe = true; } continue; }
       if (h === "http_basic_authenticate_with") { if (ap !== "no") active.set("#basic", { weak: ap === "maybe", inline: null, kind: "session" }); continue; }
       const names: string[] = [];
       const inlines: { code: string; masked: string }[] = [];
@@ -386,25 +493,26 @@ function chainFor(ctx: Ctx, cls: ClassInfo, action: string, root: string): Chain
       if (ap !== "no") for (const t of inlines) active.set(`#inline${dyn++}`, { weak: ap === "maybe", inline: t });
     }
   };
-  for (const c of lineage) { const mods: Map<string, Def>[] = []; run(c, c.stmts, 0, mods); scopes.push(...mods, c.defs); }
+  for (const c of lineage) { const mods: Map<string, Def>[] = []; run(c, c.stmts, 0, mods, false); scopes.push(...mods, c.defs); }
+  // a module may skip callbacks in code not read here: nothing before it is certain
+  if (weakAll) for (const a of active.values()) a.weak = true;
   const find = (n: string): Def | null => { for (let i = scopes.length - 1; i >= 0; i--) { const d = scopes[i].get(n); if (d) return d; } return null; };
   const guards: RbGuard[] = [];
   let extraCode = "", extraMasked = "";
   for (const [name, a] of active) {
     let kind: GuardKind;
     if (a.kind) kind = a.kind;
-    else if (a.inline) kind = classifyText(a.inline.masked, a.inline.code);
+    else if (a.inline) kind = bodyKind(a.inline, null);
     else {
       const d = find(name);
       if (d) {
-        const t = defText(d);
-        kind = strongest(classifyText(t.masked, t.code), namedKind(name));
-        if (kind === "clear") { extraCode += "\n" + t.code; extraMasked += "\n" + t.masked; }
+        kind = defKind(d);
+        if (kind === "clear") { const t = defText(d); extraCode += "\n" + t.code; extraMasked += "\n" + t.masked; }
       } else kind = namedKind(name) ?? (CLEAR_CALLBACKS.test(name) ? "clear" : "maybe");
     }
     if (kind !== "clear") guards.push({ kind, weak: a.weak || kind === "maybe" });
   }
-  if (unknown || weakInclude) guards.push(MAYBE);
+  if (unknown || weakInclude || authzMaybe) guards.push(MAYBE);
   return { guards, extraCode, extraMasked, rate, authz, find };
 }
 
@@ -428,36 +536,53 @@ function plural(w: string): string {
   return w + "s";
 }
 
+/** the chain, the action body and its helper calls for one controller action, worked out once. */
+function memoFor(ctx: Ctx, cls: ClassInfo, action: string, root: string): Memo {
+  let byAction = ctx.memo.get(cls);
+  if (!byAction) { byAction = new Map(); ctx.memo.set(cls, byAction); }
+  let m = byAction.get(action);
+  if (!m) {
+    const chain = chainFor(ctx, cls, action, root);
+    const d = chain.find(action);
+    const body = d ? defText(d) : { code: "", masked: "" };
+    m = { chain, body, bodyKnown: !!d, hc: d ? helperCalls(body.masked, chain.find, action) : { guards: [], code: "", masked: "" } };
+    byAction.set(action, m);
+  }
+  return m;
+}
+
 function railsRoute(ctx: Ctx, rc: RailsCtx, at: { file: string; line: number }, method: Method, segs: string[], ctrl: string | null, action: string | null, sc: Scope): void {
+  // past the cap nothing is worked out: the site is listed
+  if (ctx.count >= MAX_EXPANDED) { coverOnce(ctx, at.file, at.line, "mount_unresolved", method); return; }
   const guards = [...sc.guards];
   let body = { code: "", masked: "" }, extraCode = "", extraMasked = "", bodyKnown = false, rate = false, authz = false;
-  const cls = ctrl ? resolveConst(ctx, ctrl.replace(/^\//, "").split("/").map(camel).join("::") + "Controller", [], rc.root) : null;
+  const r = ctrl ? resolveConst(ctx, ctrl.replace(/^\//, "").split("/").map(camel).join("::") + "Controller", [], rc.root) : null;
+  const cls = r && r !== "ambiguous" ? r : null;
   if (!cls || !action) guards.push(MAYBE);
   else {
-    const ch = chainFor(ctx, cls, action, rc.root);
-    guards.push(...ch.guards);
-    extraCode = ch.extraCode; extraMasked = ch.extraMasked; rate = ch.rate; authz = ch.authz;
-    const d = ch.find(action);
-    if (d) {
-      bodyKnown = true;
-      body = defText(d);
-      const hc = helperCalls(body.masked, ch.find, action);
-      guards.push(...hc.guards);
-      extraCode += hc.code; extraMasked += hc.masked;
-    }
+    const m = memoFor(ctx, cls, action, rc.root);
+    guards.push(...m.chain.guards, ...m.hc.guards);
+    extraCode = m.chain.extraCode + m.hc.code; extraMasked = m.chain.extraMasked + m.hc.masked;
+    rate = m.chain.rate; authz = m.chain.authz; body = m.body; bodyKnown = m.bodyKnown;
   }
   emit(ctx, at, method, segs, { ...body, extraCode, extraMasked, guards, bodyKnown, rateYes: rate, authz });
 }
 
 function walkRoutes(ctx: Ctx, rc: RailsCtx, rf: RbFile, from: number, to: number, sc: Scope, depth: number): void {
-  if (!rf.src.blocksOk || depth > MAX_DEPTH) { cover(ctx, rf.path, lineAt(rf.src, from), "mount_unresolved"); return; }
-  for (const s of statements(rf, from, to)) routeStmt(ctx, rc, rf, s, sc, depth);
+  const line = lineAt(rf.src, from);
+  if (!rf.src.blocksOk || depth > MAX_DEPTH) { coverOnce(ctx, rf.path, line, "mount_unresolved"); return; }
+  if (spent(ctx, rf.path, line)) return;
+  const st = statements(rf, from, to);
+  ctx.steps += st.length + 1;
+  for (const s of st) routeStmt(ctx, rc, rf, s, sc, depth);
 }
 
 function routeStmt(ctx: Ctx, rc: RailsCtx, rf: RbFile, s: Stmt, sc: Scope, depth: number): void {
   const at = { file: rf.path, line: s.line };
   const h = s.head;
   const inner = (child: Scope) => { if (s.block) walkRoutes(ctx, rc, rf, s.block.start + 2, innerEnd(rf, s.block), child, depth + 1); };
+  // a scope not read exactly: each route in it is listed at its own line (dynamic), or the statement when it has no block
+  const dynScope = () => { if (s.block) inner({ ...sc, dynamic: true }); else cover(ctx, at.file, at.line, "dynamic_path"); };
   if (h === "" || /^(?:if|unless|else|elsif|case|when|begin|while|until|for|direct|resolve|end)$/.test(h)) { if (s.block) inner({ ...sc, dynamic: true }); return; }
   if (/^[A-Z]/.test(h)) {
     const t = rf.src.masked.slice(s.start, s.start + 160);
@@ -466,13 +591,13 @@ function routeStmt(ctx: Ctx, rc: RailsCtx, rf: RbFile, s: Stmt, sc: Scope, depth
     else if (s.block) inner({ ...sc, dynamic: true });
     return;
   }
-  const args = parseArgs(rf, s.argsFrom, s.argsTo);
+  const args = argsOf(rf, s);
   const pos = positional(args);
   switch (h) {
     case "namespace": {
       const n = pos[0] ? str(pos[0].val) : null;
       const p = opt(args, "path"), md = opt(args, "module");
-      if (n === null || (p && str(p) === null) || (md && str(md) === null)) { cover(ctx, at.file, at.line, "dynamic_path"); return; }
+      if (n === null || (p && str(p) === null) || (md && str(md) === null)) { dynScope(); return; }
       const ps = segsOf(str(p) ?? n);
       inner({ ...sc, path: [...sc.path, ...ps], ns: [...sc.ns, ...ps], mod: [...sc.mod, ...(str(md) ?? n).split("/")], res: null, mode: "nest", ctrl: null });
       return;
@@ -480,7 +605,7 @@ function routeStmt(ctx: Ctx, rc: RailsCtx, rf: RbFile, s: Stmt, sc: Scope, depth
     case "scope": {
       const p = pos[0] ? pos[0].val : opt(args, "path");
       const md = opt(args, "module"), c = opt(args, "controller");
-      if ((p && str(p) === null) || (md && str(md) === null) || (c && str(c) === null)) { cover(ctx, at.file, at.line, "dynamic_path"); return; }
+      if ((p && str(p) === null) || (md && str(md) === null) || (c && str(c) === null)) { dynScope(); return; }
       const ps = p ? segsOf(str(p)!) : [];
       const cons = opt(args, "constraints");
       inner({ ...sc, path: [...sc.path, ...ps], ns: [...sc.ns, ...ps], mod: md ? [...sc.mod, ...str(md)!.split("/")] : sc.mod, ctrl: c ? str(c) : sc.ctrl,
@@ -489,7 +614,7 @@ function routeStmt(ctx: Ctx, rc: RailsCtx, rf: RbFile, s: Stmt, sc: Scope, depth
     }
     case "controller": {
       const c = pos[0] ? str(pos[0].val) : null;
-      if (c === null) { cover(ctx, at.file, at.line, "dynamic_path"); return; }
+      if (c === null) { dynScope(); return; }
       inner({ ...sc, ctrl: c });
       return;
     }
@@ -508,11 +633,15 @@ function routeStmt(ctx: Ctx, rc: RailsCtx, rf: RbFile, s: Stmt, sc: Scope, depth
       return;
     }
     case "concern": { const n = pos[0] ? str(pos[0].val) : null; if (n !== null && s.block) rc.concerns.set(n, { rf, from: s.block.start + 2, to: innerEnd(rf, s.block) }); return; }
-    case "concerns": { for (const n of list(pos[0]?.val) ?? []) useConcern(ctx, rc, n, sc, depth, at); return; }
+    case "concerns": {
+      for (const a of pos) { const l = list(a.val); if (!l) { cover(ctx, at.file, at.line, "mount_unresolved"); continue; } for (const n of l) useConcern(ctx, rc, n, sc, depth, at); }
+      return;
+    }
     case "draw": {
       const n = pos[0] ? str(pos[0].val) : null;
       const target = n === null ? null : ctx.files.get(`${rc.root}config/routes/${n}.rb`);
       if (!target || rc.drawing.length > MAX_DRAW || rc.drawing.includes(target.path)) { cover(ctx, at.file, at.line, "mount_unresolved"); return; }
+      if (spent(ctx, at.file, at.line)) return;
       rc.drawing.push(target.path);
       walkRoutes(ctx, rc, target, 0, target.src.masked.length, sc, depth + 1);
       rc.drawing.pop();
@@ -543,7 +672,9 @@ function routeStmt(ctx: Ctx, rc: RailsCtx, rf: RbFile, s: Stmt, sc: Scope, depth
 
 function useConcern(ctx: Ctx, rc: RailsCtx, name: string, sc: Scope, depth: number, at: { file: string; line: number }): void {
   const c = rc.concerns.get(name);
-  if (!c || depth > MAX_DEPTH) { cover(ctx, at.file, at.line, "mount_unresolved"); return; }
+  if (!c || depth > MAX_DEPTH) { coverOnce(ctx, at.file, at.line, "mount_unresolved"); return; }
+  // a fan-out of concerns grows exponentially with depth: the walk budget and the route cap stop it at the use site
+  if (spent(ctx, at.file, at.line)) return;
   walkRoutes(ctx, rc, c.rf, c.from, c.to, sc, depth + 1);
 }
 
@@ -551,6 +682,7 @@ function resources(ctx: Ctx, rc: RailsCtx, rf: RbFile, s: Stmt, sc: Scope, depth
   const at = { file: rf.path, line: s.line };
   const pos = positional(args);
   const names = pos.map((a) => str(a.val));
+  sc = withConstraints(sc, args);
   const only = opt(args, "only"), except = opt(args, "except");
   if (sc.dynamic || !names.length || names.some((n) => n === null) || (only && !list(only)) || (except && !list(except))
     || ["path", "controller", "module", "param"].some((k) => { const v = opt(args, k); return v !== undefined && str(v) === null; })) {
@@ -583,7 +715,14 @@ function resources(ctx: Ctx, rc: RailsCtx, rf: RbFile, s: Stmt, sc: Scope, depth
   }
 }
 
+/** a `constraints:` lambda, proc or class (not a literal hash) MAY refuse the caller: it blocks a "none". */
+function withConstraints(sc: Scope, args: Arg[]): Scope {
+  const cons = opt(args, "constraints");
+  return cons && !(cons.t === "dyn" && cons.raw.startsWith("{")) ? { ...sc, guards: [...sc.guards, MAYBE] } : sc;
+}
+
 function verbRoute(ctx: Ctx, rc: RailsCtx, s: Stmt, at: { file: string; line: number }, h: string, args: Arg[], sc: Scope): void {
+  sc = withConstraints(sc, args);
   let methods: Method[] = [];
   const bad: string[] = [];
   if (h === "match") {
@@ -625,27 +764,97 @@ function verbRoute(ctx: Ctx, rc: RailsCtx, s: Stmt, at: { file: string; line: nu
 
 const SINATRA_FILE = /^[ \t]*require[ \t(]+["']sinatra(?:\/base)?["']|<[ \t]*(?:::)?Sinatra::(?:Base|Application)\b|\bSinatra\.new\b/m;
 const SINATRA_VERBS = new Set(["get", "post", "put", "patch", "delete", "head", "options", "link", "unlink"]);
-interface SFilter { pattern: string[] | null | "dyn"; body: { code: string; masked: string } }
+const SINATRA_BASE = /^Sinatra::(?:Base|Application)$/;
+/** a `before` filter, its kind worked out once when it is collected; `weak` when a keyword condition (`provides:`,
+ *  `host_name:`, `agent:` …) or an enclosing `if` lets some requests skip it. */
+interface SFilter { pattern: string[] | null | "dyn"; kind: GuardKind; weak: boolean }
 
-function mapSinatraFile(ctx: Ctx, rf: RbFile, all: RbFile[]): void {
-  if (!rf.src.blocksOk || !SINATRA_FILE.test(rf.src.code)) return;
-  const helpers = new Map<string, Def>();
-  for (const f of all) if (SINATRA_FILE.test(f.src.code) || f === rf) for (const d of f.defs) if (!helpers.has(d.name)) helpers.set(d.name, d);
-  const find = (n: string) => helpers.get(n) ?? null;
-  const ranges: [number, number][] = [[0, rf.src.masked.length]];
-  for (const c of rf.classes) if (c.superName && /^Sinatra::(?:Base|Application)$/.test(c.superName)) ranges.push([stmtEnd(rf.src.masked, c.block.start), innerEnd(rf, c.block)]);
-  for (const [a, b] of ranges) {
-    const globals: RbGuard[] = [];
-    for (const s of statements(rf, a, b)) {
-      if (s.head !== "use") continue;
-      const v = positional(parseArgs(rf, s.argsFrom, s.argsTo))[0];
-      const nm = v ? constName(v.val) : null;
-      if (!nm) continue;
-      if (/^Rack::Auth::(?:Basic|Digest::MD5)$/.test(nm)) globals.push({ kind: "session", weak: false });
-      else if (AUTHISH_CONST.test(nm) && !/^Rack::Session::\w+$/.test(nm)) globals.push(MAYBE);
-    }
-    walkSinatra(ctx, rf, a, b, [], [], globals, find, 0);
+/** A class's ancestors below Sinatra::Base / Sinatra::Application (root first; [] for a direct subclass), or null when
+ *  the class is not proven a Sinatra app (no superclass, or one not resolved to exactly one class). */
+function sinatraLine(ctx: Ctx, c: ClassInfo): ClassInfo[] | null {
+  const line: ClassInfo[] = [];
+  let cur = c;
+  for (let i = 0; i < 16; i++) {
+    const sup = cur.superName;
+    if (!sup) return null;
+    if (SINATRA_BASE.test(sup)) return line;
+    let l: ClassInfo[] | undefined;
+    for (let k = cur.ns.length; k >= 0 && !l; k--) l = ctx.classes.get([...cur.ns.slice(0, k), sup].join("::"));
+    if (!l || l.length !== 1 || l[0] === c || line.includes(l[0])) return null;
+    cur = l[0];
+    line.unshift(cur);
   }
+  return null;
+}
+
+function mapSinatra(ctx: Ctx, rfs: RbFile[]): void {
+  const lines = new Map<ClassInfo, ClassInfo[] | null>();
+  const lineOf = (c: ClassInfo) => { if (!lines.has(c)) lines.set(c, sinatraLine(ctx, c)); return lines.get(c)!; };
+  const sin = rfs.filter((f) => f.src.blocksOk && !CONFIG_RU.test(f.path) && (SINATRA_FILE.test(f.src.code) || f.classes.some((c) => lineOf(c) !== null)));
+  // helpers indexed once across the Sinatra files: a name defined in more than one file is ambiguous
+  for (const f of sin) for (const d of f.defs) { const l = ctx.sinHelpers.get(d.name) ?? []; if (l.length < 2 && !l.some((x) => x.file === f)) l.push(d); ctx.sinHelpers.set(d.name, l); }
+  for (const rf of sin) {
+    const own = new Map<string, Def>();
+    for (const d of rf.defs) if (!own.has(d.name)) own.set(d.name, d);
+    const find: Find = (n) => { const d = own.get(n); if (d) return d; const l = ctx.sinHelpers.get(n); return !l ? null : l.length === 1 ? l[0] : "ambiguous"; };
+    mapSinatraFile(ctx, rf, find, lineOf);
+  }
+}
+
+function mapSinatraFile(ctx: Ctx, rf: RbFile, find: Find, lineOf: (c: ClassInfo) => ClassInfo[] | null): void {
+  const len = rf.src.masked.length;
+  walkSinatra(ctx, rf, 0, len, [], [], usesOf(rf, 0, len), find, 0, false);
+  for (const c of rf.classes) {
+    const from = stmtEnd(rf.src.masked, c.block.start), to = innerEnd(rf, c.block);
+    const line = lineOf(c);
+    if (line === null) {
+      // not proven a Sinatra app (a subclass of something not read, a module): its routes are listed, never dropped
+      for (const s of statements(rf, from, to)) if (SINATRA_VERBS.has(s.head)) coverOnce(ctx, rf.path, s.line, "mount_unresolved", VERB[s.head]);
+      continue;
+    }
+    // a subclass inherits its ancestors' `before` filters and middleware
+    const inherited: SFilter[] = [], globals: RbGuard[] = [];
+    for (const a of line) {
+      const af = stmtEnd(a.file.src.masked, a.block.start), ab = innerEnd(a.file, a.block);
+      globals.push(...usesOf(a.file, af, ab));
+      inherited.push(...filtersOf(a.file, statements(a.file, af, ab), [], find));
+    }
+    globals.push(...usesOf(rf, from, to));
+    walkSinatra(ctx, rf, from, to, [], inherited, globals, find, 0, false);
+  }
+}
+
+/** Rack middleware at one level: Rack::Auth::Basic guards; an auth-like `use` MAY. */
+function usesOf(rf: RbFile, a: number, b: number): RbGuard[] {
+  const out: RbGuard[] = [];
+  for (const s of statements(rf, a, b)) {
+    if (s.head !== "use") continue;
+    const v = positional(argsOf(rf, s))[0];
+    const nm = v ? constName(v.val) : null;
+    if (!nm) continue;
+    if (/^Rack::Auth::(?:Basic|Digest::MD5)$/.test(nm)) out.push(s.cond ? MAYBE : { kind: "session", weak: false });
+    else if (AUTHISH_CONST.test(nm) && !/^Rack::Session::\w+$/.test(nm)) out.push(MAYBE);
+  }
+  return out;
+}
+
+/** `before` filters at one level, each classified once (filters apply wherever they are written in the scope). */
+function filtersOf(rf: RbFile, stmts: Stmt[], prefix: string[], find: Find): SFilter[] {
+  const out: SFilter[] = [];
+  for (const s of stmts) {
+    if (s.head !== "before" || !s.block) continue;
+    const args = argsOf(rf, s);
+    const p = positional(args)[0];
+    const v = p ? str(p.val) : null;
+    const t = text(rf, s.block.start + 2, innerEnd(rf, s.block));
+    let kind = bodyKind(t, null);
+    for (const g of helperCalls(t.masked, find, "").guards) {
+      if (!g.weak && STRENGTH[g.kind] > STRENGTH[kind]) kind = g.kind;
+      else if (kind === "clear") kind = "maybe";
+    }
+    out.push({ pattern: !p ? null : v === null || p.val.t !== "str" ? "dyn" : [...prefix, ...segsOf(v)], kind, weak: s.cond || args.some((a) => a.key !== null) });
+  }
+  return out;
 }
 
 /** a Sinatra (Mustermann) filter pattern against a route template: "*" at the end matches the rest, ":x" one segment. */
@@ -664,44 +873,49 @@ export function sinatraMatch(pat: string[], route: string[]): "full" | "none" | 
   return i === route.length ? "full" : "none";
 }
 
-function walkSinatra(ctx: Ctx, rf: RbFile, from: number, to: number, prefix: string[], inherited: SFilter[], globals: RbGuard[], find: (n: string) => Def | null, depth: number): void {
-  if (depth > MAX_DEPTH) { cover(ctx, rf.path, lineAt(rf.src, from), "mount_unresolved"); return; }
+function walkSinatra(ctx: Ctx, rf: RbFile, from: number, to: number, prefix: string[], inherited: SFilter[], globals: RbGuard[], find: Find, depth: number, dynamic: boolean): void {
+  if (depth > MAX_DEPTH || ctx.steps > MAX_STEPS) { coverOnce(ctx, rf.path, lineAt(rf.src, from), "mount_unresolved"); return; }
   const stmts = statements(rf, from, to);
-  const filters = [...inherited];
-  // filters apply wherever they are written in the scope, so collect them first
-  for (const s of stmts) {
-    if (s.head !== "before" || !s.block) continue;
-    const p = positional(parseArgs(rf, s.argsFrom, s.argsTo))[0];
-    const v = p ? str(p.val) : null;
-    filters.push({ pattern: !p ? null : v === null || p.val.t !== "str" ? "dyn" : [...prefix, ...segsOf(v)], body: text(rf, s.block.start + 2, innerEnd(rf, s.block)) });
-  }
+  ctx.steps += stmts.length + 1;
+  const filters = [...inherited, ...filtersOf(rf, stmts, prefix, find)];
   for (const s of stmts) {
     const at = { file: rf.path, line: s.line };
     if (s.head === "namespace" && s.block) {
-      const p = positional(parseArgs(rf, s.argsFrom, s.argsTo))[0];
+      const p = positional(argsOf(rf, s))[0];
       const v = p && p.val.t === "str" ? p.val.v : null;
-      if (v === null) { cover(ctx, at.file, at.line, "dynamic_path"); continue; }
-      walkSinatra(ctx, rf, s.block.start + 2, innerEnd(rf, s.block), [...prefix, ...segsOf(v)], filters, globals, find, depth + 1);
+      if (v === null) { walkSinatra(ctx, rf, s.block.start + 2, innerEnd(rf, s.block), prefix, filters, globals, find, depth + 1, true); continue; }
+      walkSinatra(ctx, rf, s.block.start + 2, innerEnd(rf, s.block), [...prefix, ...segsOf(v)], filters, globals, find, depth + 1, dynamic);
       continue;
     }
-    if (!SINATRA_VERBS.has(s.head) || !s.block) continue;
-    const method = VERB[s.head];
-    if (!method) { cover(ctx, at.file, at.line, "unsupported_method", s.head.toUpperCase()); continue; }
-    const p = positional(parseArgs(rf, s.argsFrom, s.argsTo))[0];
-    if (!p || p.val.t !== "str") { cover(ctx, at.file, at.line, "dynamic_path", method); continue; }
-    const segs = [...prefix, ...segsOf(p.val.v)].slice(0, MAX_SEGS);
-    const body = text(rf, s.block.start + 2, innerEnd(rf, s.block));
-    const guards: RbGuard[] = [...globals];
-    for (const f of filters) {
-      const m = f.pattern === null ? "full" : f.pattern === "dyn" ? "partial" : sinatraMatch(f.pattern, segs);
-      if (m === "none") continue;
-      const hc = helperCalls(f.body.masked, find, "");
-      let kind = classifyText(f.body.masked, f.body.code);
-      for (const g of hc.guards) if (STRENGTH[g.kind] > STRENGTH[kind]) kind = g.kind;
-      if (kind !== "clear") guards.push({ kind, weak: m === "partial" || kind === "maybe" });
+    if (SINATRA_VERBS.has(s.head)) {
+      const method = VERB[s.head];
+      if (!method) { cover(ctx, at.file, at.line, "unsupported_method", s.head.toUpperCase()); continue; }
+      if (!s.block) { coverOnce(ctx, at.file, at.line, "mount_unresolved", method); continue; }
+      const p = positional(argsOf(rf, s))[0];
+      if (dynamic || !p || p.val.t !== "str") { cover(ctx, at.file, at.line, "dynamic_path", method); continue; }
+      if (ctx.count >= MAX_EXPANDED) { coverOnce(ctx, at.file, at.line, "mount_unresolved", method); continue; }
+      const segs = [...prefix, ...segsOf(p.val.v)].slice(0, MAX_SEGS);
+      const body = text(rf, s.block.start + 2, innerEnd(rf, s.block));
+      const guards: RbGuard[] = [...globals];
+      for (const f of filters) {
+        if (f.kind === "clear") continue;
+        const m = f.pattern === null ? "full" : f.pattern === "dyn" ? "partial" : sinatraMatch(f.pattern, segs);
+        if (m === "none") continue;
+        guards.push({ kind: f.kind, weak: f.weak || m === "partial" || f.kind === "maybe" });
+      }
+      const hc = helperCalls(body.masked, find, "");
+      guards.push(...hc.guards);
+      emit(ctx, at, method, segs, { ...body, extraCode: hc.code, extraMasked: hc.masked, guards, bodyKnown: true, rateYes: false, authz: false });
+      continue;
     }
-    const hc = helperCalls(body.masked, find, "");
-    guards.push(...hc.guards);
-    emit(ctx, at, method, segs, { ...body, extraCode: hc.code, extraMasked: hc.masked, guards, bodyKnown: true, rateYes: false, authz: false });
+    if (!s.block || s.head === "before" || s.head === "after") continue;
+    if (/\bSinatra\.new\b/.test(rf.src.masked.slice(s.start, s.block.start))) {
+      // `App = Sinatra.new do … end`: an app of its own (no filters from outside)
+      const a = s.block.start + 2, b = innerEnd(rf, s.block);
+      walkSinatra(ctx, rf, a, b, [], [], usesOf(rf, a, b), find, depth + 1, false);
+    } else {
+      // a loop or helper block (`%w[a b].each do |n| get "/#{n}" do … end end`): each route in it is listed
+      walkSinatra(ctx, rf, s.block.start + 2, innerEnd(rf, s.block), prefix, filters, globals, find, depth + 1, true);
+    }
   }
 }
