@@ -22,7 +22,7 @@
 export const SCHEMA_VERSION = 1 as const;
 
 /** Client versions the schema accepts (a fixed list, so the field cannot carry text). */
-export const CLIENT_VERSIONS = ["0.2.0", "0.2.1", "0.2.2", "0.2.3"] as const;
+export const CLIENT_VERSIONS = ["0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4"] as const;
 export const CLIENT_VERSION = "0.2.0" as const;
 
 export const FRAMEWORKS = [
