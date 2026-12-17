@@ -14,15 +14,22 @@
  * (nested and merged ones included); in actix-web `.wrap` covers every service of that App / Scope / Resource. Nodes
  * nothing consumes are roots. Expansion is memoised, cycle-safe and capped while it runs; every route site that was never
  * emitted (a cycle, the cap, a router nothing reaches) is listed as `mount_unresolved`, never dropped.
+ *
+ * Hardening (review of PR #19): brackets come from one per-file pair table (./source.ts); expansion is depth-capped (64),
+ * work-capped (entries copied, base copies included) and the route cap is charged once per emitted route; a wrap list per
+ * entry holds each kind at most once, so copies stay O(1). A router that flows into something the resolver cannot follow
+ * (a helper fn, a closure, a macro, a fn whose return is not a plain chain), a layer under `if` / `match` / `#[cfg]`, and
+ * an optional or presence-only check all read "maybe", never "none" and never a certain guard. The pack never throws:
+ * `mapRust` falls back to listing the Rust files as coverage.
  */
 import type { RepoFile } from "../../files.ts";
 import type { CoverageEntry, CoverageReason, FoundRoute } from "../../types.ts";
 import type { AppFacts, Method, Tri } from "../../summary-v1.ts";
 import { LIMITS } from "../../summary-v1.ts";
 import { shapeOf } from "../../facts.ts";
-import { lineAt, literalAt, matchClose, splitArgs } from "../../source.ts";
-import type { Source } from "../../source.ts";
-import { prepareRust } from "./source.ts";
+import { lineAt, literalAt, splitArgs } from "../../source.ts";
+import { prepareRust, rsClose, rsOpen, rsArgs, rsEnclosing } from "./source.ts";
+import type { RsSource } from "./source.ts";
 import { readCargo, rsDepTags, rsLayout, rsAppFacts, RS_RATE_CRATES } from "./manifest.ts";
 import { rsHandlerFacts, classifyGuardBody, RS_RATE } from "./facts.ts";
 import type { WrapFact, WrapKind } from "./facts.ts";
@@ -38,7 +45,7 @@ export interface RsMapResult {
 interface Span { start: number; end: number }
 interface Attr { start: number; end: number; name: string; open: number }
 interface FnDecl { rf: RsFile; name: string; at: number; params: Span; body: Span | null; attrs: Attr[] }
-interface RsFile { path: string; src: Source; uses: string[]; axum: boolean; actix: boolean; fns: FnDecl[] }
+interface RsFile { path: string; src: RsSource; byBody?: FnDecl[]; uses: string[]; axum: boolean; actix: boolean; fns: FnDecl[] }
 type Fw = "axum" | "app" | "scope" | "resource" | "cfg";
 type Base = { kind: "new"; pathArg: Span | null } | { kind: "var"; name: string } | { kind: "call"; name: string; qual: string } | { kind: "none" };
 interface Op { name: string; dot: number; open: number; args: Span[] }
@@ -48,6 +55,25 @@ interface Entry { method: Method | null; cov?: CoverageReason; covMethod?: strin
 
 const MAX_EXPANDED = LIMITS.maxRoutes * 2;
 const MAX_STEPS = 50_000;
+/** entries copied while expanding (base copies included): past it, expansion stops and the sweep lists the sites. */
+const MAX_WORK = 200_000;
+const MAX_DEPTH = 64;
+const MAYBE: WrapFact = { kind: "maybe", rate: false };
+/** ServiceBuilder ops that add no sign-in decision (tower / tower-http ServiceBuilderExt). Any other op reads "maybe". */
+const SB_CLEAR = new Set(["timeout", "concurrency_limit", "load_shed", "buffer", "rate_limit", "trace_for_http", "compression", "decompression",
+  "catch_panic", "sensitive_headers", "sensitive_request_headers", "sensitive_response_headers", "set_x_request_id", "propagate_x_request_id",
+  "request_body_limit", "into_inner", "check_clone", "check_service", "check_service_clone", "map_err", "map_response", "map_result"]);
+/** callees a router may be handed to without losing what wraps it. */
+const PASS_FNS = new Set(["serve", "run", "Ok", "Some", "spawn", "block_on"]);
+const PASS_QUAL_NEW = /(?:^|::)(?:HttpServer|Server|Box|Arc|Rc)$/;
+const FW_METHODS = new Set(["route", "nest", "merge", "layer", "route_layer", "nest_service", "route_service", "fallback", "fallback_service", "service",
+  "configure", "wrap", "wrap_fn", "serve", "with_state", "into_make_service", "into_make_service_with_connect_info", "to", "app_data", "default_service"]);
+/** std / common macros: never a route wrapper. */
+const STD_MACROS = new Set(["vec", "format", "println", "print", "eprintln", "write", "writeln", "json", "matches", "assert", "assert_eq", "assert_ne",
+  "debug_assert", "panic", "todo", "unimplemented", "unreachable", "concat", "include_str", "include_bytes", "env", "option_env", "info", "warn", "error",
+  "debug", "trace", "tracing", "anyhow", "bail", "ensure", "format_args", "dbg", "cfg", "html", "sqlx", "query", "query_as", "query_scalar", "select",
+  "join", "try_join", "pin", "lazy_static", "thread_local", "macro_rules", "stringify"]);
+const addWrap = (list: WrapFact[], w: WrapFact) => { if (!list.some((x) => x.kind === w.kind && x.rate === w.rate)) list.push(w); };
 const METHOD_FNS: Record<string, Method> = { get: "GET", post: "POST", put: "PUT", patch: "PATCH", delete: "DELETE" };
 const UNSUPPORTED = new Set(["head", "options", "trace", "connect"]);
 const AXUM_OP = /\.\s*(?:route|nest|merge|layer|route_layer|nest_service|route_service)\s*\(/g;
@@ -63,17 +89,46 @@ const CLEAR_TYPES = new Set(["State", "Data", "Path", "Query", "Multipart", "Mul
   "u8", "u16", "u32", "u64", "i32", "i64", "usize", "bool", "Version", "Extensions", "RawPathParams"]);
 const ID_NAME = /User|Claims|Session|Identity|Principal|Auth|Account|Caller|Member|Admin/;
 
+/** never throws into the mapper: on any failure the Rust files are listed as coverage (other packs are untouched). */
 export function mapRust(files: RepoFile[]): RsMapResult {
+  try { return mapRustUnsafe(files); } catch {
+    const srcs = files.filter((f) => f.path.endsWith(".rs"));
+    let detected = false;
+    try { detected = (() => { const l = rsLayout(files, readCargo(files)); return l.axum || l.actix; })(); } catch { detected = srcs.length > 0; }
+    return { detected, found: [], uncovered: detected ? srcs.slice(0, 500).map((f) => ({ file: f.path, line: 1, reason: "mount_unresolved" as const })) : [], app: null, depTags: [] };
+  }
+}
+
+function mapRustUnsafe(files: RepoFile[]): RsMapResult {
   const crates = readCargo(files);
   const lay = rsLayout(files, crates);
   const depTags = rsDepTags(crates);
   const detected = lay.axum || lay.actix;
   if (!detected) return { detected, found: [], uncovered: [], app: null, depTags };
   const app = rsAppFacts(files, crates);
-  const rsFiles: RsFile[] = files.filter((f) => f.path.endsWith(".rs")).map((f) => {
+  // framework per crate (nearest Cargo.toml): a crate that names axum / actix-web gets that one; a crate naming neither
+  // (a workspace root, a lib re-exporting the framework) gets the repo's. Never by spelling inside each file.
+  const manis = files.filter((f) => /(^|\/)Cargo\.toml$/.test(f.path)).map((f) => {
+    const c = readCargo([f]);
+    return { dir: f.path.replace(/Cargo\.toml$/, ""), axum: c.has("axum"), actix: c.has("actix-web") };
+  }).sort((a, b) => b.dir.length - a.dir.length);
+  const fwOf = (p: string) => {
+    const mf = manis.find((x) => p.startsWith(x.dir));
+    return mf && (mf.axum || mf.actix) ? { axum: lay.axum && mf.axum, actix: lay.actix && mf.actix } : { axum: lay.axum, actix: lay.actix };
+  };
+  const all: RsFile[] = files.filter((f) => f.path.endsWith(".rs")).map((f) => {
     const src = prepareRust(f.text);
-    return { path: f.path, src, uses: usesOf(src), axum: lay.axum && /\baxum\b/.test(src.masked), actix: lay.actix && /\bactix_web\b|\bweb\s*::/.test(src.masked), fns: [] };
+    return { path: f.path, src, uses: usesOf(src), ...fwOf(f.path), fns: [] };
   });
+  // files a `#[cfg(test)] mod name;` declares are test code, not the app
+  const testFiles = new Set<string>();
+  for (const rf of all) for (const n of rf.src.testMods) {
+    const dir = rf.path.includes("/") ? rf.path.slice(0, rf.path.lastIndexOf("/") + 1) : "";
+    const stem = rf.path.slice(dir.length).replace(/\.rs$/, "");
+    const base = /^(?:main|lib|mod)$/.test(stem) ? dir : `${dir}${stem}/`;
+    testFiles.add(`${base}${n}.rs`); testFiles.add(`${base}${n}/mod.rs`);
+  }
+  const rsFiles = all.filter((rf) => !testFiles.has(rf.path));
   const rateLimitAnywhere = [...crates.keys()].some((n) => RS_RATE_CRATES.test(n)) || rsFiles.some((f) => RS_RATE.test(f.src.masked));
 
   // ---- one-time index: functions (+ attributes), request-model structs, extractor impls
@@ -89,18 +144,21 @@ export function mapRust(files: RepoFile[]): RsMapResult {
     seen.add(`${file}:${line}`);
     uncovered.push(method ? { file, line, reason, method } : { file, line, reason });
   };
+  // a string, raw string or comment that runs to the end of the file: the lexer's place is unsure for the whole file
+  for (const rf of rsFiles) if (rf.src.lost) cover(rf.path, 1, "unparsed_export");
 
   const resolveFn = (name: string, qual: string, from: RsFile): FnDecl | null => {
     const list = byName.get(name) ?? [];
     if (!list.length) return null;
+    const q = qual.split("::").filter((s) => s && s !== "crate" && s !== "self" && s !== "super").pop();
+    if (q) {
+      // a qualified name binds only inside that module (file q.rs, q/mod.rs or a q/ folder); else unknown, never a same-name fn
+      const hit = list.filter((d) => d.rf.path === `${q}.rs` || d.rf.path.endsWith(`/${q}.rs`) || d.rf.path.includes(`/${q}/`) || d.rf.path.startsWith(`${q}/`));
+      return hit.length === 1 ? hit[0] : null;
+    }
     const same = list.filter((d) => d.rf === from);
     if (same.length === 1) return same[0];
     if (list.length === 1) return list[0];
-    const q = qual.split("::").filter((s) => s && s !== "crate" && s !== "self" && s !== "super").pop();
-    if (q) {
-      const hit = list.filter((d) => d.rf.path === `${q}.rs` || d.rf.path.endsWith(`/${q}.rs`) || d.rf.path.includes(`/${q}/`) || d.rf.path.startsWith(`${q}/`));
-      if (hit.length === 1) return hit[0];
-    }
     return null;
   };
 
@@ -117,16 +175,27 @@ export function mapRust(files: RepoFile[]): RsMapResult {
   }
 
   const fnScope = (rf: RsFile, pos: number): FnDecl | null => {
-    let best: FnDecl | null = null;
-    for (const d of rf.fns) if (d.body && d.body.start < pos && pos < d.body.end && (!best || d.body.start > best.body!.start)) best = d;
-    return best;
+    const fs = rf.byBody ??= rf.fns.filter((d) => d.body).sort((a, b) => a.body!.start - b.body!.start);
+    let lo = 0, hi = fs.length - 1, i = -1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (fs[mid].body!.start < pos) { i = mid; lo = mid + 1; } else hi = mid - 1; }
+    for (let n = 0; i >= 0 && n < 256; i--, n++) if (pos < fs[i].body!.end) return fs[i];
+    return null;
   };
-  for (const ch of chains) { ch.fn = fnScope(ch.rf, ch.start); ch.bind = bindingOf(ch.rf.src.masked, ch.start); }
+  const byFn = new Map<FnDecl, Chain[]>();
+  const byVar = new Map<string, Chain[]>();
+  const varKey = (rf: RsFile, d: FnDecl | null, name: string) => `${rf.path}\0${d ? d.at : -1}\0${name}`;
+  for (const ch of chains) {
+    ch.fn = fnScope(ch.rf, ch.start); ch.bind = bindingOf(ch.rf.src.masked, ch.start);
+    if (ch.fn) { const l = byFn.get(ch.fn) ?? []; l.push(ch); byFn.set(ch.fn, l); }
+    if (ch.bind) { const k = varKey(ch.rf, ch.fn, ch.bind); const l = byVar.get(k) ?? []; l.push(ch); byVar.set(k, l); }
+  }
+  for (const l of byVar.values()) l.sort((a, b) => a.start - b.start);
 
   const varRef = (rf: RsFile, name: string, pos: number): Chain | null => {
-    const scope = fnScope(rf, pos);
-    let best: Chain | null = null;
-    for (const c of chains) if (c.rf === rf && c.bind === name && c.fn === scope && c.start < pos && (!best || c.start > best.start)) best = c;
+    const l = byVar.get(varKey(rf, fnScope(rf, pos), name));
+    if (!l) return null;
+    let lo = 0, hi = l.length - 1, best: Chain | null = null;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (l[mid].start < pos) { best = l[mid]; lo = mid + 1; } else hi = mid - 1; }
     return best;
   };
   const returnedMemo = new Map<FnDecl, Chain | null>();
@@ -136,8 +205,8 @@ export function mapRust(files: RepoFile[]): RsMapResult {
     let out: Chain | null = null;
     if (d.body) {
       const m = d.rf.src.masked;
-      for (const c of chains) {
-        if (c.fn !== d || c.bind) continue;
+      for (const c of byFn.get(d) ?? []) {
+        if (c.bind) continue;
         const after = firstNonWs(m, c.end);
         if (after === d.body.end - 1 || /\breturn\s*$/.test(m.slice(Math.max(d.body.start, c.start - 20), c.start))) out = c;
       }
@@ -156,9 +225,10 @@ export function mapRust(files: RepoFile[]): RsMapResult {
     const m = /\b([a-z_]\w{0,60})\s*:\s*&\s*mut\s+(?:[\w]{1,40}\s*::\s*){0,3}ServiceConfig\b/.exec(d.rf.src.masked.slice(d.params.start, d.params.end));
     let out: Chain | null = null;
     if (m) {
-      const ops = chains.filter((c) => c.fn === d && c.base.kind === "var" && c.base.name === m[1]).flatMap((c) => c.ops);
+      const mine = (byFn.get(d) ?? []).filter((c) => c.base.kind === "var" && c.base.name === m[1]);
+      const ops = mine.flatMap((c) => c.ops);
       out = { id: -1 - cfgMemo.size, rf: d.rf, fw: "cfg", start: d.at, end: d.at, base: { kind: "none" }, ops, fn: d, bind: null };
-      for (const c of chains) if (c.fn === d && c.base.kind === "var" && c.base.name === m[1]) consumed.add(c);
+      for (const c of mine) consumed.add(c);
     }
     cfgMemo.set(d, out);
     return out;
@@ -205,9 +275,106 @@ export function mapRust(files: RepoFile[]): RsMapResult {
   }
   for (const list of byName.values()) for (const d of list) if (d.body) cfgNode(d); // ServiceConfig fns: their cfg.* chains are consumed
 
+  // ---- classification memo (per span) and the false-"none" taint
+  const layerMemo = new Map<string, WrapFact>();
+  const guardMemo = new Map<FnDecl, WrapKind>();
+  const bodyKind = (d: FnDecl): WrapKind => {
+    let k = guardMemo.get(d);
+    if (k === undefined) { k = classifyGuardBody(d.rf.src.masked.slice(d.body!.start, d.body!.end), d.rf.src.code.slice(d.body!.start, d.body!.end)); guardMemo.set(d, k); }
+    return k;
+  };
+  const layered = (c: Chain): boolean => c.ops.some((op) => ((op.name === "layer" || op.name === "route_layer" || op.name === "wrap") && op.args[0] && classifyLayer(c.rf, op.args[0]).kind !== "clear") || op.name === "wrap_fn");
+  /** a position that is DIRECTLY an argument of a call the resolver cannot follow (a user fn, a closure, a macro, a method
+   *  other than the framework's own router ops); `serve`, `run`, `HttpServer::new`, `Ok`, `Some`, `Box::new` pass through. */
+  const opaqueArg = (rf: RsFile, pos: number): boolean => {
+    const m = rf.src.masked;
+    let k = pos - 1;
+    while (k >= 0 && /\s/.test(m[k])) k--;
+    if (m[k] === "t" && /\bmut$/.test(m.slice(Math.max(0, k - 3), k + 1))) { k -= 3; while (k >= 0 && /\s/.test(m[k])) k--; }
+    while (k >= 0 && (m[k] === "&" || /\s/.test(m[k]))) k--;
+    if (m[k] !== "(" && m[k] !== "[" && m[k] !== ",") return false;
+    const enc = rsEnclosing(rf.src, pos, 64);
+    if (enc < 0 || (m[enc] !== "(" && m[enc] !== "[")) return false;
+    // the callee, read backwards by hand (an end-anchored regex would backtrack at every start position)
+    let j = enc - 1;
+    while (j >= 0 && /\s/.test(m[j])) j--;
+    const isMacro = m[j] === "!";
+    if (isMacro) { j--; while (j >= 0 && /\s/.test(m[j])) j--; }
+    const segs: string[] = [];
+    for (let n = 0; n < 9; n++) {
+      const e = j + 1;
+      while (j >= 0 && IDENT_CH.test(m[j])) j--;
+      if (j + 1 === e || /^\d/.test(m[j + 1])) break;
+      segs.unshift(m.slice(j + 1, e));
+      let q = j;
+      while (q >= 0 && /\s/.test(m[q])) q--;
+      if (m[q] === ":" && m[q - 1] === ":") { j = q - 2; while (j >= 0 && /\s/.test(m[j])) j--; continue; }
+      j = q;
+      break;
+    }
+    if (!segs.length) return isMacro;
+    const name = segs[segs.length - 1];
+    if (isMacro) return !STD_MACROS.has(name);
+    if (m[enc] === "[") return false;
+    if (m[j] === ".") return !FW_METHODS.has(name);
+    if (PASS_FNS.has(name)) return false;
+    if (name === "new" && segs.length > 1 && PASS_QUAL_NEW.test(segs.slice(0, -1).join("::"))) return false;
+    return true;
+  };
+  const escName = new Set<string>(); // fns whose call result is handed directly to an opaque call
+  const escVar = new Set<string>();  // variables handed directly to an opaque call (key: file, fn, name)
+  for (const rf of rsFiles) {
+    const m = rf.src.masked;
+    for (const x of m.matchAll(/\b([a-z_]\w{0,60})\s*\(/g)) {
+      let s0 = x.index!;
+      while (s0 > 1 && m[s0 - 1] === ":" && m[s0 - 2] === ":") { s0 -= 2; while (s0 > 0 && /[A-Za-z0-9_]/.test(m[s0 - 1])) s0--; }
+      if (m[s0 - 1] !== "." && opaqueArg(rf, s0)) escName.add(x[1]);
+    }
+    for (const x of m.matchAll(/[(,[]\s*(?:&\s*)?(?:mut\s+)?([a-z_]\w{0,60})\s*(?=[,)\]])/g)) {
+      const at = x.index! + x[0].length - x[1].length - (x[0].length - x[0].trimEnd().length);
+      if (opaqueArg(rf, at)) escVar.add(varKey(rf, fnScope(rf, at), x[1]));
+    }
+  }
+  const taint = new Set<Chain>();
+  for (const c of chains) {
+    if (consumed.has(c)) continue;
+    if (opaqueArg(c.rf, c.start)) taint.add(c);
+    else if (c.bind && escVar.has(varKey(c.rf, c.fn, c.bind))) taint.add(c);
+    else if (c.fn && escName.has(c.fn.name) && returned(c.fn) === c) taint.add(c);
+  }
+  // a layered chain that reaches a fn whose returned router cannot be read: every root inside that fn may sit under it
+  for (const c of chains) {
+    const refs: FnDecl[] = [];
+    if (c.base.kind === "call") { const d = resolveFn(c.base.name, c.base.qual, c.rf); if (d) refs.push(d); }
+    for (const op of c.ops) {
+      const arg = op.name === "nest" ? op.args[1] : op.name === "merge" || op.name === "service" ? op.args[0] : undefined;
+      if (arg) { const r = exprRef(c.rf, arg); if (r.fn && !r.chain) refs.push(r.fn); }
+    }
+    const lost = refs.filter((d) => d.body && !returned(d) && !cfgNode(d));
+    if (!lost.length || !layered(c)) continue;
+    for (const d of lost) for (const x of byFn.get(d) ?? []) if (!consumed.has(x)) taint.add(x);
+  }
+
   // ---- expansion
-  let budget = MAX_EXPANDED, steps = 0;
+  let steps = 0, work = 0, aborted = false;
   const memo = new Map<Chain, Entry[]>();
+  const condMemo = new Map<Chain, boolean>();
+  /** a chain under `#[cfg(..)]`, or inside an `if` / `else` / `match` block of its fn: its layers may be off. */
+  const conditional = (c: Chain): boolean => {
+    let v = condMemo.get(c);
+    if (v !== undefined) return v;
+    const src = c.rf.src, m = src.masked;
+    let s0 = c.start - 1;
+    while (s0 >= 0 && c.start - s0 < 400 && m[s0] !== ";" && m[s0] !== "{" && m[s0] !== "}") s0--;
+    v = /^\s*#\s*\[\s*cfg(?:_attr)?\s*\(/.test(m.slice(s0 + 1, c.start));
+    let enc = rsEnclosing(src, c.start, 64);
+    for (let n = 0; !v && enc >= 0 && n < 32 && m[enc] !== "{"; n++) enc = rsEnclosing(src, enc, 64);
+    if (!v && enc >= 0 && m[enc] === "{" && (!c.fn || !c.fn.body || enc > c.fn.body.start)) {
+      v = /\b(?:if|else|match)\b[^;{}]{0,300}$|=>\s*$/.test(m.slice(Math.max(0, enc - 300), enc));
+    }
+    condMemo.set(c, v);
+    return v;
+  };
   const fnHref = (d: FnDecl): HRef => ({ rf: d.rf, code: { start: d.at, end: d.body ? d.body.end : d.params.end + 1 }, params: d.params, extra: guardAttrs(d) });
   const handlerRef = (rf: RsFile, sp: Span | undefined): HRef | null => {
     if (!sp) return null;
@@ -224,26 +391,35 @@ export function mapRust(files: RepoFile[]): RsMapResult {
     const d = resolveFn(m[2], m[1].replace(/\s+/g, ""), rf);
     return d && d.body ? fnHref(d) : null;
   };
-  const take = (n: number, site: { file: string; line: number }): boolean => {
-    if (budget - n < 0) { if (!seen.has(`${site.file}:${site.line}`)) cover(site.file, site.line, "mount_unresolved"); budget = -1; return false; }
-    budget -= n; return true;
+  /** copies are charged to the work budget BEFORE they are made (wrap lists hold each kind once, so a copy is O(1)). */
+  const clone = (es: Entry[], prefix: string | null | undefined): Entry[] => {
+    work += es.length;
+    if (work > MAX_WORK) { aborted = true; return []; }
+    return es.map((e) => ({ ...e, wraps: [...e.wraps], path: prefix === undefined ? e.path : prefix === null || e.path === null ? null : joinPath(prefix, e.path) }));
   };
-  const clone = (es: Entry[], prefix: string | null | undefined): Entry[] =>
-    es.map((e) => ({ ...e, wraps: [...e.wraps], path: prefix === undefined ? e.path : prefix === null || e.path === null ? null : joinPath(prefix, e.path) }));
 
   const expand = (c: Chain, stack: Set<Chain>): Entry[] => {
     const hit = memo.get(c);
     if (hit) return hit;
-    if (stack.has(c) || ++steps > MAX_STEPS || budget < 0) return [];
+    if (aborted || stack.has(c) || stack.size >= MAX_DEPTH || ++steps > MAX_STEPS) return [];
+    // a long `let aN = aN-1.layer(..)` run: expand its bases deepest-first (iteratively), so the recursion stays shallow
+    if (stack.size === 0 || stack.size % 16 === 0) {
+      const bases: Chain[] = [];
+      const on = new Set<Chain>([c]);
+      for (let b = baseOf(c); b && !memo.has(b) && !on.has(b) && !stack.has(b) && bases.length < MAX_STEPS; b = baseOf(b)) { bases.push(b); on.add(b); }
+      for (let i = bases.length - 1; i >= 0 && !aborted; i--) expand(bases[i], stack);
+    }
     stack.add(c);
     const rf = c.rf, src = rf.src;
     let out: Entry[] = [];
     const b = baseOf(c);
     if (b && b !== c) out = clone(expand(b, stack), undefined);
     const nodeWraps: WrapFact[] = [];
+    const cond = conditional(c);
+    const condW = (w: WrapFact): WrapFact => (cond && w.kind !== "clear" ? { kind: "maybe", rate: w.rate } : w);
     const lineOf = (sp: Span) => lineAt(src, firstNonWs(src.masked, sp.start));
     const site = (sp: Span) => ({ file: rf.path, line: lineOf(sp) });
-    const add = (es: Entry[], at: { file: string; line: number }) => { if (take(es.length, at)) out.push(...es); };
+    const add = (es: Entry[], _at: { file: string; line: number }) => { work += es.length; if (work > MAX_WORK) aborted = true; else out.push(...es); };
     const sub = (sp: Span | undefined, prefix: string | null | undefined, opSp: Span) => {
       const r = sp ? exprRef(rf, sp) : { chain: null, fn: null, ident: null };
       if (!r.chain) { cover(rf.path, lineOf(opSp), "mount_unresolved"); return; }
@@ -256,8 +432,9 @@ export function mapRust(files: RepoFile[]): RsMapResult {
         if (op.name === "route" && a.length >= 2) add(methodRouter(rf, a[1], literalPath(src, a[0]), lineOf(a[0]), handlerRef), site(a[0]));
         else if (op.name === "nest" && a.length >= 2) sub(a[1], literalPath(src, a[0]), opSp);
         else if (op.name === "merge") sub(a[0], undefined, opSp);
+        else if (op.name === "fallback" || op.name === "fallback_service") cover(rf.path, lineOf(opSp), "any_method");
         else if (op.name === "nest_service" || op.name === "route_service") cover(rf.path, lineOf(opSp), /\b(?:ServeDir|ServeFile)\b/.test(src.masked.slice(op.open, op.open + 400)) ? "framework_owned" : "mount_unresolved");
-        else if ((op.name === "layer" || op.name === "route_layer") && a[0]) { const w = classifyLayer(rf, a[0]); for (const e of out) e.wraps.push(w); }
+        else if ((op.name === "layer" || op.name === "route_layer") && a[0]) { const w = condW(classifyLayer(rf, a[0])); for (const e of out) addWrap(e.wraps, w); }
       } else {
         if (op.name === "service" && a[0]) {
           for (const it of tupleItems(rf, a[0])) {
@@ -276,11 +453,12 @@ export function mapRust(files: RepoFile[]): RsMapResult {
           const r = exprRef(rf, a[0]);
           const n = r.fn ? cfgNode(r.fn) : null;
           if (n) add(clone(expand(n, stack), undefined), site(a[0])); else cover(rf.path, lineOf(opSp), "mount_unresolved");
-        } else if ((op.name === "wrap" || op.name === "wrap_fn") && a[0]) nodeWraps.push(op.name === "wrap_fn" ? closureWrap(rf, a[0]) : classifyLayer(rf, a[0]));
+        } else if ((op.name === "wrap" || op.name === "wrap_fn") && a[0]) nodeWraps.push(condW(op.name === "wrap_fn" ? closureWrap(rf, a[0]) : classifyLayer(rf, a[0])));
       }
     }
+    if (aborted) { stack.delete(c); return []; } // a half-expanded node could miss a later layer: never emit it
     if (c.fw !== "axum") {
-      for (const e of out) e.wraps.push(...nodeWraps); // actix: wrap covers every service of the node, whatever the order
+      for (const e of out) for (const w of nodeWraps) addWrap(e.wraps, w); // actix: wrap covers every service of the node, whatever the order
       if ((c.fw === "scope" || c.fw === "resource") && c.base.kind === "new") {
         const p = c.base.pathArg ? literalPath(src, c.base.pathArg) : null;
         out = clone(out, p);
@@ -303,7 +481,7 @@ export function mapRust(files: RepoFile[]): RsMapResult {
       else if (n === "any") out.push({ method: null, cov: "any_method", path, file: rf.path, line, h: null, wraps: [] });
       else if (n === "on" || n === "method") out.push({ method: null, cov: "dynamic_method", path, file: rf.path, line, h: null, wraps: [] });
       else if (/_service$/.test(n)) out.push({ method: null, cov: /\b(?:ServeDir|ServeFile)\b/.test(rf.src.masked.slice(sp.start, sp.end)) ? "framework_owned" : "unparsed_export", path, file: rf.path, line, h: null, wraps: [] });
-      else if ((n === "layer" || n === "route_layer") && k.args[0]) { const w = classifyLayer(rf, k.args[0]); for (const e of out) e.wraps.push(w); }
+      else if ((n === "layer" || n === "route_layer") && k.args[0]) { const w = classifyLayer(rf, k.args[0]); for (const e of out) addWrap(e.wraps, w); }
       else if (n === "with_state" || n === "fallback" || n === "into") continue;
       else if (!out.length) return [{ method: null, cov: "unparsed_export", path, file: rf.path, line, h: null, wraps: [] }];
     }
@@ -342,7 +520,7 @@ export function mapRust(files: RepoFile[]): RsMapResult {
     const extra = guardAttrs(d);
     for (const a of routeAttrs(d)) {
       const line = lineAt(src, a.start);
-      const args = a.open >= 0 ? splitArgs(src.masked, a.open) : null;
+      const args = a.open >= 0 ? rsArgs(src, a.open) : null;
       const path = args && args[0] ? literalPath(src, args[0]) : null;
       const wraps: WrapFact[] = [];
       for (const w of src.code.slice(a.start, a.end).matchAll(/\bwrap\s*=\s*"([^"\n]{0,200})"/g)) wraps.push(classifyLayerText(w[1], w[1], d.rf));
@@ -359,21 +537,36 @@ export function mapRust(files: RepoFile[]): RsMapResult {
     return out;
   }
 
-  function classifyLayer(rf: RsFile, sp: Span): WrapFact {
-    return classifyLayerText(rf.src.masked.slice(sp.start, sp.end), rf.src.code.slice(sp.start, sp.end), rf);
+  function classifyLayer(rf: RsFile, sp: Span, depth = 0): WrapFact {
+    const key = `${rf.path}:${sp.start}:${sp.end}`;
+    const hit = layerMemo.get(key);
+    if (hit) return hit;
+    const t = rf.src.masked.slice(sp.start, sp.end);
+    let out: WrapFact;
+    const sb = /\bServiceBuilder\b/.test(t) ? /\bServiceBuilder\s*::\s*new\s*\(\s*\)/.exec(t) : null;
+    if (/\bServiceBuilder\b/.test(t)) {
+      // only the builder's own top-level ops: `.layer(x)` = x (depth-capped); a known-benign op = clear; anything else = maybe
+      const rate = RS_RATE.test(t);
+      if (!sb || depth >= 4) out = { kind: "maybe", rate };
+      else {
+        const parts: WrapFact[] = [];
+        for (const op of parseOps(rf.src, sp.start + sb.index + sb[0].length).ops) {
+          if (op.open >= sp.end) break;
+          if (op.name === "layer" && op.args[0]) parts.push(classifyLayer(rf, op.args[0], depth + 1));
+          else if (SB_CLEAR.has(op.name)) parts.push({ kind: "clear", rate: op.name === "rate_limit" });
+          else parts.push({ kind: "maybe", rate: false });
+        }
+        out = combine(parts, rate);
+      }
+    } else out = classifyLayerText(t, rf.src.code.slice(sp.start, sp.end), rf);
+    layerMemo.set(key, out);
+    return out;
   }
   function classifyLayerText(t: string, code: string, rf: RsFile): WrapFact {
     const rate = RS_RATE.test(t);
-    if (/\bServiceBuilder\b/.test(t)) {
-      // each inner .layer(…): the strongest guard wins; anything unknown keeps a "maybe"
-      const parts: WrapFact[] = [];
-      for (const m of t.matchAll(/\.\s*layer\s*\(/g)) {
-        const open = m.index! + m[0].length - 1;
-        const close = matchClose(t, open);
-        if (close > 0) parts.push(classifyLayerText(t.slice(open + 1, close - 1), code.slice(open + 1, close - 1), rf));
-      }
-      return combine(parts, rate);
-    }
+    if (/\bServiceBuilder\b/.test(t)) return { kind: "maybe", rate };
+    // a layer that is on only sometimes (actix Condition, tower option_layer / Either): never a certain guard
+    if (/\bCondition\s*::\s*(?:new|from_option)\b|\boption_layer\b|\bEither\s*::/.test(t)) return { kind: "maybe", rate };
     const ff = /\b(from_fn|from_fn_with_state|map_request|map_request_with_state|from_extractor|from_extractor_with_state)\s*(?:::\s*<\s*([A-Za-z_][\w:]{0,100})\s*(?:,[^<>]{0,100})?>\s*)?\(/.exec(t);
     if (ff) {
       if (ff[1].startsWith("from_extractor")) {
@@ -386,7 +579,7 @@ export function mapRust(files: RepoFile[]): RsMapResult {
       const m = /^((?:[A-Za-z_]\w{0,60}\s*::\s*){0,8})([A-Za-z_]\w{0,99})$/.exec(last);
       const d = m ? resolveFn(m[2], m[1].replace(/\s+/g, ""), rf) : null;
       if (!d || !d.body) return { kind: "maybe", rate };
-      return { kind: classifyGuardBody(d.rf.src.masked.slice(d.body.start, d.body.end), d.rf.src.code.slice(d.body.start, d.body.end)), rate };
+      return { kind: bodyKind(d), rate };
     }
     if (/\b(?:ValidateRequestHeaderLayer|RequireAuthorizationLayer)\s*::\s*bearer\b/.test(t)) return { kind: "api_key", rate };
     if (/\b(?:ValidateRequestHeaderLayer|RequireAuthorizationLayer)\s*::\s*basic\b/.test(t)) return { kind: "session", rate };
@@ -395,8 +588,9 @@ export function mapRust(files: RepoFile[]): RsMapResult {
     const ha = /\bHttpAuthentication\s*::\s*(?:bearer|basic|with_fn)\s*\(\s*((?:[A-Za-z_]\w{0,60}\s*::\s*){0,8})([A-Za-z_]\w{0,99})/.exec(t);
     if (ha) {
       const d = resolveFn(ha[2], ha[1].replace(/\s+/g, ""), rf);
-      const k = d && d.body ? classifyGuardBody(d.rf.src.masked.slice(d.body.start, d.body.end), d.rf.src.code.slice(d.body.start, d.body.end)) : "session";
-      return { kind: k === "admin" || k === "api_key" ? k : "session", rate };
+      // the validator decides: an unreadable or optional one is "maybe", never a certain session
+      const k = d && d.body ? bodyKind(d) : "maybe";
+      return { kind: k, rate };
     }
     const head = /\b([A-Z][A-Za-z0-9_]{0,60})\b/.exec(t);
     if (head && CLEAR_LAYERS.has(head[1])) {
@@ -415,27 +609,55 @@ export function mapRust(files: RepoFile[]): RsMapResult {
     const out: WrapFact[] = [];
     for (const a of d.attrs) {
       if (!/^(?:protect|has_roles|has_permissions|has_any_role|has_any_permission|authorize|requires_auth|login_required)$/.test(a.name)) continue;
-      out.push({ kind: /admin|superuser|staff/i.test(d.rf.src.code.slice(a.start, a.end)) ? "admin" : "session", rate: false });
+      // admin only when EVERY role / permission it names is admin-like (`any("ROLE_ADMIN", "ROLE_USER")` lets users in)
+      const t = d.rf.src.code.slice(a.start, a.end);
+      const names = [...t.matchAll(/"([^"\n]{0,100})"|\b[A-Z]\w{0,60}\s*::\s*([A-Za-z_]\w{0,60})/g)].map((x) => x[1] ?? x[2]).filter((x) => x);
+      const adminish = (x: string) => /admin|superuser|staff/i.test(x);
+      out.push({ kind: (names.length ? names.every(adminish) : adminish(t.replace(/^#\s*\[\s*\w+/, ""))) ? "admin" : "session", rate: false });
     }
     return out;
   }
 
   // roots: nodes nothing consumes; then every unemitted route site and every unregistered macro handler is listed
   for (const c of chains) {
-    if (consumed.has(c)) continue;
-    for (const e of expand(c, new Set())) emit(e);
+    if (consumed.has(c) || aborted) continue;
+    const t = taint.has(c);
+    for (const e of expand(c, new Set())) emit(t ? { ...e, wraps: [...e.wraps, MAYBE] } : e);
   }
   for (const list of byName.values()) for (const d of list) {
     if (registered.has(d)) continue;
     for (const a of routeAttrs(d)) cover(d.rf.path, lineAt(d.rf.src, a.start), "mount_unresolved");
   }
   for (const s of routeSites) if (!seen.has(s)) { const i = s.lastIndexOf(":"); cover(s.slice(0, i), Number(s.slice(i + 1)), "mount_unresolved"); }
+  // accounting: every `.route(` written anywhere (a chain the parser missed, an unbalanced file) and every user macro that
+  // carries a "/path" and a method router is a route or a coverage row
+  for (const rf of rsFiles) {
+    if (!rf.axum && !rf.actix) continue;
+    const m = rf.src.masked;
+    for (const x of m.matchAll(/\.\s*route\s*\(/g)) {
+      const line = lineAt(rf.src, firstNonWs(m, x.index! + x[0].length));
+      if (!seen.has(`${rf.path}:${line}`)) cover(rf.path, line, "mount_unresolved");
+    }
+    for (const x of m.matchAll(/\b([a-z_]\w{0,60})\s*!\s*([(\[{])/g)) {
+      if (STD_MACROS.has(x[1])) continue;
+      const open = x.index! + x[0].length - 1;
+      const close = rsClose(rf.src, open);
+      const end = close < 0 ? Math.min(m.length, open + 4000) : Math.min(close, open + 4000);
+      const inner = rf.src.code.slice(open, end);
+      if (!/"\/[^"\n]{0,200}"/.test(inner) || !/\b(?:get|post|put|patch|delete|route|resource|scope)\s*\(/.test(inner)) continue;
+      const line = lineAt(rf.src, x.index!);
+      let any = false;
+      for (let l = line; l <= lineAt(rf.src, end) && !any; l++) any = seen.has(`${rf.path}:${l}`);
+      if (!any) cover(rf.path, line, "unparsed_export");
+    }
+  }
 
   return { detected, found, uncovered, app, depTags };
 
   function emit(e: Entry): void {
     if (e.cov) { cover(e.file, e.line, e.cov, e.covMethod); return; }
     if (e.path === null || e.method === null) { cover(e.file, e.line, "dynamic_path", e.method ?? undefined); return; }
+    if (found.length >= MAX_EXPANDED) { cover(e.file, e.line, "mount_unresolved"); return; } // the cap: charged once per emitted route
     seen.add(`${e.file}:${e.line}`);
     const segments = e.path.split("/").filter((s) => s !== "");
     const shape = shapeOf(segments);
@@ -502,7 +724,7 @@ export function mapRust(files: RepoFile[]): RsMapResult {
 
 /* ------------------------------------------------------------------ index ------------------------------------------------------------------ */
 
-function usesOf(src: Source): string[] {
+function usesOf(src: RsSource): string[] {
   const out: string[] = [];
   for (const m of src.masked.matchAll(/^[ \t]*(?:pub(?:\([\w\s:]{0,40}\))?\s+)?use\s+([^;]{1,300});/gm)) out.push(m[1].replace(/\s+/g, ""));
   return out.slice(0, 500);
@@ -514,7 +736,7 @@ function indexFile(rf: RsFile, byName: Map<string, FnDecl[]>, models: Set<string
   const attrs: Attr[] = [];
   for (const a of m.matchAll(/#\s*\[/g)) {
     const open = a.index! + a[0].length - 1;
-    const close = matchClose(m, open);
+    const close = rsClose(rf.src, open);
     if (close < 0) continue;
     const nm = /^\s*((?:[A-Za-z_]\w{0,60}\s*::\s*){0,6}[A-Za-z_]\w{0,60})\s*(\()?/.exec(m.slice(open + 1, Math.min(close, open + 400)));
     if (!nm) continue;
@@ -551,7 +773,7 @@ function indexFile(rf: RsFile, byName: Map<string, FnDecl[]>, models: Set<string
       k = firstNonWs(m, k);
     }
     if (m[k] !== "(") continue;
-    const pclose = matchClose(m, k);
+    const pclose = rsClose(rf.src, k);
     if (pclose < 0) continue;
     let body: Span | null = null;
     let d = 0;
@@ -560,7 +782,7 @@ function indexFile(rf: RsFile, byName: Map<string, FnDecl[]>, models: Set<string
       if (c === "(" || c === "[") d++;
       else if (c === ")" || c === "]") d--;
       else if (d <= 0 && c === ";") break;
-      else if (d <= 0 && c === "{") { const e = matchClose(m, j); if (e > 0) body = { start: j, end: e }; break; }
+      else if (d <= 0 && c === "{") { const e = rsClose(rf.src, j); if (e > 0) body = { start: j, end: e }; break; }
     }
     const decl: FnDecl = { rf, name: f[1], at: f.index!, params: { start: k + 1, end: pclose - 1 }, body, attrs: fnAttrs.get(f.index!) ?? [] };
     rf.fns.push(decl);
@@ -577,7 +799,7 @@ function indexFile(rf: RsFile, byName: Map<string, FnDecl[]>, models: Set<string
     if (!/\bFromRequest(?:Parts)?\b/.test(header) || /\bOptionalFromRequest/.test(header)) continue;
     const ty = /\bfor\s+([A-Za-z_]\w{0,99})/.exec(header);
     if (!ty) continue;
-    const end = matchClose(m, brace);
+    const end = rsClose(rf.src, brace);
     if (end < 0) continue;
     const kind = classifyGuardBody(m.slice(brace, end), code.slice(brace, end));
     const prev = extractors.get(ty[1]);
@@ -596,7 +818,7 @@ function findChains(rf: RsFile, chains: Chain[], chainAt: Map<string, Chain>, co
   const dots = new Set<number>();
   const push = (fw: Fw, start: number, baseEnd: number, base: Base) => {
     if (chainAt.has(`${rf.path}:${start}`)) return;
-    const { ops, end } = parseOps(m, baseEnd);
+    const { ops, end } = parseOps(rf.src, baseEnd);
     for (const o of ops) dots.add(o.dot);
     const c: Chain = { id: chains.length, rf, fw, start, end, base, ops, fn: null, bind: null };
     chains.push(c);
@@ -609,7 +831,7 @@ function findChains(rf: RsFile, chains: Chain[], chainAt: Map<string, Chain>, co
     for (const x of m.matchAll(/\bApp\s*::\s*new\s*\(\s*\)/g)) push("app", x.index!, x.index! + x[0].length, { kind: "new", pathArg: null });
     for (const x of m.matchAll(/\bweb\s*::\s*(scope|resource)\s*\(|\b(Scope|Resource)\s*::\s*new\s*\(/g)) {
       const open = x.index! + x[0].length - 1;
-      const close = matchClose(m, open);
+      const close = rsClose(rf.src, open);
       if (close < 0) continue;
       const fw: Fw = (x[1] ?? x[2]).toLowerCase() === "scope" ? "scope" : "resource";
       push(fw, x.index!, close, { kind: "new", pathArg: { start: open + 1, end: close - 1 } });
@@ -618,8 +840,9 @@ function findChains(rf: RsFile, chains: Chain[], chainAt: Map<string, Chain>, co
   const scan = (re: RegExp, fw: Fw) => {
     for (const x of m.matchAll(re)) {
       if (dots.has(x.index!)) continue;
-      const b = receiver(m, x.index!);
-      if (!b) { cover(rf.path, lineAt(rf.src, x.index!), "unparsed_export"); continue; }
+      const b = receiver(rf.src, x.index!);
+      // only a route-adding op with no readable receiver is listed (a `.layer(` / `.merge(` on anything else is noise)
+      if (!b) { if (/^\.\s*(?:route|nest|service)\s*\(/.test(x[0])) cover(rf.path, lineAt(rf.src, x.index!), "unparsed_export"); continue; }
       push(fw, b.start, b.end, b.base);
     }
   };
@@ -628,7 +851,8 @@ function findChains(rf: RsFile, chains: Chain[], chainAt: Map<string, Chain>, co
 }
 
 /** walk back from a `.op(` to the start of its receiver: a variable, or a call (method calls in between are skipped). */
-function receiver(m: string, dot: number): { start: number; end: number; base: Base } | null {
+function receiver(src: RsSource, dot: number): { start: number; end: number; base: Base } | null {
+  const m = src.masked;
   let k = dot;
   for (let guard = 0; guard < 200; guard++) {
     let j = k - 1;
@@ -636,8 +860,7 @@ function receiver(m: string, dot: number): { start: number; end: number; base: B
     if (j >= 0 && m[j] === "?") j--;
     let callOpen = -1;
     if (m[j] === ")") {
-      let d = 0, p = j;
-      for (; p >= 0 && p > j - 4000; p--) { if (m[p] === ")" || m[p] === "]" || m[p] === "}") d++; else if ((m[p] === "(" || m[p] === "[" || m[p] === "{") && --d === 0) break; }
+      const p = rsOpen(src, j);
       if (p < 0 || m[p] !== "(") return null;
       callOpen = p;
       j = p - 1;
@@ -653,7 +876,7 @@ function receiver(m: string, dot: number): { start: number; end: number; base: B
     if (m[q] === ".") { k = q; continue; } // a method call on something earlier: keep walking back
     const parts = path.split("::");
     const name = parts.pop()!;
-    if (callOpen >= 0) return { start: s, end: matchClose(m, callOpen), base: { kind: "call", name, qual: parts.join("::") } };
+    if (callOpen >= 0) return { start: s, end: rsClose(src, callOpen), base: { kind: "call", name, qual: parts.join("::") } };
     if (parts.length || !/^[a-z_]/.test(name) || name === "self") return null;
     return { start: s, end: j + 1, base: { kind: "var", name } };
   }
@@ -661,7 +884,8 @@ function receiver(m: string, dot: number): { start: number; end: number; base: B
 }
 
 /** `.name(args)` calls after `from`; `?` and `.await` are skipped; stops at anything else. */
-function parseOps(m: string, from: number): { ops: Op[]; end: number } {
+function parseOps(src: RsSource, from: number): { ops: Op[]; end: number } {
+  const m = src.masked;
   const ops: Op[] = [];
   let k = from, end = from;
   while (ops.length < 500) {
@@ -674,9 +898,9 @@ function parseOps(m: string, from: number): { ops: Op[]; end: number } {
     if (id[1] === "await") { k += id[0].length; end = k; continue; }
     const open = k + id[0].length;
     if (m[open] !== "(") break;
-    const close = matchClose(m, open);
+    const close = rsClose(src, open);
     if (close < 0) break;
-    ops.push({ name: id[1], dot, open, args: splitArgs(m, open) ?? [] });
+    ops.push({ name: id[1], dot, open, args: rsArgs(src, open) ?? [] });
     k = close; end = close;
   }
   return { ops, end };
@@ -689,10 +913,10 @@ function callSeq(rf: RsFile, sp: Span): { name: string; args: Span[] }[] | null 
   const head = /^((?:[A-Za-z_]\w{0,60}\s*::\s*){0,8})([A-Za-z_]\w{0,60})\s*(?:::\s*<[^<>;{}]{0,200}>\s*)?\(/.exec(m.slice(s, Math.min(sp.end, s + 600)));
   if (!head) return null;
   const open = s + head[0].length - 1;
-  const close = matchClose(m, open);
+  const close = rsClose(rf.src, open);
   if (close < 0 || close > sp.end) return null;
-  const out = [{ name: head[2], args: splitArgs(m, open) ?? [] }];
-  const { ops, end } = parseOps(m, close);
+  const out = [{ name: head[2], args: rsArgs(rf.src, open) ?? [] }];
+  const { ops, end } = parseOps(rf.src, close);
   if (m.slice(end, sp.end).trim() !== "") return null;
   for (const o of ops) out.push({ name: o.name, args: o.args });
   return out;
@@ -701,9 +925,9 @@ function callSeq(rf: RsFile, sp: Span): { name: string; args: Span[] }[] | null 
 function tupleItems(rf: RsFile, sp: Span): Span[] {
   const s = firstNonWs(rf.src.masked, sp.start);
   if (rf.src.masked[s] !== "(") return [sp];
-  const close = matchClose(rf.src.masked, s);
+  const close = rsClose(rf.src, s);
   if (close < 0 || rf.src.masked.slice(close, sp.end).trim() !== "") return [sp];
-  return splitArgs(rf.src.masked, s) ?? [sp];
+  return rsArgs(rf.src, s) ?? [sp];
 }
 
 /** a route path argument that is one plain string literal, else null (dynamic). */
@@ -717,7 +941,7 @@ function literalPath(src: Source, sp: Span): string | null {
 function bindingOf(m: string, start: number): string | null {
   let s = start - 1;
   while (s >= 0 && start - s < 400 && m[s] !== ";" && m[s] !== "{" && m[s] !== "}") s--;
-  const seg = m.slice(s + 1, start);
+  const seg = m.slice(s + 1, start).replace(/^\s*(?:#\s*\[[^\]]{0,300}\]\s*)+/, ""); // `#[cfg(..)] let app = …` still binds app
   const a = /^\s*let\s+(?:mut\s+)?([a-z_]\w{0,60})\s*(?::[^=;]{0,200})?=\s*$/.exec(seg) ?? /^\s*([a-z_]\w{0,60})\s*=\s*$/.exec(seg);
   return a ? a[1] : null;
 }

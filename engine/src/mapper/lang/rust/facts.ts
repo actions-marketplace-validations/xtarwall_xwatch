@@ -122,13 +122,47 @@ export function ownerScoped(masked: string, code: string, ids: ReadonlySet<strin
   return false;
 }
 
+/** a call or comparison that VERIFIES a credential (not just reads it). */
+const VERIFY = /\b(?:decode\w{0,20}|verify\w{0,30}|validate\w{0,30}|valid\w{0,20}|is_valid\w{0,20}|authenticate\w{0,20}|authorize\w{0,20}|check\w{0,30}|introspect\w{0,20}|lookup\w{0,20}|find\w{0,30}|get_user\w{0,20}|load_user\w{0,20}|fetch\w{0,20}|ct_eq|constant_time_eq|compare\w{0,20})\s*(?:::\s*<[^<>]{0,100}>\s*)?\(|==|!=|\.eq\s*\(/;
+const PRESENCE = /\.(?:is_none|is_empty|is_err)\s*\(\s*\)/;
+/** `if let Some(..) = … { … }` / `if let Ok(..)` blocks: a deny inside runs only when the credential IS there (bounded). */
+function optionalRegions(masked: string): [number, number][] {
+  const out: [number, number][] = [];
+  for (const m of masked.matchAll(/\bif\s+let\s+(?:Some|Ok)\s*\(/g)) {
+    let e = m.index! + m[0].length, depth = 1;
+    for (; e < masked.length && e < m.index! + 600; e++) {
+      const c = masked[e];
+      if (c === "(" || c === "[") depth++;
+      else if (c === ")" || c === "]") depth--;
+      else if (c === "{" && depth <= 0) break;
+    }
+    if (masked[e] !== "{") continue;
+    let end = e, d = 0;
+    for (; end < masked.length && end < e + 4000; end++) { if (masked[end] === "{") d++; else if (masked[end] === "}" && --d === 0) break; }
+    out.push([m.index!, end + 1]);
+  }
+  return out;
+}
+const inRegions = (rs: [number, number][], k: number) => rs.some(([a, b]) => a <= k && k < b);
+function strip(masked: string, rs: [number, number][]): string {
+  if (!rs.length) return masked;
+  const a = masked.split("");
+  for (const [s, e] of rs) for (let k = s; k < e && k < a.length; k++) if (a[k] !== "\n") a[k] = " ";
+  return a.join("");
+}
+
 /** A sign-in check in the handler body: an `if` whose condition reads credentials and whose block denies, an
- *  `.ok_or(UNAUTHORIZED)?`, or a decode / verify call. Admin when the condition checks an admin role. */
+ *  `.ok_or(UNAUTHORIZED)?`, or a decode / verify call. Admin when the condition checks an admin role. A deny that runs only
+ *  when the credential is present (inside `if let Some(..)`), or a presence-only test (`is_none()` / `is_empty()` with
+ *  nothing verified anywhere) is not a check. */
 export function bodyChecks(masked: string, code: string): "admin" | "api_key" | "session" | null {
   let out: "admin" | "api_key" | "session" | null = null;
   const rank = { session: 1, api_key: 2, admin: 3 } as const;
   const put = (k: "admin" | "api_key" | "session") => { if (!out || rank[k] > rank[out]) out = k; };
+  const opt = optionalRegions(masked);
+  const verifies = VERIFY.test(masked);
   for (const m of masked.matchAll(/\bif\b/g)) {
+    if (inRegions(opt, m.index!) || /^if\s+let\s+(?:Some|Ok)\b/.test(masked.slice(m.index!, m.index! + 40))) continue;
     const s = m.index! + 2;
     let e = s, depth = 0;
     for (; e < masked.length && e < s + 400; e++) {
@@ -142,11 +176,13 @@ export function bodyChecks(masked: string, code: string): "admin" | "api_key" | 
     for (; end < masked.length && end < e + 800; end++) { if (masked[end] === "{") d++; else if (masked[end] === "}" && --d === 0) break; }
     if (!DENY.test(masked.slice(e, end + 1))) continue;
     const condC = code.slice(s, e);
+    if (PRESENCE.test(masked.slice(s, e)) && !VERIFY.test(masked.slice(s, e)) && !verifies) continue;
     if (ADMIN_CODE.test(condC)) put("admin");
     else if (APIKEY_CODE.test(condC)) put("api_key");
     else if (SESSION_CODE.test(condC)) put("session");
   }
-  if (OK_OR_DENY.test(masked) || (SESSION_CALL.test(masked) && DENY.test(masked))) put("session");
+  const outside = strip(masked, opt);
+  if (OK_OR_DENY.test(outside) || (SESSION_CALL.test(masked) && DENY.test(outside))) put("session");
   return out;
 }
 
@@ -159,6 +195,10 @@ export function classifyGuardBody(masked: string, code: string): WrapKind {
   const mayReject = rejects || /\bErr\s*\(/.test(masked);
   if (/\.uri\s*\(\s*\)|\.path\s*\(\s*\)|\.method\s*\(\s*\)|\bmatch_info\s*\(/.test(masked)) return authish || mayReject ? "maybe" : "clear";
   if (authish && rejects) {
+    // optional auth: every deny sits inside `if let Some(..)` / `if let Ok(..)` on the credential (a request without it passes)
+    if (!DENY.test(strip(masked, optionalRegions(masked)))) return "maybe";
+    // presence only: the denies test is_none() / is_empty() and nothing anywhere verifies, decodes or compares
+    if (!VERIFY.test(masked) && !OK_OR_DENY.test(masked) && PRESENCE.test(masked)) return "maybe";
     if (ADMIN_CODE.test(code)) return "admin";
     if (/"x-api-key"|\bapi_key\b|\bAPI_KEY\b/i.test(code) && !/\bdecode\b|\bjwt\b|\bsession\b/i.test(code)) return "api_key";
     return "session";
