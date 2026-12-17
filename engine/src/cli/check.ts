@@ -19,12 +19,15 @@ import { resolve } from "node:path";
 import { RepoRefusal, resolveRepo, within } from "../mcp/repo.ts";
 import { buildSummary, type AppMapper } from "../brain/payload.ts";
 import { createAppMapper } from "../mapper/adapter.ts";
-import { runAppCheck, renderReport, PLAIN, type AppCheckDeps } from "../app/check-app.ts";
+import { runAppCheck, renderReport, shownFindings, PLAIN, type AppCheckDeps } from "../app/check-app.ts";
 import type { BrainEndpoint, FetchLike } from "../brain/client.ts";
 import { loadOrCreateInstall, repoTagFor, rootCommit } from "../brain/identity.ts";
 import { xwatchHome, assertOutsideRepos } from "../brain/sent-log.ts";
+import { refuseOutputsInside } from "../util/outside-repo.ts";
+import { exportArgsFrom, ExportArgsError, EXPORT_USAGE, EXPORT_VALUE_FLAGS, EXPORT_BOOL_FLAGS, fromCheck, writeExports, exportRepoId, type ExportArgs } from "../export/index.ts";
+import { PACKAGE_VERSION } from "../version.ts";
 
-export const CHECK_USAGE = "usage: xwatch check [--show-payload] [--repo <dir>]";
+export const CHECK_USAGE = "usage: xwatch check [--show-payload] [--repo <dir>] " + EXPORT_USAGE;
 /** The header that carries the install id (brain-l3 core.ts). */
 export const INSTALL_HEADER = "x-xw-install";
 
@@ -33,13 +36,21 @@ export class CheckUsageError extends Error {}
 export interface CheckCliArgs {
   repo: string;
   showPayload: boolean;
+  /** --format/--out: the export files (engine/src/export); every finding the terminal printed, nothing more. */
+  export?: ExportArgs;
 }
 
-export function parseCheckArgs(argv: readonly string[], cwd: string): CheckCliArgs {
+const EXP_VALUES = new Set<string>(EXPORT_VALUE_FLAGS);
+const EXP_BOOLS = new Set<string>(EXPORT_BOOL_FLAGS);
+
+export function parseCheckArgs(argv: readonly string[], cwd: string, env: { [k: string]: string | undefined } = {}): CheckCliArgs {
   let repo: string | undefined;
   let showPayload = false;
+  const seen = new Map<string, string | true>();
   for (let i = 0; i < argv.length; i++) {
     const raw = argv[i]!;
+    const eq = raw.startsWith("--") ? raw.indexOf("=") : -1;
+    const flag = eq > 0 ? raw.slice(0, eq) : raw;
     if (raw === "--show-payload") {
       if (showPayload) throw new CheckUsageError("--show-payload given twice");
       showPayload = true;
@@ -48,11 +59,23 @@ export function parseCheckArgs(argv: readonly string[], cwd: string): CheckCliAr
       const v = raw === "--repo" ? argv[++i] : raw.slice("--repo=".length);
       if (v === undefined || v === "" || v.startsWith("--") || v.includes("\0")) throw new CheckUsageError("--repo needs a value");
       repo = resolve(cwd, v);
+    } else if (EXP_BOOLS.has(flag)) {
+      if (eq > 0) throw new CheckUsageError(`${flag} takes no value`);
+      if (seen.has(flag)) throw new CheckUsageError(`${flag} given twice`);
+      seen.set(flag, true);
+    } else if (EXP_VALUES.has(flag)) {
+      if (seen.has(flag)) throw new CheckUsageError(`${flag} given twice`);
+      const v = eq > 0 ? raw.slice(eq + 1) : argv[++i];
+      if (v === undefined || v === "" || v.startsWith("--") || v.includes("\0")) throw new CheckUsageError(`${flag} needs a value`);
+      seen.set(flag, v);
     } else {
       throw new CheckUsageError(`unknown argument: ${String(raw).slice(0, 40).replace(/[^\x20-\x7e]/g, "?")}`);
     }
   }
-  return { repo: repo ?? resolve(cwd), showPayload };
+  let exp: ExportArgs | undefined;
+  try { exp = exportArgsFrom(seen, cwd, env); } catch (e) { if (e instanceof ExportArgsError) throw new CheckUsageError(e.message); throw e; }
+  if (exp && showPayload) throw new CheckUsageError("--show-payload sends nothing and finds nothing: it cannot be combined with --format");
+  return { repo: repo ?? resolve(cwd), showPayload, ...(exp ? { export: exp } : {}) };
 }
 
 export interface CheckIo {
@@ -73,7 +96,7 @@ export interface CheckSeams {
 export async function runCheck(argv: readonly string[], env: { [k: string]: string | undefined }, io: CheckIo, seams: CheckSeams = {}): Promise<number> {
   let args: CheckCliArgs;
   try {
-    args = parseCheckArgs(argv, io.cwd);
+    args = parseCheckArgs(argv, io.cwd, env);
   } catch (e) {
     io.stderr(`xwatch check: ${e instanceof Error ? e.message : String(e)}\n${CHECK_USAGE}\n`);
     return 2;
@@ -83,10 +106,16 @@ export async function runCheck(argv: readonly string[], env: { [k: string]: stri
     const home = xwatchHome(env, seams.homedir);
     if (within(repo.top, resolve(home))) throw new RepoRefusal("bad_output", "the xwatch home must be outside the scanned repo (set XWATCH_HOME)");
     await assertOutsideRepos(home, repo.top); // before anything is created there
+    if (args.export) await refuseOutputsInside(repo.top, [args.export.out]); // before the app is mapped or anything sent
     if (!args.showPayload) {
       const deps: AppCheckDeps = { env, homedir: seams.homedir, mapper: seams.mapper as AppCheckDeps["mapper"], fetch: seams.fetch, endpoint: seams.endpoint, now: seams.now, powBits: seams.powBits, onNotice: (l: string) => io.stderr(`xwatch check: ${l}\n`) };
       const r = await runAppCheck(repo.top, deps); // the CLI cannot ask in a coding tool: the report says how to allow
       io.stdout(renderReport(r, PLAIN));
+      if (args.export) {
+        const repoId = await exportRepoId(args.export, repo.top, env, (l) => io.stderr(`xwatch check: note: ${l}\n`));
+        const written = await writeExports(fromCheck(shownFindings(r), { repoId }), args.export, { repoTop: repo.top, repoId, toolVersion: PACKAGE_VERSION, sarifCategory: "xwatch-check/", now: seams.now ? new Date(seams.now()) : undefined });
+        io.stderr(`xwatch check: wrote ${written.length} export file(s): ${written.join(", ") || "none (no findings for ASFF)"}\n`);
+      }
       return 0;
     }
     const install = await loadOrCreateInstall(home);

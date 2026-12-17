@@ -24,9 +24,10 @@ import { toSarifString } from "../report/sarif.ts";
 import { renderPrComment, COMMENT_MARKER } from "../report/pr-comment.ts";
 import { mdInlineCode } from "../report/md-escape.ts";
 import { PRODUCT_NAME } from "../brand.ts";
+import { exportArgsFrom, ExportArgsError, EXPORT_USAGE, EXPORT_VALUE_FLAGS, EXPORT_BOOL_FLAGS, fromScan, writeExports, exportRepoId, type ExportArgs } from "../export/index.ts";
 
 export const SCAN_USAGE =
-  "usage: xwatch scan [--repo <dir>] [--base <ref>|auto] [--sarif <file>] [--comment <file>] [--json] [--fail-on confirmed|never] [--active]";
+  "usage: xwatch scan [--repo <dir>] [--base <ref>|auto] [--sarif <file>] [--comment <file>] [--json] [--fail-on confirmed|never] [--active] " + EXPORT_USAGE;
 
 export class ScanUsageError extends Error {}
 
@@ -38,13 +39,15 @@ export interface ScanCliArgs {
   json: boolean;
   failOn: "confirmed" | "never";
   active: boolean;
+  /** --format/--out: the export files (engine/src/export). */
+  export?: ExportArgs;
 }
 
-const VALUE_FLAGS = new Set(["--repo", "--base", "--sarif", "--comment", "--fail-on"]);
-const BOOL_FLAGS = new Set(["--json", "--active"]);
+const VALUE_FLAGS = new Set<string>(["--repo", "--base", "--sarif", "--comment", "--fail-on", ...EXPORT_VALUE_FLAGS]);
+const BOOL_FLAGS = new Set<string>(["--json", "--active", ...EXPORT_BOOL_FLAGS]);
 
 /** Parse `scan`'s arguments (argv after the word `scan`). Throws ScanUsageError; never touches the disk or git. */
-export function parseScanArgs(argv: readonly string[], cwd: string): ScanCliArgs {
+export function parseScanArgs(argv: readonly string[], cwd: string, env: { [k: string]: string | undefined } = {}): ScanCliArgs {
   const seen = new Map<string, string | true>();
   for (let i = 0; i < argv.length; i++) {
     const raw = argv[i]!;
@@ -72,7 +75,13 @@ export function parseScanArgs(argv: readonly string[], cwd: string): ScanCliArgs
     try { validateRef(base); } catch (e) { throw new ScanUsageError(e instanceof Error ? e.message.replace(/^baseRef/, "--base") : "bad --base"); }
   }
   const path = (k: string) => { const v = seen.get(k) as string | undefined; return v === undefined ? undefined : resolve(cwd, v); };
+  let exp: ExportArgs | undefined;
+  try { exp = exportArgsFrom(seen, cwd, env); } catch (e) { if (e instanceof ExportArgsError) throw new ScanUsageError(e.message); throw e; }
+  // both would be tool XWatch, category xwatch/: GitHub refuses two such runs in one upload, and in two uploads one
+  // replaces the other. Pick one (--format sarif supersedes --sarif).
+  if (exp?.formats.includes("sarif") && seen.has("--sarif")) throw new ScanUsageError("--sarif and --format sarif write the same code-scanning run: use one (--format sarif supersedes --sarif)");
   return {
+    ...(exp ? { export: exp } : {}),
     repo: path("--repo") ?? resolve(cwd),
     base,
     sarif: path("--sarif"),
@@ -136,14 +145,14 @@ const HINTS: Record<string, string> = {
 export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo, seams: ScanSeams = {}): Promise<number> {
   let args: ScanCliArgs;
   try {
-    args = parseScanArgs(argv, io.cwd);
+    args = parseScanArgs(argv, io.cwd, env as { [k: string]: string | undefined });
   } catch (e) {
     io.stderr(`xwatch scan: ${e instanceof Error ? e.message : String(e)}\n${SCAN_USAGE}\n`);
     return 2;
   }
   try {
     const resolved = await resolveRepo(args.repo); // before loadWatchConfig: nothing from env is loaded yet
-    await refuseInsideRepo(resolved.top, env, [args.sarif, args.comment]);
+    await refuseInsideRepo(resolved.top, env, [args.sarif, args.comment, args.export?.out]);
     const cfg = await loadWatchConfig(env, seams);
     let baseRef = args.base;
     if (baseRef === "auto") {
@@ -178,6 +187,13 @@ export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo
         md += "\n\n_Passive run: no proof of concept was executed, so nothing here could be Confirmed._";
       }
       await writeOut(args.comment, md + "\n");
+    }
+
+    if (args.export) {
+      // only Confirmed findings: the terminal and the PR comment show Suspected ones as a count only (parity)
+      const repoId = await exportRepoId(args.export, resolved.top, env as { [k: string]: string | undefined }, (l) => io.stderr(`xwatch scan: note: ${l}\n`));
+      const written = await writeExports(fromScan(raw, { repoId }), args.export, { repoTop: resolved.top, repoId, toolVersion: WATCH_VERSION, sarifCategory: "xwatch/" });
+      io.stderr(`xwatch scan: wrote ${written.length} export file(s): ${written.join(", ") || "none (no findings for ASFF)"}\n`);
     }
 
     const code = confirmed > 0 && args.failOn === "confirmed" ? 1 : 0;

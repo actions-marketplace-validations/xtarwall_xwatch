@@ -247,6 +247,7 @@ A `.ts` module in `DH_CANDIDATES` is loaded by your own Node, so it needs a Node
 xwatch mcp                                    # stdio MCP server (what coding agents run)
 xwatch a2a serve [--host h] [--port p] [--allow-remote]   # A2A 1.0 agent
 xwatch scan [--repo dir] [--base ref|auto] [--sarif file] [--comment file] [--json] [--fail-on confirmed|never]
+            [--format sarif|asff|ocsf|scc|sentinel[,…] --out dir [--only-proven]]   # see "Send results to your security tools"
 ```
 
 `xwatch scan` runs one change scan from the command line or CI. It uses the same logic and the same gates as the
@@ -274,6 +275,88 @@ DH_A2A_TOKEN_SHA256_FILE=~/.xtarwall/a2a.sha256 xwatch a2a serve --port 8787
 The Agent Card is at `GET /.well-known/agent-card.json`; JSON-RPC 2.0 is at `POST /a2a/v1` with a bearer token whose
 sha256 is in that file. It binds to loopback unless you pass `--allow-remote`. Clients send `A2A-Version: 1.0`.
 In CI, start it in the job, call `scan_changes` on the checked-out repo, and fail the job on a Confirmed finding.
+
+## Send results to your security tools
+
+`xwatch check` and `xwatch scan` can also write their results as files in the formats security teams already use.
+XWatch **only writes files**: it has no cloud SDK, makes no cloud call and never holds cloud credentials. The upload
+is one line of your own cloud CLI, run by you or your CI job with your own login.
+
+```bash
+xwatch check --format sarif,asff,ocsf,scc,sentinel --out "$RUNNER_TEMP/xwatch" \
+  --asff-account 123456789012 --asff-region eu-west-1 \
+  --scc-source organizations/123/sources/456
+```
+
+| `--format` | File(s) in `--out` | For |
+|---|---|---|
+| `sarif` | `xwatch.sarif` (SARIF 2.1.0) | GitHub code scanning and other tools that read SARIF |
+| `asff` | `xwatch-asff-001.json`, `-002.json`, … (≤100 findings each) | AWS Security Hub (`BatchImportFindings`) |
+| `ocsf` | `xwatch.ocsf.json` (OCSF 1.10.0 Detection Finding, class 2004, a JSON array) | OCSF tools (Amazon Security Lake takes OCSF as Parquet: convert first) |
+| `scc` | `xwatch.scc.json` (one `findings.patch` body per finding) | Google Security Command Center |
+| `sentinel` | `xwatch-sentinel-001.json`, `-002.json`, … (rows for the Logs Ingestion API, each file under its 1 MB limit) | Microsoft Sentinel / Azure Monitor Log Analytics |
+
+What goes in: exactly what the terminal shows for that run, nothing hidden and nothing more. For `check`, every
+finding with its fix steps, file and line; for `scan`, the Confirmed findings (the terminal shows the others as counts).
+No file contents, code, secrets, proof-of-concept or captured evidence go into any export. Exports also carry, as
+labels, where each result came from (`origin`: local check, offline public check or brain), the repo id below and, for
+proven results, the proof's sha256 digest. Routes listed as "Not assessed" are not exported. `scan --sarif` and
+`scan --format sarif` write the same code-scanning run, so use one (`--format sarif` supersedes `--sarif`); giving both is
+refused.
+
+How sure each result is, in every format:
+
+- **Proven** (an executed XGuard proof): its real severity.
+- **Everything else** (found by reading the code on this machine, or suspected by the free brain): the lowest level of
+  each format (SARIF `note`, ASFF `INFORMATIONAL`, OCSF `severity_id` 1, SCC `LOW`, Sentinel `Informational`) and
+  labelled **"detected, not proven"**. The check's own rating is kept as text (`checkSeverity`), never as the
+  severity. `--only-proven` exports proven results only.
+
+Each finding has a stable id built from the repo, the rule and where it is (not the line number or the wording), so a
+re-import updates the same finding instead of adding a copy. The repo part comes from `--repo-id` (or
+`XWATCH_REPO_ID`), else the CI's repository name **only when the scanned folder is the CI's own checkout** (on Azure
+Pipelines with the organisation and project too), else the repo's first commit. Set `--repo-id` in a shallow clone,
+and when one workflow scans several checkouts. Two findings with the same rule at the same file and route are numbered
+in line order, so adding a third one above them moves the numbers (no copies appear; an alert's history can move to its
+neighbour).
+
+**Fixed results are not closed yet.** XWatch keeps no state between runs: a finding that is gone is simply not written
+again. GitHub code scanning closes it by itself; AWS Security Hub and Google SCC keep it `ACTIVE` until you archive it
+there (planned: remember the previous ids in `--out` and write `ARCHIVED` / `INACTIVE` for the ones that vanished).
+For the same reason `CreatedAt` (ASFF) and `eventTime` (SCC) are the time of this run, not the first time it was seen.
+`--out` must be yours and not writable by other users (an existing shared directory such as `/tmp/x` with mode 0777 is
+refused, so nobody else can add a file the upload loop would send; Windows has no such check).
+`--out` must be outside the scanned repo, like `--sarif`. Cloud ids are never guessed: ASFF needs `--asff-account` and
+`--asff-region` (or `XWATCH_ASFF_ACCOUNT` and `XWATCH_ASFF_REGION` / `AWS_REGION`; the partition follows the region,
+`aws-cn`, `aws-us-gov` and `aws-eusc` included, and a `--asff-partition` that does not match it is refused;
+`--asff-product-arn` for your own product ARN, in the same partition and region), SCC needs `--scc-source` (or `XWATCH_SCC_SOURCE`;
+`--scc-resource` to attach findings to one resource).
+
+The uploads below are **setup shown for** each cloud, not tested by us (we have no accounts there yet):
+
+```bash
+# AWS Security Hub (one call per file; no file is written when there are no findings)
+for f in "$OUT"/xwatch-asff-*.json; do [ -e "$f" ] || continue; aws securityhub batch-import-findings --findings "file://$f"; done
+
+# Google Security Command Center (patch = create or update, so a re-import updates)
+jq -c '.[]' "$OUT/xwatch.scc.json" | while read -r f; do
+  curl -sS -X PATCH "https://securitycenter.googleapis.com/v1/$(jq -r .name <<<"$f")" \
+    -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "Content-Type: application/json" \
+    -d "$(jq -c .finding <<<"$f")"; done
+
+# Microsoft Sentinel / Log Analytics (a DCR with stream Custom-XWatchFindings; columns below)
+for f in "$OUT"/xwatch-sentinel-*.json; do [ -e "$f" ] || continue
+  az rest --method post --resource https://monitor.azure.com --headers Content-Type=application/json \
+    --url "$DCE_URL/dataCollectionRules/$DCR_IMMUTABLE_ID/streams/Custom-XWatchFindings?api-version=2023-01-01" \
+    --body "@$f"; done
+
+# GitHub code scanning: upload xwatch.sarif with github/codeql-action/upload-sarif (see GitHub Action below)
+```
+
+The Sentinel stream's columns (stable; new ones are only ever added): `TimeGenerated` datetime, `Tool`, `ToolVersion`,
+`RepoId`, `FindingId`, `Status` string, `Proven` boolean, `Severity`, `CheckSeverity`, `RuleId`, `Title`, `Fix`,
+`File` string, `Line` int, `Method`, `Route`, `Resource`, `Origin`, `ProofDigest` string. The Logs Ingestion API takes
+up to 1 MB per call; split a very large file with `jq` first.
 
 ## GitHub Action
 

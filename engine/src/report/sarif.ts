@@ -52,7 +52,7 @@ function ruleIdOf(f: Confirmed): string {
 
 /** GitHub reads `security-severity` (0–10) to bucket alerts. Map from CVSS-ish
  *  severity if present; otherwise a confirmed money/data exploit is High (8.0). */
-function securitySeverity(f: Confirmed): string {
+export function securitySeverity(f: Confirmed): string {
   if (f.severity) {
     const m = f.severity.match(/(\d+(?:\.\d+)?)\s*$/);
     if (m) return m[1];
@@ -64,7 +64,7 @@ function securitySeverity(f: Confirmed): string {
  *  proof digest hashes volatile evidence (timestamps, request-ids), so it would
  *  change every run and GitHub would re-alert; this stays constant for the same
  *  weakness. The raw digest is still emitted as a property for traceability. */
-function stableFingerprint(f: Confirmed): string {
+export function stableFingerprint(f: Confirmed): string {
   const basis = `${ruleIdOf(f)}\n${f.applicationId}\n${generalize(f.proof.poc)}`;
   return createHash("sha256").update(basis).digest("hex");
 }
