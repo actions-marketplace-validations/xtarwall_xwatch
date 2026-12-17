@@ -319,9 +319,9 @@ async function openTier(
   let price: ModelPrice;
   try { price = parsePriceOverride(env[priceVar]!, priceVar, { allowFree: loopback }); } catch (e) { return fail(e); }
   // a remote endpoint declared at a near-zero price is "free" by another name: the run budget would barely bite.
-  // Not refused (it is the user's own declaration), but said in status: no listed model is below 0.01 $ per 1M tokens.
+  // Not refused (it is the user's own declaration), but said in status: a real hosted model is not priced this low.
   if (!loopback && (price.inUsdPerM < LOW_PRICE_USD_PER_M || price.outUsdPerM < LOW_PRICE_USD_PER_M)) {
-    warnings.push(`${tier} tier (${vendor}:${model}): ${priceVar} is below ${LOW_PRICE_USD_PER_M} $ per 1M tokens, lower than any listed model, for a remote endpoint: the run budget will barely limit spend; check the price`);
+    warnings.push(`${tier} tier (${vendor}:${model}): ${priceVar} is below ${LOW_PRICE_USD_PER_M} $ per 1M tokens for a remote endpoint: the run budget will barely limit spend; check the price`);
   }
 
   let adapter: VendorAdapter, keyFrom: string;
