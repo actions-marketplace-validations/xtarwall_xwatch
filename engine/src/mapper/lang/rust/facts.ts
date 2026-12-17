@@ -1,0 +1,166 @@
+/**
+ * Per-route facts for Rust handlers (axum, actix-web): the same enums as the JS extractor (../../facts.ts), with Rust
+ * patterns. The default is "unknown"; "none" / "no" is said only when the pattern is unambiguous, because the brain's
+ * rules are judged at 0 false positives.
+ *
+ * Every regex here is fixed (never built from repo text) and linear: bounded repeats, no nested quantifiers. Inputs are
+ * comment-free code (`code`, strings kept) and the same text with strings blanked (`masked`). Nothing matched is copied out.
+ */
+import type { AuthKind, Method, Segment, Touch, Tri } from "../../summary-v1.ts";
+import { TOUCHES } from "../../summary-v1.ts";
+import type { HandlerFacts } from "../../facts.ts";
+
+/** what a wrapper (layer, wrap, extractor, attribute) proves: a guard kind, nothing (clear), or possibly something (maybe). */
+export type WrapKind = "session" | "admin" | "api_key" | "clear" | "maybe";
+export interface WrapFact { kind: WrapKind; rate: boolean }
+
+export interface RsHandler {
+  method: Method;
+  shape: Segment[];
+  segments: string[];
+  /** handler signature + body (empty when not read). */
+  code: string;
+  masked: string;
+  /** what wraps it: layers / wraps that apply, extractors in its arguments, guard attributes. */
+  wraps: WrapFact[];
+  /** names bound to a sign-in extractor (identity expressions for the owner check). */
+  ids: ReadonlySet<string>;
+  /** the arguments read a path parameter (Path / web::Path). */
+  pathParam: boolean;
+  /** request body: typed by a repo struct (yes), untyped (no), or not read / not known (unknown). */
+  body: Tri;
+  imports: string[];
+  bodyKnown: boolean;
+}
+
+export interface RsSignals { rateLimitAnywhere: boolean }
+
+const SIG = /\bconstruct_event\s*\(|\bverify_(?:signature|webhook\w{0,40}|header)\s*\(|\bvalidate_signature\s*\(|\bverify_slice\s*\(|\bconstant_time_eq\s*\(|\bct_eq\s*\(|\bWebhook::/;
+const DENY = /\bStatusCode::(?:UNAUTHORIZED|FORBIDDEN)\b|\bErrorUnauthorized\b|\bErrorForbidden\b|\bHttpResponse::(?:Unauthorized|Forbidden)\b|\bUnauthorized\b|\bForbidden\b/;
+const ADMIN_CODE = /\b(?:is_admin|is_superuser|is_staff)\b|\bRole::(?:Admin|Owner|SuperAdmin)\b|\brole\b[^;\n{]{0,60}(?:==|!=)\s*"(?:admin|owner|superadmin)"/;
+const APIKEY_CODE = /"x-api-key"|\bapi_key\b|\bAPI_KEY\b|\bApiKey\b/i;
+const SESSION_CODE = /\bauthorization\b|\bAUTHORIZATION\b|\bbearer\b|\bBearer\b|\btoken\b|\bsession\b|\bclaims\b|\bis_authenticated\b|\blogged_in\b|\buser\b/i;
+/** anything that MAY be a sign-in check in a handler body: blocks a "none". */
+const AUTHISH_BODY = /\b\w{0,40}(?:auth|Auth|login|Login|session|Session|token|Token|verify|Verify|permission|Permission|role|Role|guard|Guard|protect|Protect|admin|Admin|jwt|Jwt|JWT|claims|Claims|identity|Identity)\w{0,40}\b|\bheaders\b|\bHeaderMap\b|\bcookie\w{0,20}|\bCookie\w{0,20}/;
+const SESSION_CALL = /\b(?:decode|verify_token|verify_jwt|validate_token|authenticate|require_auth|require_user|check_auth|current_user)\s*(?:::\s*<[^<>;{}]{0,80}>\s*)?\(/;
+const OK_OR_DENY = /\.ok_or(?:_else)?\s*\([^;]{0,120}\b(?:UNAUTHORIZED|Unauthorized|FORBIDDEN|Forbidden)\b/;
+
+const OWNER = "(?:user|owner|author|created_by|account|tenant|org|organization|workspace)_id";
+const OWNER_MENTION = /\b(?:user_id|owner_id|created_by|author_id|account_id|tenant_id|org_id|organization_id|workspace_id)\b/;
+const ID_FIELD = "(?:id|sub|user_id|0)";
+const OWNER_CMP = new RegExp(`\\b${OWNER}\\s*(?:==|!=)\\s*&?\\s*([a-z_]\\w{0,60})\\s*\\.\\s*${ID_FIELD}\\b`, "g");
+const OWNER_CMP_REV = new RegExp(`\\b([a-z_]\\w{0,60})\\s*\\.\\s*${ID_FIELD}\\s*(?:==|!=)\\s*&?\\s*[a-z_]\\w{0,60}\\s*\\.\\s*${OWNER}\\b`, "g");
+const OWNER_EQ = new RegExp(`\\b${OWNER}\\s*\\.\\s*eq\\s*\\(\\s*&?\\s*([a-z_]\\w{0,60})\\s*\\.\\s*${ID_FIELD}\\b`, "g");
+const SQL_OWNER = new RegExp(`\\b${OWNER}\\s*=\\s*(?:\\$\\d{1,3}|\\?)`, "i");
+const BIND_ID = new RegExp(`(?:\\bbind\\s*\\(|,)\\s*&?\\s*([a-z_]\\w{0,60})\\s*\\.\\s*${ID_FIELD}\\b`, "g");
+const DB_BY_ID = /\bsqlx::query\w{0,10}\s*[!(:<]|\bquery(?:_as|_scalar)?!\s*\(|\bquery_as\s*::|\.fetch_(?:one|optional|all)\s*\(|\.execute\s*\(|\.query_(?:one|opt)\s*\(|\.find\s*\(\s*&?[a-z_]\w{0,60}\s*\)|\.find_by_id\s*\(|\.get_result\s*\(|\bdiesel::(?:delete|update)\s*\(/;
+
+const MONEY = /\bstripe::|\bPaymentIntent\b|\bCheckoutSession\b|\bCreateCheckoutSession\b|\bCharge::create\b|\bRefund::create\b|\bCreateRefund\b|\bSubscription::(?:create|update|cancel)\b|\bpaddle\b/i;
+const CREDITS = /\bcredits?\b|\bcredit_balance\b|\bbalance\b|\bquota\b|\bremaining_credits\b/i;
+const AI = /\.chat\s*\(\s*\)\s*\.create\s*\(|\bCreateChatCompletionRequest\w{0,20}\b|\.completions\s*\(\s*\)\s*\.create\s*\(|\.messages\s*\(\s*\)\s*\.create\s*\(|api\.openai\.com|api\.anthropic\.com|\bChatCompletionRequest\b|\bMessagesRequest\b/;
+const AI_IMPORT = /^(?:async_openai|openai_api_rs|anthropic|anthropic_sdk)(?:::|$)/;
+const PERSONAL = /\b(?:email|emails|phone|phone_number|address|date_of_birth|dob|ssn|birthday|full_name|first_name|last_name|profile)\b/;
+const PERSONAL_SEGMENT = /^(?:users?|accounts?|customers?|profiles?|members?|people|persons?|contacts?|patients?|employees?|clients?|students?)$/;
+const PERSONAL_MODEL = /\bquery_as!?\s*(?:::\s*<\s*_\s*,\s*|\(\s*)(?:User|Account|Customer|Profile|Member|Person|Contact|Patient|Employee|Student)\b/;
+const CREDS = /\b(?:password|password_hash|hashed_password|hash_password|verify_password|bcrypt|argon2|Argon2|api_key|api_keys|client_secret|reset_token|refresh_token|private_key)\b/;
+const UPLOAD = /\bMultipart\b|\.next_field\s*\(|\bput_object\s*\(|\bTempFile\b|\bMultipartForm\b/;
+const VALIDATES = /\.validate\s*\(|\bValid(?:ated)?(?:Json|Form|Query)?\s*[<(]|\bGarde\b/;
+export const RS_RATE = /\b(?:GovernorLayer|GovernorConfig\w{0,20}|Governor|RateLimitLayer|RateLimiter|RateLimit|rate_limit\w{0,20})\b/;
+const IDEMP = /idempotency|\bON CONFLICT\b|\bon_conflict\s*\(|\bFOR UPDATE\b|\bprocessed_events?\b|\balready_processed\b|\bis_duplicate\b/i;
+
+export function rsHandlerFacts(h: RsHandler, sig: RsSignals): HandlerFacts {
+  const tags = new Set(h.shape.filter((s) => s.startsWith("lit:")).map((s) => s.slice(4)));
+  const kinds = new Set(h.wraps.map((w) => w.kind));
+  const body = bodyChecks(h.masked, h.code);
+  let guard: AuthKind = "unknown";
+  if (SIG.test(h.masked)) guard = "signature";
+  else if (kinds.has("admin") || body === "admin") guard = "admin";
+  else if (kinds.has("api_key") || body === "api_key") guard = "api_key";
+  else if (kinds.has("session") || body === "session") guard = "session";
+  else if (h.bodyKnown && !kinds.has("maybe") && !AUTHISH_BODY.test(h.masked)) guard = "none";
+
+  const t = new Set<Touch>();
+  if (MONEY.test(h.masked) || tags.has("billing")) t.add("money");
+  if (CREDITS.test(h.masked)) t.add("credits");
+  if (AI.test(h.code) || (h.imports.some((s) => AI_IMPORT.test(s)) && /\b(?:openai|anthropic|client|model|generate\w{0,20}|chat)\b/i.test(h.masked))) t.add("ai_call");
+  const db = DB_BY_ID.test(h.masked);
+  const personalPath = h.segments.some((seg) => !/^[:{*]/.test(seg) && seg.toLowerCase().split(/[-_.~]+/).some((w) => PERSONAL_SEGMENT.test(w)));
+  if (PERSONAL.test(h.masked) || PERSONAL_MODEL.test(h.masked) || (db && personalPath)) t.add("personal_data");
+  if (CREDS.test(h.masked)) t.add("credentials");
+  if (guard === "admin" || tags.has("admin")) t.add("admin");
+  if (UPLOAD.test(h.masked) || tags.has("upload")) t.add("upload");
+  if (guard === "signature" || tags.has("webhook")) t.add("webhook");
+  const touches = TOUCHES.filter((x) => t.has(x));
+
+  let ownerCheck: Tri = "unknown";
+  if (ownerScoped(h.masked, h.code, h.ids)) ownerCheck = "yes";
+  else if (OWNER_MENTION.test(h.code)) ownerCheck = "unknown";
+  else if (h.bodyKnown && h.pathParam && db && guard !== "signature" && guard !== "api_key" && guard !== "admin") ownerCheck = "no";
+
+  let validatesInput: Tri = "unknown";
+  if (VALIDATES.test(h.masked) || h.body === "yes") validatesInput = "yes";
+  else if (h.bodyKnown && h.body === "no") validatesInput = "no";
+
+  let rateLimited: Tri = "unknown";
+  if (h.wraps.some((w) => w.rate) || RS_RATE.test(h.masked)) rateLimited = "yes";
+  else if (!sig.rateLimitAnywhere) rateLimited = "no";
+
+  let idempotency: Tri = "unknown";
+  if (IDEMP.test(h.code)) idempotency = "yes";
+  else if (h.bodyKnown && h.method === "POST" && (t.has("money") || t.has("credits") || t.has("webhook"))) idempotency = "no";
+
+  return { guard, ownerCheck, touches, validatesInput, rateLimited, idempotency, clientOnlyCheck: "unknown" };
+}
+
+/** An owner key compared to / filtered by a signed-in identity. Names are captured by fixed regexes and looked up in
+ *  `ids` (never a RegExp built from repo text). SQL in a string counts when a bind / argument passes an identity's id. */
+export function ownerScoped(masked: string, code: string, ids: ReadonlySet<string>): boolean {
+  if (!ids.size) return false;
+  for (const re of [OWNER_CMP, OWNER_CMP_REV, OWNER_EQ]) for (const m of masked.matchAll(re)) if (ids.has(m[1])) return true;
+  if (SQL_OWNER.test(code)) for (const m of masked.matchAll(BIND_ID)) if (ids.has(m[1])) return true;
+  return false;
+}
+
+/** A sign-in check in the handler body: an `if` whose condition reads credentials and whose block denies, an
+ *  `.ok_or(UNAUTHORIZED)?`, or a decode / verify call. Admin when the condition checks an admin role. */
+export function bodyChecks(masked: string, code: string): "admin" | "api_key" | "session" | null {
+  let out: "admin" | "api_key" | "session" | null = null;
+  const rank = { session: 1, api_key: 2, admin: 3 } as const;
+  const put = (k: "admin" | "api_key" | "session") => { if (!out || rank[k] > rank[out]) out = k; };
+  for (const m of masked.matchAll(/\bif\b/g)) {
+    const s = m.index! + 2;
+    let e = s, depth = 0;
+    for (; e < masked.length && e < s + 400; e++) {
+      const c = masked[e];
+      if (c === "(" || c === "[") depth++;
+      else if (c === ")" || c === "]") depth--;
+      else if (c === "{" && depth <= 0) break;
+    }
+    if (masked[e] !== "{") continue;
+    let end = e, d = 0;
+    for (; end < masked.length && end < e + 800; end++) { if (masked[end] === "{") d++; else if (masked[end] === "}" && --d === 0) break; }
+    if (!DENY.test(masked.slice(e, end + 1)) && !/\breturn\s+Err\b/.test(masked.slice(e, end + 1))) continue;
+    const condC = code.slice(s, e);
+    if (ADMIN_CODE.test(condC)) put("admin");
+    else if (APIKEY_CODE.test(condC)) put("api_key");
+    else if (SESSION_CODE.test(condC)) put("session");
+  }
+  if (OK_OR_DENY.test(masked) || (SESSION_CALL.test(masked) && /\?|\breturn\s+Err\b/.test(masked))) put("session");
+  return out;
+}
+
+/** What an extractor / middleware / validator body proves: reads credentials and rejects = a guard (admin when it checks
+ *  an admin role); reads nothing auth-like and never rejects = clear; anything else = maybe. A body that branches on the
+ *  request path or method guards only some routes: maybe. */
+export function classifyGuardBody(masked: string, code: string): WrapKind {
+  const authish = /\b(?:headers?|Authorization|AUTHORIZATION|authorization|bearer|Bearer|cookie\w{0,20}|Cookie\w{0,20}|decode|verify\w{0,20}|jwt|Jwt|JWT|session|Session|token|Token|Identity|claims|Claims|api_key|ApiKey)\b/.test(code);
+  const rejects = DENY.test(masked) || /\bErr\s*\(/.test(masked);
+  if (/\.uri\s*\(\s*\)|\.path\s*\(\s*\)|\.method\s*\(\s*\)|\bmatch_info\s*\(/.test(masked)) return authish || rejects ? "maybe" : "clear";
+  if (authish && rejects) {
+    if (ADMIN_CODE.test(code)) return "admin";
+    if (/"x-api-key"|\bapi_key\b|\bAPI_KEY\b/i.test(code) && !/\bdecode\b|\bjwt\b|\bsession\b/i.test(code)) return "api_key";
+    return "session";
+  }
+  if (!authish && !rejects) return "clear";
+  return "maybe";
+}
