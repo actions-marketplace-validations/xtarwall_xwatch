@@ -1,19 +1,23 @@
 # XWatch on GitLab CI: scan each merge request's change. SETUP SHOWN FOR GitLab CI (not yet run on gitlab.com).
 # Copy this job into your .gitlab-ci.yml. Pin the image by the digest printed in the XWatch release notes
 # (Release image workflow, "XWatch image" summary). Exit 1 = a Confirmed finding (proven exploit); 2 = error.
+# Runs as the image's own non-root user (uid 10001). The runner clones as another user, so the job trusts that one
+# checkout with XWATCH_TRUST_REPO_OWNER=1: git's ownership guard is lifted for the checkout only, while hooks,
+# fsmonitor, external diff and filter drivers stay off. GitLab's Docker executor makes the checkout writable for other
+# users by default (umask 0000), which the copy of the reports into it needs.
 xwatch:
   stage: test
   image:
     name: ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
     entrypoint: [""]
-    docker:
-      user: "0"   # the job user must own the checkout (XWatch runs git with no global config, so no safe.directory)
   variables:
     GIT_DEPTH: "0"
+    XWATCH_TRUST_REPO_OWNER: "1"
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   script:
     - xwatch --version
+    - 'test "$CI_MERGE_REQUEST_DIFF_BASE_SHA" != "$CI_COMMIT_SHA" || { echo "the merge request base is HEAD; nothing to scan"; exit 2; }'
     - xwatch scan --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --sarif /tmp/xwatch.sarif --comment /tmp/xwatch.md --fail-on confirmed || code=$?; cp /tmp/xwatch.sarif /tmp/xwatch.md . 2>/dev/null || true; exit ${code:-0}
   artifacts:
     when: always

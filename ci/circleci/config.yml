@@ -14,8 +14,10 @@ jobs:
       - run:
           name: XWatch scan
           command: |
+            set -euo pipefail
             mkdir -p /tmp/xwatch
-            git fetch origin "$XWATCH_BASE_BRANCH"
+            git fetch --quiet origin "+refs/heads/$XWATCH_BASE_BRANCH:refs/remotes/origin/$XWATCH_BASE_BRANCH"
+            [ "$(git merge-base "origin/$XWATCH_BASE_BRANCH" HEAD)" != "$(git rev-parse HEAD)" ] || { echo "origin/$XWATCH_BASE_BRANCH already contains HEAD; nothing to scan"; exit 2; }
             docker run --rm --read-only --tmpfs /tmp --network none --user "$(id -u):$(id -g)" \
               -v "$PWD:/repo" -v /tmp/xwatch:/out -w /repo "$XWATCH_IMAGE" \
               scan --base "origin/$XWATCH_BASE_BRANCH" --sarif /out/xwatch.sarif --comment /out/xwatch.md --fail-on confirmed
@@ -24,4 +26,7 @@ jobs:
 workflows:
   xwatch:
     jobs:
-      - xwatch
+      - xwatch:
+          filters:
+            branches:
+              ignore: main   # the base branch itself has nothing to compare against (keep in step with XWATCH_BASE_BRANCH)

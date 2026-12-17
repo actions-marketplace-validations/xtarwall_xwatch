@@ -1,21 +1,24 @@
 # XWatch on Bitbucket Pipelines: scan each pull request's change. SETUP SHOWN FOR Bitbucket Pipelines (not yet run there).
-# Pin the image by the digest printed in the XWatch release notes. Exit 1 = a Confirmed finding; 2 = error.
+# The step's own user (who owns the clone) fetches the target branch; the scan then runs in the XWatch image through
+# the Docker service as the image's non-root user (uid 10001), with no network, trusting this one checkout
+# (XWATCH_TRUST_REPO_OWNER=1: hooks, fsmonitor, external diff and filter drivers stay off). If your workspace's Docker
+# restrictions refuse an option, drop that option, never the --base. Pin the image by the digest printed in the XWatch
+# release notes. Exit 1 = a Confirmed finding; 2 = error.
 pipelines:
   pull-requests:
     "**":
       - step:
           name: XWatch
-          image:
-            name: ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
-            run-as-user: 0   # the step user must own the clone (XWatch runs git with no global config)
+          services:
+            - docker
           clone:
             depth: full
           script:
-            - xwatch --version
-            - git fetch origin "$BITBUCKET_PR_DESTINATION_BRANCH"
-            - xwatch scan --base FETCH_HEAD --sarif /tmp/xwatch.sarif --comment /tmp/xwatch.md --fail-on confirmed
-          after-script:
-            - cp /tmp/xwatch.sarif /tmp/xwatch.md . || true
+            - export XWATCH_IMAGE=ghcr.io/xtarwall/xwatch:0@sha256:REPLACE_WITH_RELEASE_DIGEST
+            - export BASE="origin/$BITBUCKET_PR_DESTINATION_BRANCH"
+            - git fetch --quiet origin "+refs/heads/$BITBUCKET_PR_DESTINATION_BRANCH:refs/remotes/$BASE"
+            - '[ "$(git merge-base "$BASE" HEAD)" != "$(git rev-parse HEAD)" ] || { echo "$BASE already contains HEAD; nothing to scan"; exit 2; }'
+            - mkdir -p xwatch-out && chmod 0777 xwatch-out
+            - docker run --rm --network none --read-only --tmpfs /tmp -e XWATCH_TRUST_REPO_OWNER=1 -v "$BITBUCKET_CLONE_DIR:/repo" -v "$BITBUCKET_CLONE_DIR/xwatch-out:/out" -w /repo "$XWATCH_IMAGE" scan --base "$BASE" --sarif /out/xwatch.sarif --comment /out/xwatch.md --fail-on confirmed
           artifacts:
-            - xwatch.sarif
-            - xwatch.md
+            - xwatch-out/**

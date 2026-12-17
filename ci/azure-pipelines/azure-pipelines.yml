@@ -16,9 +16,11 @@ steps:
   - script: |
       set -uo pipefail
       out="$(Agent.TempDirectory)/xwatch"; mkdir -p "$out"
+      base="origin/${SYSTEM_PULLREQUEST_TARGETBRANCH#refs/heads/}"
+      [ "$(git merge-base "$base" HEAD)" != "$(git rev-parse HEAD)" ] || { echo "$base already contains HEAD; nothing to scan"; exit 2; }
       docker run --rm --read-only --tmpfs /tmp --network none --user "$(id -u):$(id -g)" \
         -v "$(Build.SourcesDirectory):/repo" -v "$out:/out" -w /repo "$(XWATCH_IMAGE)" \
-        scan --base "origin/${SYSTEM_PULLREQUEST_TARGETBRANCH#refs/heads/}" --sarif /out/xwatch.sarif --comment /out/xwatch.md --fail-on confirmed
+        scan --base "$base" --sarif /out/xwatch.sarif --comment /out/xwatch.md --fail-on confirmed
     displayName: XWatch scan
   - publish: $(Agent.TempDirectory)/xwatch
     artifact: xwatch

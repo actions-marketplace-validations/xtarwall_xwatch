@@ -1,12 +1,13 @@
 # XWatch as a container image: run it in any CI or on any machine without installing Node.
 #
-#   docker run --rm --read-only --network none --user "$(id -u):$(id -g)" -v "$PWD:/repo" ghcr.io/xtarwall/xwatch:0 check
+#   docker run --rm --read-only --tmpfs /tmp --network none --user "$(id -u):$(id -g)" -v "$PWD:/repo" ghcr.io/xtarwall/xwatch:0 check
 #
 # Published as ghcr.io/xtarwall/xwatch:<version> and :0 by .github/workflows/release-image.yml (with a build
 # provenance attestation). Runs as a non-root user, works with a read-only root file system (its only writes go to
 # $XWATCH_HOME under /tmp and to output paths you mount), and needs no network for `check` (offline checks) or `scan`.
 # The run user must own the mounted checkout: XWatch runs git with no global config, so git's "dubious ownership"
-# guard cannot be waved through; pass --user "$(id -u):$(id -g)" as above.
+# guard is not waved through by default; pass --user "$(id -u):$(id -g)" as above, or, where the CI cannot (its clone
+# belongs to another user), set XWATCH_TRUST_REPO_OWNER=1 to trust that one checkout.
 #
 # Base: Node LTS on Debian trixie slim, pinned by digest (trixie's git is >= 2.40, which XWatch needs for --attr-source).
 ARG NODE_IMAGE=node:26-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818
@@ -30,6 +31,9 @@ LABEL org.opencontainers.image.source="https://github.com/xtarwall/xwatch" \
       org.opencontainers.image.vendor="Xtarwall"
 # git is the one system package XWatch needs (scan reads the change with git). The package manager tools that ship in
 # the base image (npm, corepack, yarn) are removed: nothing in the image installs anything at run time.
+# git and ca-certificates are not pinned to a Debian version on purpose: Debian drops superseded versions from its
+# mirrors (a pin would break the build at the next security update), and the base is pinned by digest. What a release
+# ships is fixed by its attested image digest, which is what the ci/ templates pin.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/* \

@@ -6,6 +6,7 @@ on:
     paths:
       - ci/**
       - .github/workflows/ci-templates.yml
+      - .github/ci-templates-requirements.txt
 permissions:
   contents: read
 jobs:
@@ -16,8 +17,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install check-jsonschema (pinned)
-        run: python3 -m pip install --user --disable-pip-version-check "check-jsonschema==0.39.0"
+      - name: Install check-jsonschema (pinned with every dependency, by hash)
+        run: python3 -m pip install --user --disable-pip-version-check --require-hashes --only-binary=:all: -r .github/ci-templates-requirements.txt
       - name: Every YAML template parses
         run: |
           set -euo pipefail
@@ -31,7 +32,6 @@ jobs:
       - name: Validate against each CI's schema (vendored, offline)
         run: |
           set -euo pipefail
-          check-jsonschema --help | sed -n '/builtin-schema/,/^  --/p' | head -40
           check-jsonschema --builtin-schema vendor.gitlab-ci ci/gitlab/.gitlab-ci.yml
           check-jsonschema --builtin-schema vendor.bitbucket-pipelines ci/bitbucket/bitbucket-pipelines.yml
           check-jsonschema --regex-variant nonunicode --builtin-schema vendor.azure-pipelines ci/azure-pipelines/azure-pipelines.yml
