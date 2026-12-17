@@ -34,6 +34,8 @@ export function condIn(src: CsSource, a: number, b: number): boolean {
 interface StrCtx { kind: "str"; verbatim: boolean; raw: number; dollars: number }
 interface HoleCtx { kind: "hole"; depth: number }
 
+const MAX_IF_GROUPS = 256;
+
 export function prepareCs(text: string): CsSource {
   const n = text.length;
   const code = text.split("");
@@ -42,6 +44,7 @@ export function prepareCs(text: string): CsSource {
   const cond: [number, number][] = [];
   const broken: number[] = [];
   const ifStack: number[] = [];
+  let ifs = 0;
   const lineStarts = [0];
   for (let k = 0; k < n; k++) if (text[k] === "\n") lineStarts.push(k + 1);
   const blank = (a: number, b: number, both: boolean) => {
@@ -76,7 +79,7 @@ export function prepareCs(text: string): CsSource {
     const e = lineEnd(k);
     const kw = keyword(k);
     blank(k, e, true);
-    if (kw === "if") { ifStack.push(k); return e; }
+    if (kw === "if") { ifs++; ifStack.push(k); return e; }
     if (kw === "endif") { const s = ifStack.pop(); if (s !== undefined) cond.push([s, e]); return e; }
     if (kw !== "elif" && kw !== "else") return e; // region, endregion, pragma, nullable, define, line, …
     // skip the inactive branch(es) up to this group's #endif
@@ -89,7 +92,7 @@ export function prepareCs(text: string): CsSource {
       const w = text[fs] === "#" ? keyword(fs) : "";
       if (w === "if") depth++;
       else if (w === "endif") { if (depth === 0) { blank(ls, le, true); const s = ifStack.pop(); if (s !== undefined) cond.push([s, le]); if (routeLike) broken.push(k); return le; } depth--; }
-      if (!routeLike && /\bMap\w{0,20}\s*\(|\[\s*Http\w{0,10}|\b(?:Authorize|AllowAnonymous|FallbackPolicy)\b/.test(text.slice(ls, Math.min(le, ls + 2000)))) routeLike = true;
+      if (!routeLike && /\bMap\w{0,20}\s*\(|\[\s*Http\w{0,10}|Authoriz|AllowAnonymous|FallbackPolicy/.test(text.slice(ls, Math.min(le, ls + 2000)))) routeLike = true;
       blank(ls, le, true);
       q = le;
     }
@@ -155,6 +158,8 @@ export function prepareCs(text: string): CsSource {
     i = end;
   }
   for (const s of ifStack) { cond.push([s, n]); broken.push(s); }
+  // past MAX_IF_GROUPS the whole file is conditional (one range, one entry): condIn stays bounded per call
+  if (ifs > MAX_IF_GROUPS || cond.length > MAX_IF_GROUPS) { const first = broken.length ? broken[0] : 0; cond.length = 0; cond.push([0, n]); broken.length = 0; broken.push(first); }
   return { code: code.join(""), masked: masked.join(""), literals, lineStarts, cond, broken };
 }
 

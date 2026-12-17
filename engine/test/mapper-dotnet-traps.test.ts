@@ -143,6 +143,26 @@ public class ItemsController : ControllerBase {
 }` }]);
   assert.equal(guardOf(hidden, "DELETE", "/api/items/:id"), "unknown");
   assert.equal(guardOf(hidden, "PUT", "/api/items/:id"), "unknown");
+  // a dropped #else branch between members (or before a class / a method-group handler) may hold the opt-out or the guard
+  const els = map([{ path: "C.cs", text: `[Authorize]
+[Route("api/items")]
+public class ItemsController : ControllerBase {
+#if DEBUG
+#else
+  [AllowAnonymous]
+#endif
+  [HttpDelete("{id}")] public IActionResult Del(int id) { _db.Items.Remove(_db.Items.Find(id)); return Ok(); }
+}` }, { path: "D.cs", text: `#if DEBUG
+#else
+[Authorize]
+#endif
+[Route("api/d")]
+public class DController : ControllerBase { [HttpDelete("{id}")] public IActionResult Del(int id) { _db.Items.Remove(_db.Items.Find(id)); return Ok(); } }` },
+  { path: "Program.cs", text: APP + `app.MapDelete("/h/{id}", H.Del);` },
+  { path: "H.cs", text: `static class H {\n#if DEBUG\n#else\n  [Authorize]\n#endif\n  public static IResult Del(int id, Db db) { db.Items.Remove(db.Items.Find(id)); return Results.Ok(); }\n}` }]);
+  assert.equal(guardOf(els, "DELETE", "/api/items/:id"), "unknown");
+  assert.equal(guardOf(els, "DELETE", "/api/d/:id"), "unknown");
+  assert.equal(guardOf(els, "DELETE", "/h/:id"), "unknown");
   const hole = map([{ path: "Program.cs", text: APP + `var s = $"{x /* " */}";\napp.MapDelete("/real/{id}", ${DEL});\napp.MapGet("/real2", () => 1);` }]);
   assert.deepEqual(routes(hole), ["DELETE /real/:id none", "GET /real2 none"]);
   // a literal never closed / an unmatched class brace / a route only in an #else branch: a file-level entry
@@ -152,6 +172,20 @@ public class ItemsController : ControllerBase {
     { path: "D.cs", text: APP + `#if DEBUG\napp.MapGet("/dbg", () => 1);\n#else\napp.MapDelete("/prod/{id}", ${DEL});\n#endif\n` }]);
   assert.deepEqual(why(broken), ["A.cs:unparsed_export", "B.cs:unparsed_export", "D.cs:unparsed_export"]);
   assert.equal(guardOf(broken, "GET", "/dbg"), "none");
+});
+
+test("XW-NET rule 10: preprocessor groups, broken-file offsets and fallback policies stay linear", { timeout: 30_000 }, () => {
+  const cases: [string, string][] = [
+    ["100k unclosed #if", "#if A\n".repeat(100_000) + APP + `app.MapGet("/x", () => 1);\n`],
+    ["20k #if groups + 5k routes", "#if A\n#endif\n".repeat(20_000) + APP + `app.MapGet("/r/{id}", (int id) => id);\n`.repeat(5_000)],
+    ["20k unresolved fallback policies", APP + "o.FallbackPolicy = p;\n".repeat(20_000) + `app.MapGet("/x", () => 1);\n`],
+  ];
+  for (const [name, text] of cases) {
+    const t0 = Date.now();
+    const r = map([{ path: "Program.cs", text }]);
+    assert.equal(r.stats.summarised + r.stats.notUnderstood, r.stats.candidates, name);
+    assert.ok(Date.now() - t0 < 2000, `${name}: ${Date.now() - t0} ms`);
+  }
 });
 
 /* ---- items 6, 7, 8 (MEDIUM): POCO controllers, partial classes, qualified method groups ---- */

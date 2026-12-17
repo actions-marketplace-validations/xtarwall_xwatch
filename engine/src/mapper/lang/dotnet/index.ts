@@ -105,7 +105,9 @@ const scopeSpan = (f: CsFile, s: number): [number, number] => (s < 0 ? [0, f.src
 
 /** Where a declaration starts (its attributes, modifiers and return type), walking back from its name to the end of
  *  the previous member or statement: multi-line attribute lists are kept whatever the line layout. */
-function declStart(f: CsFile, at: number): number {
+function declStart(f: CsFile, at: number): number { return declGap(f, at)[1]; }
+/** [end of the previous member, first character of this declaration]. */
+function declGap(f: CsFile, at: number): [number, number] {
   const m = f.src.masked;
   let k = at;
   for (let n = 0; k > 0 && n < 4000; n++) {
@@ -114,7 +116,7 @@ function declStart(f: CsFile, at: number): number {
     if (c === ";" || c === "{" || c === "}") break;
     k--;
   }
-  return skipWs(m, k);
+  return [k, skipWs(m, k)];
 }
 
 /** Every `partial` part of a class with the same name in the same namespace, merged (attributes, base, modifiers). */
@@ -198,7 +200,9 @@ class Repo {
         const open = c.index! + c[0].length - 1;
         if (f.pair[open] < 0) continue; // the file reports an unmatched "{" as coverage (mapDotnet)
         const pre = attrsBefore(f, c.index!);
-        const attrs = pre.spans.reduce((w, [a, b]) => addWrap(w, text(f, a, b)), EMPTY);
+        const attrs0 = pre.spans.reduce((w, [a, b]) => addWrap(w, text(f, a, b)), EMPTY);
+        // an #if group anywhere between the previous member and the name (a dropped #else may hold [Authorize])
+        const attrs = { ...attrs0, cond: !!attrs0.cond || condIn(f.src, skipWsBack(f.src.masked, pre.start), c.index!) };
         const base = c[4] ? (/^\s*([\w.]+)/.exec(c[4])?.[1].split(".").pop() ?? null) : null;
         const info: ClassInfo = { file: f, name: c[2], base, attrs, abstract: /\babstract\b/.test(pre.mods), partial: /\bpartial\b/.test(pre.mods),
           mods: pre.mods, open, close: f.pair[open], nameAt: c.index! };
@@ -266,7 +270,8 @@ class Repo {
         else if (m.startsWith("=>", after)) { const s = statementEnd(f, after + 2); if (s > 0) end = s + 1; }
         if (end < 0) continue;
         // the declaration: its attributes, modifiers and return type, read back from the name (not by line layout)
-        hits.push(handlerText(f, declStart(f, x.at), end));
+        const [gap, ds] = declGap(f, x.at);
+        hits.push({ ...handlerText(f, ds, end), cond: condIn(f.src, gap, x.at) });
         if (hits.length > 1) return null;
       }
     }
@@ -492,7 +497,9 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
   if (!detected) return { detected, found: [], uncovered: [], app: null, depTags, rateLimitAnywhere: false };
   // projects: each .cs file belongs to the nearest *.csproj above it; test projects are never read for routes
   const projects = files.filter((f) => /(^|\/)[^/]+\.csproj$/.test(f.path)).map((f) => ({ dir: dirOf(f.path),
-    test: /Microsoft\.NET\.Test\.Sdk|<IsTestProject>\s*true\s*</i.test(f.text) || /<Project\b[^>]{0,400}\bSdk\s*=\s*"MSTest\.Sdk/i.test(f.text) }));
+    // a web project is never a test project (a stray test-SDK reference must not hide its routes)
+    test: !/\bSdk\s*=\s*"Microsoft\.NET\.Sdk\.Web"/i.test(f.text)
+      && (/Microsoft\.NET\.Test\.Sdk|<IsTestProject>\s*true\s*</i.test(f.text) || /<Project\b[^>]{0,400}\bSdk\s*=\s*"MSTest\.Sdk/i.test(f.text)) }));
   const projectOf = (p: string) => {
     let best: { dir: string; test: boolean } | null = null;
     for (const d of projects) if ((d.dir === "" || p.startsWith(d.dir + "/")) && (!best || d.dir.length > best.dir.length)) best = d;
@@ -508,10 +515,10 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
   const cover = (file: string, line: number, reason: CoverageReason, method?: string) => uncovered.push(method ? { file, line, reason, method } : { file, line, reason });
   // a file the reader could not follow to its end: one file-level entry, never a silent loss
   for (const f of cs) {
-    const at = [...f.src.broken];
-    const brace = f.src.masked.indexOf("{") < 0 ? -1 : (() => { for (let k = 0; k < f.pair.length; k++) if (f.src.masked[k] === "{" && f.pair[k] < 0) return k; return -1; })();
-    if (brace >= 0) at.push(brace);
-    if (at.length) cover(f.path, lineAt(f.src, Math.min(...at)), "unparsed_export");
+    let first = -1;
+    for (const b of f.src.broken) if (first < 0 || b < first) first = b;
+    for (let k = 0; k < f.pair.length; k++) if (f.src.masked[k] === "{" && f.pair[k] < 0) { if (first < 0 || k < first) first = k; break; }
+    if (first >= 0) cover(f.path, lineAt(f.src, first), "unparsed_export");
   }
 
   const validated = new Set<string>();
@@ -550,7 +557,8 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
   const note = (map: Map<string, Strength>, proj: string, k: Strength) => { if (k !== "off") map.set(proj, map.get(proj) === "weak" || k === "weak" ? "weak" : "guard"); };
   for (const f of cs) {
     const m = f.src.masked;
-    for (const x of m.matchAll(/\bFallbackPolicy\s*=(?![=>])|\bSetFallbackPolicy\s*\(/g)) note(fallback, f.project, policyStrength(f, x.index! + x[0].length));
+    let budget = 32; // each policy may rescan its file once to follow a variable: bounded per file (past it, weak)
+    for (const x of m.matchAll(/\bFallbackPolicy\s*=(?![=>])|\bSetFallbackPolicy\s*\(/g)) note(fallback, f.project, --budget < 0 ? "weak" : policyStrength(f, x.index! + x[0].length));
     for (const x of m.matchAll(/\bMapControllers\s*\(\s*\)\s*\.\s*RequireAuthorization\s*\(|\bFilters\s*\.\s*Add\s*\(\s*new\s+AuthorizeFilter\s*\(|\bFilters\s*\.\s*Add\s*<\s*AuthorizeFilter\s*>/g)) {
       const o = x.index! + x[0].length - 1;
       const args = m[o] === "(" && f.pair[o] > o ? m.slice(o, f.pair[o] + 1) : "";
@@ -691,7 +699,8 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
         if (!/\bpublic\b/.test(declText) || /\bstatic\b/.test(declText)) continue;
         const attrs = parseAttrs(f, spans);
         if (attrs.some((a) => a.name === "NonAction")) continue;
-        const handler = handlerText(f, spans.length ? spans[0][0] : skipWs(m, memberStart), end);
+        // cond over the whole gap before the name: a dropped #else between members may hold [AllowAnonymous] / [Authorize]
+        const handler = { ...handlerText(f, spans.length ? spans[0][0] : skipWs(m, memberStart), end), cond: condIn(f.src, memberStart, po) };
         const action = nm[1].replace(/Async$/, "");
         const nameLine = lineAt(f.src, memberStart + m.slice(memberStart, po).lastIndexOf(nm[1]));
         const actionRoutes = attrs.filter((a) => a.name === "Route").map((a) => { const p = positional(f, a.args); return p.length ? argLiteral(f, p[0]) : null; });
