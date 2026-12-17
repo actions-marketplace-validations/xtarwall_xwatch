@@ -19,7 +19,8 @@ import { findNextApp, findNextPages, findServerActions } from "./next.ts";
 import { findNode } from "./node.ts";
 import { buildsSqlFromInput, handlerFacts, shapeOf, RATE_ANYWHERE, SESSION_GUARD } from "./facts.ts";
 import { mapPython } from "./lang/python/index.ts";
-import { CODE_EXT, PY_ONLY } from "./files.ts";
+import { mapJvm } from "./lang/jvm/index.ts";
+import { CODE_EXT, PY_ONLY, JVM_ONLY } from "./files.ts";
 import type { RepoSignals } from "./facts.ts";
 import type { CoverageEntry, FoundRoute, HandleEntry } from "./types.ts";
 import type { AppSummary, RouteFacts } from "./summary-v1.ts";
@@ -53,7 +54,7 @@ function skippedToCoverage(s: SkippedFile): CoverageEntry {
 export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): MapResult {
   // the JS finders see only JS / TS and their manifests; a language pack reads its own files (a Next.js or Express app
   // next to a Python backend keeps exactly the facts it had alone)
-  const files = allFiles.filter((f) => !PY_ONLY.test(f.path));
+  const files = allFiles.filter((f) => !PY_ONLY.test(f.path) && !JVM_ONLY.test(f.path));
   const cacheMap = new Map<string, Source>();
   const cache = (f: RepoFile) => {
     let s = cacheMap.get(f.path);
@@ -64,20 +65,23 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
   const lay = layout(files, pkg);
   const jsApp = detectApp(files, pkg, lay);
   const py = mapPython(allFiles);
-  // a JS framework wins the app facts; a Python-only app takes the Python pack's (framework "unknown" on schema v1)
-  const app = jsApp.framework === "unknown" && py.app ? {
-    ...py.app,
-    authProvider: py.app.authProvider !== "unknown" ? py.app.authProvider : jsApp.authProvider,
-    auth: py.app.authProvider !== "unknown" ? py.app.auth : jsApp.auth,
-    dataStore: py.app.dataStore !== "unknown" ? py.app.dataStore : jsApp.dataStore,
-    deployHint: py.app.deployHint !== "unknown" ? py.app.deployHint : jsApp.deployHint,
+  const jvm = mapJvm(allFiles);
+  // a JS framework wins the app facts; then a Python app's, then a JVM app's (framework "unknown" on schema v1)
+  const pack = py.app ?? jvm.app;
+  const app = jsApp.framework === "unknown" && pack ? {
+    ...pack,
+    authProvider: pack.authProvider !== "unknown" ? pack.authProvider : jsApp.authProvider,
+    auth: pack.authProvider !== "unknown" ? pack.auth : jsApp.auth,
+    dataStore: pack.dataStore !== "unknown" ? pack.dataStore : jsApp.dataStore,
+    deployHint: pack.deployHint !== "unknown" ? pack.deployHint : jsApp.deployHint,
   } : jsApp;
-  const deps = [...new Set([...detectDeps(pkg), ...(DEPS as readonly string[]).filter((d) => py.depTags.includes(d)) as Dep[]])]
+  const deps = [...new Set([...detectDeps(pkg), ...(DEPS as readonly string[]).filter((d) => py.depTags.includes(d) || jvm.depTags.includes(d)) as Dep[]])]
     .sort((a, b) => DEPS.indexOf(a) - DEPS.indexOf(b)).slice(0, LIMITS.maxDeps);
 
   const found: FoundRoute[] = [];
   // a skipped .py file is a coverage gap only when a Python app was found (a JS repo's stray script is not a route)
-  const uncovered: CoverageEntry[] = skipped.filter((s) => CODE_EXT.test(s.path) && (!s.path.endsWith(".py") || py.detected)).map(skippedToCoverage);
+  const uncovered: CoverageEntry[] = skipped.filter((s) => CODE_EXT.test(s.path) && (!s.path.endsWith(".py") || py.detected)
+    && (!/\.(java|kt|kts)$/.test(s.path) || jvm.detected)).map(skippedToCoverage);
   let nodeSignals = { globalGuard: false, globalRateLimit: false };
   let nextGuard = false;
   if (lay.nextApp || lay.nextPages) {
@@ -105,6 +109,7 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
   }
 
   found.push(...py.found); uncovered.push(...py.uncovered);
+  found.push(...jvm.found); uncovered.push(...jvm.uncovered);
 
   const rateDep = [...pkg.deps.keys()].some((k) => /^(@upstash\/ratelimit|express-rate-limit|@fastify\/rate-limit|hono-rate-limiter|rate-limiter-flexible|express-slow-down|limiter)$/.test(k));
   const sig: RepoSignals = {
@@ -162,7 +167,7 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     coverage: uncovered,
     stats: { candidates, summarised: out.summary.routes.length, notUnderstood: uncovered.length, filesRead: allFiles.length, filesSkipped: skipped.length },
     allRoutes: rows.map((x) => ({ method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line, facts: { h: "", method: x.r.method, shape: x.shape, ...x.facts } })),
-    rawDeps: [...new Set([...pkg.deps.keys(), ...py.depTags])].sort(),
+    rawDeps: [...new Set([...pkg.deps.keys(), ...py.depTags, ...jvm.depTags])].sort(),
     localChecks: rows.filter((x) => x.r.bodyKnown && !x.r.lang && buildsSqlFromInput(x.r.code, x.r.masked))
       .map((x) => ({ kind: "sql_concat" as const, method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line })),
   };

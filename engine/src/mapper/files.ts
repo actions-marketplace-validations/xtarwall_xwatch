@@ -19,17 +19,25 @@ export const MAX_FILES_READ = 4_000;
 /** the Python pack's own budget: Python sources never push JS / TS files out of MAX_FILES_READ (mixed monorepos keep
  *  exactly the JS facts they had before the pack existed). */
 export const MAX_PY_FILES_READ = 4_000;
+/** the JVM pack's own budget (manifests first), for the same reason. */
+export const MAX_JVM_FILES_READ = 4_000;
 export const MAX_FILE_BYTES = 512 * 1024;
 
-/** source files of the language packs: JavaScript / TypeScript, and Python (engine/src/mapper/lang/python). */
-export const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|py)$/;
-const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg)$|(^|\/)requirements\/[^/]+\.txt$/;
+/** source files of the language packs: JavaScript / TypeScript, Python (engine/src/mapper/lang/python) and Java / Kotlin
+ *  (engine/src/mapper/lang/jvm). */
+export const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|py|java|kt|kts)$/;
+const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$/;
 /** denied at any depth: dependencies, virtual environments, tool caches and database migrations. */
 const DENY_ANY = /(^|\/)(node_modules|\.next|\.git|\.turbo|\.output|\.wrangler|\.vercel|\.venv|venv|__pycache__|site-packages|\.tox|\.nox|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.eggs|[^/]+\.egg-info)(\/|$)|(^|\/)migrations\/[^/]+\.py$/;
 /** denied only at the repo top or a package root, so `app/api/test/route.ts` is still read. */
 const DENY_TOP = /^(?:(?:packages|apps)\/[^/]+\/)?(dist|build|out|coverage|vendor|test|tests|e2e|cypress|playwright)\//;
 /** Python sources and manifests: read by the Python pack only (engine/src/mapper/lang/python). */
 export const PY_ONLY = /\.py$|(^|\/)(pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg)$|(^|\/)requirements\/[^/]+\.txt$/;
+/** Java / Kotlin sources and their build manifests: read by the JVM pack only (engine/src/mapper/lang/jvm). */
+export const JVM_ONLY = /\.(java|kt|kts)$|(^|\/)(pom\.xml|(build|settings)\.gradle(\.kts)?)$|(^|\/)gradle\/[^/]+\.versions\.toml$/;
+/** JVM build output, tool caches and test sources, denied at any depth for JVM files only (a JS `build/` folder inside
+ *  `src/` keeps the old rules). */
+const JVM_DENY = /(^|\/)(target|build|out|bin|\.gradle|\.idea|\.kotlin|generated)\/|(^|\/)src\/(test|testFixtures|integrationTest|it|androidTest)\/|(Test|Tests|IT|Spec)\.(java|kt)$/;
 const TEST_FILE = /(^|\/)(__tests__|__mocks__)\/|\.(test|spec|stories)\.[a-z]+$|\.d\.ts$|(^|\/)(test_[^/]*|[^/]*_test|conftest|tests)\.py$|(^|\/)tests\/[^/]+\.py$/;
 
 export interface RepoFile {
@@ -61,7 +69,7 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
     .filter((p) => p.length <= MAX_PATH_LEN && !/[\u0000-\u001f\u007f]/.test(p))
     .filter((p) => within(repo.root, join(repo.top, p)))
     .map((p) => p.slice(rootRel.length))
-    .filter((p) => !DENY_ANY.test(p) && !DENY_TOP.test(p) && !TEST_FILE.test(p) && (CODE_EXT.test(p) || META_FILE.test(p)));
+    .filter((p) => !DENY_ANY.test(p) && !DENY_TOP.test(p) && !TEST_FILE.test(p) && !(JVM_ONLY.test(p) && JVM_DENY.test(p)) && (CODE_EXT.test(p) || META_FILE.test(p)));
   const plan = planReads(wanted);
   for (const p of plan.capped) skipped.push({ path: p, reason: "file_cap" });
   for (const p of plan.read) {
@@ -90,13 +98,14 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
  * MAX_FILES_READ (the same set as before the Python pack), then Python manifests and sources under their own cap,
  * manifests first. Pure, so the caps are testable without thousands of files.
  */
-export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY_FILES_READ): { read: string[]; capped: string[] } {
+export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY_FILES_READ, jvmCap = MAX_JVM_FILES_READ): { read: string[]; capped: string[] } {
   const uniq = [...new Set(wanted)];
-  const js = uniq.filter((p) => !PY_ONLY.test(p)).sort();
+  const js = uniq.filter((p) => !PY_ONLY.test(p) && !JVM_ONLY.test(p)).sort();
+  const jvmAll = [...uniq.filter((p) => JVM_ONLY.test(p) && !/\.(java|kt)$/.test(p)).sort(), ...uniq.filter((p) => /\.(java|kt)$/.test(p)).sort()];
   const pyMeta = uniq.filter((p) => PY_ONLY.test(p) && !p.endsWith(".py")).sort();
   const py = uniq.filter((p) => p.endsWith(".py")).sort();
   const pyAll = [...pyMeta, ...py];
-  return { read: [...js.slice(0, cap), ...pyAll.slice(0, pyCap)], capped: [...js.slice(cap), ...pyAll.slice(pyCap)] };
+  return { read: [...js.slice(0, cap), ...pyAll.slice(0, pyCap), ...jvmAll.slice(0, jvmCap)], capped: [...js.slice(cap), ...pyAll.slice(pyCap), ...jvmAll.slice(jvmCap)] };
 }
 
 /** read a resolved, contained path without following a link swapped in after the check; null = over the size cap,
