@@ -35,7 +35,7 @@
 - **Change-aware.** Scans staged, unstaged and untracked changes against `HEAD` or a base branch, not the whole repo every time.
 - **Four honest states.** Every finding is **Confirmed** (a test reproduced it, with proof), **Suspected**, **No issue** or **Not assessed**. Only Confirmed is an alert.
 - **Passive by default.** Nothing is executed against anything until you give consent for one named target and a live scope grant; active tests run only against the short-lived copy you name, never production.
-- **No AI key to start.** The zero-config check and the offline checks use no AI model. The expert path uses your own key: Anthropic, OpenAI, Google Gemini or Groq. With no key set, every model call goes to an offline mock and costs nothing; a paid call needs a run budget you set.
+- **No AI key to start.** The zero-config check and the offline checks use no AI model. The expert path uses your own model: Anthropic, OpenAI, Google Gemini or Groq, any OpenAI-compatible endpoint (local Ollama, LM Studio, vLLM or llama.cpp included), Azure OpenAI, Vertex AI or Amazon Bedrock. With no key set, every model call goes to an offline mock and costs nothing; a paid call needs a run budget you set.
 - **Built for the flaws that cost money.** Free credits drained, browser-only quotas, AI endpoints anyone can call on your bill, one tenant reading another's data.
 
 ### The engine behind it, measured
@@ -218,8 +218,33 @@ XWatch calls the model provider you choose, with your key, from your machine. Su
   `XTARWALL_MODEL_CHEAP_PRICE` / `XTARWALL_MODEL_FRONTIER_PRICE` to `"<in $/1M>,<out $/1M>"`; without a price an
   unknown model is refused.
 - A vendor-neutral `DH_MODEL_API_KEY` (or `XTARWALL_MODEL_KEY_FILE`) is used only when every tier names the same
-  vendor, so a key is never sent to another vendor's host. There is no base-URL variable: hosts are fixed.
+  vendor, so a key is never sent to another vendor's host. These four providers keep fixed hosts.
 - With no key set, every model call goes to an offline mock and costs nothing.
+
+### Any other model provider
+
+Name the provider in `XTARWALL_MODEL_CHEAP` (and optionally `XTARWALL_MODEL_FRONTIER`; left unset, it runs the same
+model). These providers are never picked on their own, have no built-in price and never use another provider's key or
+the vendor-neutral key.
+
+| Provider | Model id | Endpoint and key |
+|---|---|---|
+| Any OpenAI-compatible server (OpenRouter, Together, Fireworks, DeepSeek, Mistral, xAI, LM Studio, vLLM, llama.cpp) | `openai-compatible:<model>` | `XWATCH_MODEL_BASE_URL` (e.g. `https://openrouter.ai/api/v1`, `http://127.0.0.1:1234/v1`); key `XWATCH_MODEL_API_KEY_FILE` or `XWATCH_MODEL_API_KEY`, or none for a local server |
+| Ollama | `ollama:<model>` (e.g. `ollama:llama3.1:8b`) | `XWATCH_OLLAMA_BASE_URL`, default `http://127.0.0.1:11434/v1`; no key |
+| Azure OpenAI / Azure AI Foundry (Azure OpenAI deployments) | `azure-openai:<deployment>` | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION` (default `2024-10-21`); `AZURE_OPENAI_API_KEY(_FILE)`, or an Entra ID token in `AZURE_OPENAI_AD_TOKEN(_FILE)` |
+| Google Vertex AI (Gemini) | `vertex:<model>` | `XWATCH_VERTEX_PROJECT` or `GOOGLE_CLOUD_PROJECT`, `XWATCH_VERTEX_LOCATION` (default `global`); an access token in `XWATCH_VERTEX_ACCESS_TOKEN_FILE` (read again before every call; e.g. `gcloud auth print-access-token > file`) or `XWATCH_VERTEX_ACCESS_TOKEN` |
+| Amazon Bedrock (Converse API) | `bedrock:<model id>` (e.g. `bedrock:amazon.nova-micro-v1:0`) | `AWS_REGION`; `AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`), or the `AWS_PROFILE` section of `~/.aws/credentials` (signed with SigV4; `credential_process` and SSO are never run) |
+
+- **Price:** set `XTARWALL_MODEL_CHEAP_PRICE` (and `_FRONTIER_PRICE` if the tiers differ) to your provider's
+  `"<in $/1M>,<out $/1M>"`. XWatch never guesses a price; without one the tier is refused. For a free model on this
+  machine (a loopback URL) you may declare `"0,0"`, and then also set `DH_RUN_BUDGET_CENTS=0`. A remote endpoint can
+  never be declared free.
+- **Endpoints:** https only; plain http only to `127.0.0.1`, `localhost` or `[::1]`. No user name, password, query or
+  fragment in the URL. Redirects are never followed.
+- **Key files** must be absolute paths that only you can read (`chmod 600`; not checked on Windows).
+- **What is tested:** each of these adapters is tested against a local fake server (request shape, auth header, no key
+  in errors, timeout, oversized reply, redirect refusal), and the Bedrock signing against AWS's published SigV4 test
+  vectors. They have not been run against the real services; a real-endpoint check needs your account.
 
 `xtarwall_status` shows which vendor and models are in use and which key variables are set, never their values.
 
