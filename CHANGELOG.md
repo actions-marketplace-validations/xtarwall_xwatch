@@ -23,6 +23,16 @@
   `shell_exec($c)` after it is now a certain finding instead of a possible one.
 - Mapper (JVM): the pom.xml dependency reader is one linear scan (a 512 KB `<dependency>` flood took about 200 ms
   locally and up to 1 s on CI runners; now about 3 ms), with the same results.
+- Mapper (PHP): a request superglobal read inside a string is now seen by every check, not only the direct one: SQL
+  text fed piece by piece (`$sql .= " AND id = $_GET[id]"`, then `DB::select($sql)`), a same-file helper called with no
+  arguments that reads `$_GET` inside a string or backtick command, and a file path (`"/srv/files/$_GET[f]"` is now a
+  certain path finding, not a possible one). SQL text fed with `"${h}"` counts as fed with `$h`.
+- Mapper (PHP): after an interpolation that cannot be read with certainty (one holding a comment), later
+  interpolations in the same string are still read (`"{$this->f(/* c */ 'x')} {$this->q()}"` with `q()` reading the
+  request was silent).
+- Mapper: a compound write may break the line after its operator (`$c .=\n $h;`, `c +=\n req.query.h`), and its
+  right-hand side is read to the end of the statement, continued lines included (`$c .= '-c 1 ' .\n $h;`); SQL text
+  fed with `.=` / `+=` across such a line break is read the same way.
 
 ## 0.2.7 (24 December 2026)
 

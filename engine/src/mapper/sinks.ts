@@ -224,6 +224,12 @@ const PHP_BRACE_VAR = /\$\{\s*([A-Za-z_]\w*)\s*(?=[\[}])/g;
 /** 0.2.8 item 10: a request superglobal read inside interpolated text (`"$_GET[h]"`, `"{$_GET['h']}"`,
  *  `"${_GET['h']}"`, a backtick body): the masked text blanks a literal's body, so the raw text is read for it. */
 const PHP_STR_SOURCE = /\$_(?:GET|POST|REQUEST|COOKIE)\b|\$\{\s*_(?:GET|POST|REQUEST|COOKIE)\s*[\[}]/;
+/** Does this text read the request itself? (a request read outside strings, or a PHP superglobal read inside
+ *  interpolated text). 0.2.8 item 13: the one test every sibling path uses (carries, the SQL walk, the helper follower,
+ *  the path check), so a read one path sees is never missed by another. */
+function readsRequest(code: string, masked: string, R: Rules, lang: SinkLang): boolean {
+  return R.source.test(masked) || (lang === "php" && PHP_STR_SOURCE.test(code));
+}
 const KT_TEMPLATE = /\$([A-Za-z_]\w*)/g;
 
 /** The tainted names an expression uses: one pass over its identifiers (masked: outside strings) and its
@@ -244,20 +250,51 @@ function usedTaint(code: string, masked: string, taint: ReadonlySet<string>, lan
 
 /** Does this expression carry request input? (a request read, or a tainted name). */
 function carries(code: string, masked: string, taint: ReadonlySet<string>, R: Rules, lang: SinkLang): boolean {
-  return R.source.test(masked) || (lang === "php" && PHP_STR_SOURCE.test(code)) || usedTaint(code, masked, taint, lang).length > 0;
+  return readsRequest(code, masked, R, lang) || usedTaint(code, masked, taint, lang).length > 0;
 }
 
 /** 0.2.8 item 11: a compound write (`$c .= $h`, `c += h`, `$c ??= $h`, `c |= h`) carries its right-hand side into the
  *  name it writes. Only for taint (the name keeps what it held, so these are never "set" events: argv reading, file-name
  *  cleaning and the SQL walk keep their own lists). Numeric-only operators (`-=`, `*=`, `/=`, `%=`, `<<=`) are left out. */
-const COMPOUND = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\.|\+|\?\?|\|\||&&|\||&|\^)=(?![=>])[ \t]*([^;\n]+)/g;
+/** 0.2.8 item 15: a line break may follow the operator (`$c .=\n $h`), and the right-hand side is read to the end of
+ *  its statement (stmtEnd), continued lines included (`$c .= 'x' .\n $h`). */
+const COMPOUND = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\.|\+|\?\?|\|\||&&|\||&|\^)=(?![=>])\s*/g;
 function compoundWrites(code: string, masked: string): { lhs: string; code: string; masked: string }[] {
   const out: { lhs: string; code: string; masked: string }[] = [];
-  for (const m of masked.matchAll(COMPOUND)) {
-    const at = m.index! + m[0].length - m[2].length;
-    out.push({ lhs: m[1], code: code.slice(at, at + m[2].length), masked: m[2] });
+  COMPOUND.lastIndex = 0;
+  for (let m: RegExpExecArray | null; (m = COMPOUND.exec(masked)); ) {
+    const at = m.index + m[0].length, end = stmtEnd(masked, at);
+    if (end > at) out.push({ lhs: m[1], code: code.slice(at, end), masked: masked.slice(at, end) });
+    // the next write is looked for after this right-hand side, so each character is read once (linear)
+    COMPOUND.lastIndex = Math.max(end, at);
   }
   return out;
+}
+
+/** Exclusive end of the expression statement starting at `from` (masked text: strings are blanked): a `;`, a closer that
+ *  was never opened, or a line break that does not continue the expression (the continuation test of the SQL walk's
+ *  span: a trailing `+ . | \ , ( &`, a leading `+ . | ?`). Line breaks inside brackets never end it. Bounded by
+ *  MULTI_CHARS / MULTI_LINES. */
+function stmtEnd(masked: string, from: number): number {
+  // no cap before the first line break (the old one-line rule read the whole line); MULTI_CHARS more after it. Found in
+  // the same pass (no look-ahead search), so a flood of one-line writes stays linear.
+  let lim = masked.length, capped = false, depth = 0, lines = 0;
+  for (let i = from; i < lim; i++) {
+    const ch = masked[i];
+    if (ch === "\n" && !capped) { capped = true; lim = Math.min(masked.length, i + MULTI_CHARS); }
+    if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") { if (depth === 0) return i; depth--; }
+    else if (ch === ";" && depth === 0) return i;
+    else if (ch === "\n" && depth === 0) {
+      let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
+      let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
+      const prev = b >= from ? masked[b] : "", next = f < lim ? masked[f] : "";
+      if (!(/[+.|\\,(&]/.test(prev) || (/[+.|?]/.test(next) && !(next === "." && masked[f + 1] === ".")))) return i;
+      if (++lines > MULTI_LINES) return i;
+      i = f - 1;
+    }
+  }
+  return lim;
 }
 
 /** One assignment `lhs = rhs` of the handler, read once (offsets into the handler text). */
@@ -525,7 +562,7 @@ class HandlerCtx {
     if (!this.carries(a)) return null;
     this.readyPath();
     const stripped = stripClean(a);
-    const direct = this.R.source.test(stripped.masked);
+    const direct = readsRequest(stripped.code, stripped.masked, this.R, this.lang);
     const used = usedTaint(stripped.code, stripped.masked, this.taint, this.lang).filter((v) => { const s = this.lastAssign(v, at); return !(s && this.cleanAssign.has(s)); });
     const guardAt = this.pathHintAt >= 0 ? this.pathHintAt : this.firstClean;
     if (!direct && used.length === 0) return { kind: "path_traversal", weak: true, ...(guardAt >= 0 ? { guardAt } : {}) };
@@ -570,8 +607,8 @@ function shellForm(c: Call): Call["args"] | null {
 /** A text join: +, %, .format, Sprintf, String.format, format!, .concat, PHP's `.` (read over masked text). */
 const JOIN_OP = /\+|\.format\s*\(|\bSprintf\s*\(|\bString\.format\s*\(|\bformat!\s*\(|\.concat\s*\(|(?<![%\w])%\s*[(\w]/;
 const PHP_DOT = /['")\]\w]\s*\.(?![.=])\s*[$'"(\w]/;
-/** `q += x`, PHP `$q .= x`, Ruby `q << x`. */
-const AUG = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\+=|\.=|<<(?![=<]))[ \t]*/g;
+/** `q += x`, PHP `$q .= x`, Ruby `q << x`; a line break may follow the operator (0.2.8 item 15). */
+const AUG = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\+=|\.=|<<(?![=<]))\s*/g;
 /** a builder fed piece by piece: sb.append(..) (chained too), b.WriteString(..), s.push_str(..), parts.append(..),
  *  sb.Append / AppendFormat / AppendLine, fmt.Fprintf(&b, ..). */
 const BUILD = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\.|->)[ \t]*(?:append|Append|AppendFormat|AppendLine|WriteString|push_str|push|concat|insert|Insert|extend|add)\s*\(|\bfmt\.Fprintf\s*\(\s*&?([A-Za-z_]\w*)\s*,/g;
@@ -642,7 +679,11 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
     const out = new Set<string>();
     for (const m of p.masked.matchAll(TOKEN)) out.add(m[0]);
     for (const m of p.code.matchAll(INTERP)) out.add(m[1]);
-    if (lang === "php") for (const m of p.code.matchAll(PHP_VAR)) out.add(m[0]);
+    if (lang === "php") {
+      for (const m of p.code.matchAll(PHP_VAR)) out.add(m[0]);
+      // `"${h}"` / `"${h['x']}"` is `$h`, as usedTaint reads it (0.2.8 item 13)
+      for (const m of p.code.matchAll(PHP_BRACE_VAR)) out.add("$" + m[1]);
+    }
     if (lang === "jvm") for (const m of p.code.matchAll(KT_TEMPLATE)) out.add(m[1]);
     return [...out];
   };
@@ -653,7 +694,7 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
   const add = (at: number, name: string, kind: Ev["kind"], s: number) => {
     const e = span(s), text = piece(s, e);
     st.budget -= e - s;
-    evs.push({ at, name, kind, cut, sql: SQL_TEXT.test(text.code), src: R.source.test(text.masked), join: joinOp(text), names: namesIn(text) });
+    evs.push({ at, name, kind, cut, sql: SQL_TEXT.test(text.code), src: readsRequest(text.code, text.masked, R, lang), join: joinOp(text), names: namesIn(text) });
   };
   for (const a of ctx.assigns) {
     const names = a.lhs.split(",").map((t) => t.trim()).filter((n) => IDENT.test(n) || /^\$\w+$/.test(n));
@@ -697,7 +738,7 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
     }
     if (lt.size + hold.size + fed.size + joined.size + unsure.size === before) break;
   }
-  const carriesLt = (q: { code: string; masked: string }) => R.source.test(q.masked) || usedTaint(q.code, q.masked, lt, lang).length > 0;
+  const carriesLt = (q: { code: string; masked: string }) => carries(q.code, q.masked, lt, R, lang);
   return {
     get partial() { return st.partial; },
     get unsure() { return st.unsure; },
@@ -761,7 +802,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
       s = e < 0 ? -1 : masked.indexOf("`", e + 1);
     }
   }
-  if (!R.source.test(masked) && taint.size === 0 && !tplHits.length && !tplUnread && !(lang === "php" && PHP_STR_SOURCE.test(code)) && !phpTicks.some((t) => R.source.test(t.code))) return { res: { hits: [] }, ctx };
+  if (!readsRequest(code, masked, R, lang) && taint.size === 0 && !tplHits.length && !tplUnread && !phpTicks.some((t) => R.source.test(t.code))) return { res: { hits: [] }, ctx };
   const out = new Map<SinkKind, SinkHit>();
   const has = (a: { code: string; masked: string } | undefined) => !!a && ctx.carries(a);
   // a sink call whose argument list never closes cannot be judged: the route is listed as not fully checked
@@ -1204,7 +1245,7 @@ function balanced(m: string): boolean {
 function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
   const re = TPL_OPEN[lang], out: Tpl[] = [];
   if (!re || code.length !== masked.length) return out;
-  let after = 0, known = -1, knownQ = -1;
+  let after = 0, known = -1, knownQ = -1, litEnd = -1;
   for (const m of code.matchAll(re)) {
     const i = m.index!;
     if (i < after || masked[i] !== "x") continue;
@@ -1247,15 +1288,19 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
       if (c === "{") depth++;
       else if (c === "}" && --depth === 0) break;
     }
-    // the unsure text from the opener on to the end of the enclosing literal (its body is blanked in the masked text)
+    // the unsure text from the opener on to the end of the enclosing literal (its body is blanked in the masked text).
+    // 0.2.8 item 14: emitted once per literal (a later unsure opener in it lies inside the text already emitted, so
+    // the walk and the text stay linear), and reading goes on after this interpolation's close, so a later
+    // interpolation in the same literal (`"{$this->f(/* c */ 'x')} {$this->q()}"`) is still read
     const toLiteralEnd = (from: number) => {
-      let e = from;
+      if (i < litEnd) return;
+      let e = Math.max(from, i);
       while (e < code.length && (masked[e] === "x" || masked[e] === "\n")) e++;
-      out.push({ code: code.slice(i, e), masked: code.slice(i, e), unsure: true }); after = e;
+      out.push({ code: code.slice(i, e), masked: code.slice(i, e), unsure: true }); litEnd = e;
     };
+    after = k + 1;
     // never decided from the truncated slice (XW14 fix 2): input written past the read window still lists the route
     if (k >= lim) { toLiteralEnd(lim); continue; }
-    after = k + 1;
     const inner = code.slice(from, k);
     // PHP: lexed before the filters (XW14 fix 3): a comment or `?>` the lexer blanked (inline HTML) would hide text, so
     // the interpolation is not read further and is listed when it carries input (`$this->f /* c */ ($h)`). The walker
@@ -1337,7 +1382,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     const cur = out.get(h.kind);
     if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
   };
-  const reads = (d: HelperDef, hMasked: string) => (d.reads ??= R.source.test(hMasked));
+  const reads = (d: HelperDef, hCode: string, hMasked: string) => (d.reads ??= readsRequest(hCode, hMasked, R, lang));
   const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table) => {
     for (const m of bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL)) {
       if (work < 0) return;
@@ -1495,7 +1540,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         // over `code`, so a call inside a string template counts.
         if ((lang === "jvm" || lang === "dotnet") && body.brace >= 0 && (d.inert ??= !/[\w$>\]?)][ \t]*\(|`/.test(file.code.slice(body.brace + 1, body.end - 1)))) continue;
         const hCode = file.code.slice(body.start, body.end), hMasked = file.masked.slice(body.start, body.end);
-        if (fed.size === 0 && !reads(d, hMasked)) continue;
+        if (fed.size === 0 && !reads(d, hCode, hMasked)) continue;
         const key = `${d.at}:${[...fed].sort().join(",")}`;
         if (memo.has(key)) continue;
         if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) { over = true; continue; }
