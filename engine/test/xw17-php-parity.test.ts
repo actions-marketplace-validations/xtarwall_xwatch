@@ -82,7 +82,8 @@ test("item 14: after an unsure (commented) interpolation, a later interpolation 
   assert.deepEqual(run(`return "a {${D}this->runPing(/* } */ 'example.com')} b {${D}this->q()}";`, false, reads).kinds, CMD);
   // XW21 item b SUPERSEDES the quiet twin here: unsure template text that names a same-file helper lists the route
   // (the helper may read the request itself), even with no visible input: listed, never claimed
-  // (the commented runPing hole is unsure): { const r = run(body, false, safe); assert.deepEqual(r, { kinds: [], skipped: "over_budget" }, JSON.stringify(r)); }
+  // (the commented runPing hole is unsure)
+  { const r = run(body, false, safe); assert.deepEqual(r, { kinds: [], skipped: "over_budget" }, JSON.stringify(r)); }
   // quiet twin: no comment, and the later helper reads nothing
   assert.deepEqual(run(`return "a {${D}this->runPing('example.com')} b {${D}this->q()}";`, false, safe), QUIET);
 });
