@@ -75,8 +75,9 @@ test("2: a method with keyword parameters: a symbol key is a keyword (hit); a ke
   LISTED(kwDef("", "host.to_s") + `def show\n  run_ping("x", "target" => params[:h])\nend\n`, "def show", "ruby");
   LISTED(kwDef("", "host.to_s") + `def show\n  run_ping("x", "#{k}": params[:h])\nend\n`, "def show", "ruby");
   NONE(kwDef("", "host.to_s") + `def show\n  run_ping("x", "target" => "8.8.8.8")\n  y = params[:h]\nend\n`, "def show", "ruby");
-  // with **opts the pair lands there
-  CMD(kwDef(", **o", "o.to_s") + `def show\n  run_ping("x", "t" => params[:h])\nend\n`, "def show", "ruby");
+  // with **opts the pair lands there AND the route is listed (the key could bind a named keyword: fail closed)
+  { const r = run(kwDef(", **o", "o.to_s") + `def show\n  run_ping("x", "t" => params[:h])\nend\n`, "def show", "ruby");
+    assert.ok(r.kinds.includes("cmd_injection") && r.skipped !== undefined, JSON.stringify(r)); }
 });
 
 /* 3. C# comments inside a `$$` hole */
@@ -91,10 +92,10 @@ test("3: a `}}` inside a comment in a $$ hole never hides the call after it (hit
   HIT_OR_LISTED(cs(`$$"""\n            out: {{ /* }} */ RunPing(h) }}\n            """`));
   HIT_OR_LISTED(cs(`$$"""\n            out: {{ // }}\n              RunPing(h) }}\n            """`));
   HIT_OR_LISTED(cs(`$"""\n            out: { /* } */ RunPing(h) }\n            """`));
-  // a comment that closes normally does not stop the read
-  CMD(cs(`$$"""\n            out: {{RunPing(h) /* note */}}\n            """`), MK, "dotnet");
+  // a comment in a hole (even one that closes, or a format specifier like {d:yyyy//MM}) lists the rest: never silent
+  HIT_OR_LISTED(cs(`$$"""\n            out: {{RunPing(h) /* note */}}\n            """`));
+  HIT_OR_LISTED(cs(`$"{DateTime.Now:yyyy//MM} {Svc.RunPing(h)}"`));
 });
-test("3: the same holes with no input stay quiet", () => {
-  NONE(cs(`$$"""\n            out: {{ /* }} */ RunPing("8.8.8.8") }} {{h}}\n            """`), MK, "dotnet");
-  NONE(cs(`$$"""\n            out: {{ // }}\n              RunPing("8.8.8.8") }} {{h}}\n            """`), MK, "dotnet");
+test("3: holes with no comment and no input stay quiet", () => {
+  NONE(cs(`$$"""\n            out: {{ RunPing("8.8.8.8") }} {{h}}\n            """`), MK, "dotnet");
 });

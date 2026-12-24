@@ -1370,12 +1370,9 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
       // XW20 item 3: a C# comment inside a hole is jumped, so a brace in it (`{{ /* }} */ RunPing(h) }}`) never closes
       // the hole; one that does not end within the read window runs k to lim (the rest of the literal is listed)
       if (lang === "dotnet" && c === "/" && (code[k + 1] === "*" || code[k + 1] === "/")) {
-        const block = code[k + 1] === "*";
-        let e = k + 2;
-        while (e < lim && (block ? !(code[e] === "*" && code[e + 1] === "/") : code[e] !== "\n")) e++;
-        if (e >= lim) { k = lim; break; }
-        k = block ? e + 1 : e - 1;
-        continue;
+        // a comment opener in a hole (or a format specifier such as {d:yyyy//MM}) cannot be told apart safely here:
+        // treat the hole as unclosed, so the rest of the literal is listed as unsure (never silent)
+        k = lim; break;
       }
       if (c === "{") depth++;
       else if (c === "}" && --depth === 0) break;
@@ -1645,7 +1642,8 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
               return;
             }
             // XW20 item 2: a key that cannot be told goes to **opts, else it is listed (Ruby raises on it)
-            if (!kw) { if (params.kwrest >= 0) take(params.kwrest); else lost = true; return; }
+            // a key that cannot be told may bind any named keyword: feed **opts AND list the route (fail closed)
+            if (!kw) { if (params.kwrest >= 0) take(params.kwrest); lost = true; return; }
             const k = params.names.findIndex((n) => n.includes(kw));
             if (k >= 0 && k !== params.rest && k !== params.kwrest) { fed.add(kw); if (params.partial[k]) lost = true; }
             else if (params.kwrest >= 0) take(params.kwrest);
