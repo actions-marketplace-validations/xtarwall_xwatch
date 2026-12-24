@@ -60,8 +60,8 @@ const RULES: Record<SinkLang, Rules> = {
   js: {
     source: /\b(req|request|ctx\.request)\.(query|body|params|headers|cookies)\b|\bc\.req\.(query|param|json|header|parseBody|formData)\s*\(|\bsearchParams\.get\s*\(|\b(req|request)\.(json|formData|text)\s*\(|\bctx\.(query|params)\b/,
     paramsAreInput: false,
-    cmdCalls: /(?<![\w$.])(exec|execSync)\s*\(|\b(child_process|cp|childProcess|proc)\.(exec|execSync)\s*\(|(?<![\w$.])(spawn|spawnSync|execFile|execFileSync)\s*\(|\b(child_process|cp|childProcess)\.(spawn|spawnSync|execFile|execFileSync)\s*\(/g,
-    cmd: (c) => (/exec(Sync)?$/.test(c.name) && !/execFile/.test(c.name) ? true : /\bshell\s*:\s*true\b/.test(c.all.masked)),
+    cmdCalls: /(?<![\w$.])(exec|execSync|execAsync|execPromise|execP|execPromisified)\s*\(|\brequire\s*\([^()]{0,120}\)\s*\.\s*(?:exec|execSync)\s*\(|\b(child_process|cp|childProcess|proc)\.(exec|execSync)\s*\(|(?<![\w$.])(spawn|spawnSync|execFile|execFileSync)\s*\(|\b(child_process|cp|childProcess)\.(spawn|spawnSync|execFile|execFileSync)\s*\(/g,
+    cmd: (c) => (JS_EXEC.test(c.name) && !/execFile/.test(c.name) ? true : /\bshell\s*:\s*true\b/.test(c.all.masked)),
     ssrfCalls: /(?<![\w$.])fetch\s*\(|\baxios(?:\.(?:get|post|put|delete|patch|head|request))?\s*\(|(?<![\w$.])got(?:\.(?:get|post|put|stream))?\s*\(|\bhttps?\.(?:get|request)\s*\(|\bneedle\s*\(|\bsuperagent\.(?:get|post)\s*\(|\bundici\.request\s*\(|\bky(?:\.(?:get|post))?\s*\(/g,
     pathCalls: /\b(?:fs\.|fsp\.|fs\.promises\.)?(?:readFile|readFileSync|createReadStream|createWriteStream|writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|rm|rmSync)\s*\(|\bres\.(?:sendFile|download)\s*\(/g,
     sqlCalls: /$^/g, // JavaScript SQL text joining has its own, older check (facts.ts buildsSqlFromInput)
@@ -100,7 +100,7 @@ const RULES: Record<SinkLang, Rules> = {
     source: /\bparams\b|\brequest\.(params|body|headers|query_string)\b/,
     paramsAreInput: false,
     cmdCalls: /(?<![\w.])(?:system|exec|spawn)\s*\(|\bOpen3\.(?:capture2|capture2e|capture3|popen3|popen2)\s*\(|\bIO\.popen\s*\(|(?<![\w.])%x\(/g,
-    cmd: (c) => (c.args.length === 1 && !/^\s*(?:\[|%w)/.test(c.args[0].masked)) || c.name === "%x", // one array argument = argv, no shell
+    cmd: (c) => (c.args.length === 1 && !wholeArray(c.args[0].masked)) || c.name === "%x", // one whole array literal = argv, no shell
     ssrfCalls: /\bNet::HTTP\.(?:get|get_response|post_form)\s*\(|\bURI\.open\s*\(|\bHTTParty\.(?:get|post)\s*\(|\bFaraday\.(?:get|post)\s*\(|\bRestClient\.(?:get|post)\s*\(/g,
     pathCalls: /\bFile\.(?:read|open|write|delete|binread)\s*\(|(?<![\w.])send_file\s*\(|\bIO\.read\s*\(/g,
     sqlCalls: /\.(?:where|find_by_sql|execute|exec_query|select_all|order|joins|group|having)\s*\(/g,
@@ -108,10 +108,10 @@ const RULES: Record<SinkLang, Rules> = {
   jvm: {
     source: /\brequest\.getParameter\s*\(|\brequest\.getHeader\s*\(|\bcall\.(parameters|receive\w*|request\.queryParameters)\b/,
     paramsAreInput: true,
-    cmdCalls: /\bRuntime\.getRuntime\(\)\.exec\s*\(|\bnew\s+ProcessBuilder\s*\(/g,
+    cmdCalls: /\bRuntime\.getRuntime\(\)\.exec\s*\(|(?:\bnew\s+|(?<![\w.$]))ProcessBuilder\s*\(/g,
     cmd: (c) => (/ProcessBuilder/.test(c.name) ? c.args.length >= 3 && SHELL_LIT.test(c.args[0].code) && SHELL_FLAG.test(c.args[1].code) : c.args.length === 1),
-    ssrfCalls: /\bnew\s+URL\s*\(|\bHttpRequest\.newBuilder\s*\(|\bJsoup\.connect\s*\(|\brestTemplate\.(?:getForObject|getForEntity|exchange|postForObject|postForEntity)\s*\(|\.uri\s*\(/g,
-    pathCalls: /\bnew\s+File(?:InputStream|OutputStream|Reader)?\s*\(|\bFiles\.(?:readAllBytes|readString|readAllLines|newInputStream|write|delete|copy)\s*\(|\bPaths\.get\s*\(|\bPath\.of\s*\(/g,
+    ssrfCalls: /(?:\bnew\s+|(?<![\w.$]))URL\s*\(|\bHttpRequest\.newBuilder\s*\(|\bJsoup\.connect\s*\(|\brestTemplate\.(?:getForObject|getForEntity|exchange|postForObject|postForEntity)\s*\(|\.uri\s*\(/g,
+    pathCalls: /(?:\bnew\s+|(?<![\w.$]))File(?:InputStream|OutputStream|Reader)?\s*\(|\bFiles\.(?:readAllBytes|readString|readAllLines|newInputStream|write|delete|copy)\s*\(|\bPaths\.get\s*\(|\bPath\.of\s*\(/g,
     sqlCalls: /\.(?:executeQuery|executeUpdate|execute|createQuery|createNativeQuery|queryForObject|queryForList|query|update)\s*\(/g,
   },
   dotnet: {
@@ -472,6 +472,33 @@ class HandlerCtx {
   }
 }
 
+const JS_EXEC = /exec(?:Sync|Async|Promise|P|Promisified)?$/;
+/** the text is one array literal and nothing after it (`["ping", x]`, not `["ping", x].join(" ")`). */
+function wholeArray(m: string): boolean {
+  const t = m.trim();
+  if (/^%w[\[(]/.test(t)) return /[\])]$/.test(t);
+  if (!t.startsWith("[")) return false;
+  const end = closeAt(t, 0, t.length + 1);
+  return end === t.length;
+}
+/** elements of a whole array literal argument, or null. */
+function elements(a: { code: string; masked: string }): Call["args"] | null {
+  if (!wholeArray(a.masked) || /^\s*%w/.test(a.masked)) return null;
+  const at = a.masked.indexOf("[");
+  return callArgs(a.code, a.masked, at);
+}
+/** An explicit shell with -c, on any pack: returns the arguments the shell runs, or null. Forms: ("sh", "-c", x),
+ *  (["sh", "-c", x]) and ("sh", ["-c", x]). */
+function shellForm(c: Call): Call["args"] | null {
+  const a = c.args;
+  if (a.length >= 3 && SHELL_LIT.test(a[0].code) && SHELL_FLAG.test(a[1].code)) return a.slice(2);
+  const e0 = a[0] ? elements(a[0]) : null;
+  if (e0 && e0.length >= 3 && SHELL_LIT.test(e0[0].code) && SHELL_FLAG.test(e0[1].code)) return e0.slice(2);
+  const e1 = a.length >= 2 && SHELL_LIT.test(a[0].code) ? elements(a[1]) : null;
+  if (e1 && e1.length >= 2 && SHELL_FLAG.test(e1[0].code)) return e1.slice(1);
+  return null;
+}
+
 /**
  * The injection-class sinks one handler reaches with request input. `lang` is the language pack ("js" for JavaScript /
  * TypeScript). Returns each kind at most once; a handler it could not read comes back with `skipped`, never silent.
@@ -488,11 +515,12 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
   const has = (a: { code: string; masked: string } | undefined) => !!a && ctx.carries(a);
 
   for (const c of calls(code, masked, R.cmdCalls)) {
-    if (!R.cmd(c)) continue;
-    const shellArgs = lang === "go" ? (c.name.endsWith("Context") ? c.args.slice(3) : c.args.slice(2))
+    const sf = shellForm(c);
+    if (!sf && !R.cmd(c)) continue;
+    const shellArgs = sf ? sf : lang === "go" ? (c.name.endsWith("Context") ? c.args.slice(3) : c.args.slice(2))
       : lang === "jvm" && /ProcessBuilder/.test(c.name) ? c.args.slice(2)
       : lang === "dotnet" || lang === "rust" ? c.args.slice(1)
-      : lang === "js" && !/exec(Sync)?$/.test(c.name) ? c.args
+      : lang === "js" && !JS_EXEC.test(c.name) ? c.args
       : c.args.slice(0, 1);
     if (shellArgs.some(has)) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
   }
@@ -505,10 +533,12 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
       if (/Command::new\s*\(\s*"(?:\/bin\/)?(?:sh|bash)"\s*\)\s*\.arg\s*\(\s*"-c"\s*\)/.test(chainCode) && carries(chainCode, chainMasked, taint, R, lang)) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
     }
   }
+  const jvmOpens = lang === "jvm" && /\.\s*(?:openStream|openConnection|getContent|readText|readBytes)\s*\(/.test(masked);
   // weak / strong depends only on hint words anywhere in the handler, so the first hit of a kind is final: stop there
   for (const c of calls(code, masked, R.ssrfCalls)) {
     // Java: `new URL(x)` alone sends nothing; `new URL(x).openStream()` / `.openConnection()` does
-    if (lang === "jvm" && /^new\s+URL$/.test(c.name) && !/^\s*\([^;{}]{0,2000}?\)\s*\.\s*(?:openStream|openConnection|getContent)\s*\(/.test(masked.slice(c.at + c.name.length, c.at + c.name.length + 2100))) continue;
+    // (Kotlin: `URL(x).readText()`); a two-statement form counts while the handler opens any URL at all (FIX-LIST 10)
+    if (lang === "jvm" && /^(?:new\s+)?URL$/.test(c.name) && !jvmOpens && !/^\s*\([^;{}]{0,2000}?\)\s*\.\s*(?:openStream|openConnection|getContent|readText|readBytes)\s*\(/.test(masked.slice(c.at + c.name.length, c.at + c.name.length + 2100))) continue;
     const urlArgs = /NewRequest|\.request$|HttpRequestMessage/.test(c.name) ? c.args.slice(0, 3) : c.args.slice(0, 1);
     const hit = ctx.ssrfHit(urlArgs, c.at);
     if (hit) { out.set("ssrf", hit); break; }

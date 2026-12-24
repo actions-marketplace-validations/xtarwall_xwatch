@@ -97,3 +97,28 @@ test("LOW: a basename name reassigned with raw input is reported", () => {
   assert.deepEqual(sinks(`(req, res) => { let f = path.basename(req.query.a); f = req.query.b; fs.readFile(f); }`, "js"), ["~path_traversal"]);
   assert.deepEqual(sinks(`(req, res) => { const f = path.basename(req.query.a); fs.readFile(f); }`, "js"), []);
 });
+
+// ---- MEDIUM: explicit `sh -c` on every pack; require("child_process").exec; promisified exec; Kotlin without `new`
+test("MEDIUM: explicit shell -c forms and other exec spellings report CWE-78", () => {
+  assert.deepEqual(sinks(`(req, res) => { const x = req.query.x; spawn("sh", ["-c", x]); }`, "js"), ["cmd_injection"]);
+  assert.deepEqual(sinks(`(req, res) => { execFile("bash", ["-c", req.query.x]); }`, "js"), ["cmd_injection"]);
+  assert.deepEqual(sinks(`(req, res) => { require("child_process").exec("ping " + req.query.h); }`, "js"), ["cmd_injection"]);
+  assert.deepEqual(sinks(`async (req, res) => { const h = req.query.h; await execAsync("ping " + h); }`, "js"), ["cmd_injection"]);
+  assert.deepEqual(sinks(`def f():\n    h = request.args.get("h")\n    subprocess.run(["sh", "-c", "ping " + h])\n`, "python"), ["cmd_injection"]);
+  assert.deepEqual(sinks(`get "/x" do\n  h = params[:h]\n  system("sh", "-c", "ping " + h)\nend\n`, "ruby"), ["cmd_injection"]);
+  // still clean: argv arrays without a shell
+  assert.deepEqual(sinks(`(req, res) => { spawn("ping", ["-c", "1", req.query.h]); }`, "js"), []);
+  assert.deepEqual(sinks(`def f():\n    h = request.args.get("h")\n    subprocess.run(["ping", "-c", "1", h])\n`, "python"), []);
+});
+test("FIX-LIST 11: Ruby one argument is argv only as a whole array literal; a shell array still counts", () => {
+  assert.deepEqual(sinks(`get "/x" do\n  h = params[:h]\n  system(["ping", h].join(" "))\nend\n`, "ruby"), ["cmd_injection"]);
+  assert.deepEqual(sinks(`get "/x" do\n  h = params[:h]\n  system(["sh", "-c", "ping " + h])\nend\n`, "ruby"), ["cmd_injection"]);
+  assert.deepEqual(sinks(`get "/x" do\n  h = params[:h]\n  system(["ping", h])\nend\n`, "ruby"), []);
+});
+test("MEDIUM: Kotlin constructors without `new` (ProcessBuilder, URL, File); FIX-LIST 10 two-statement Java URL", () => {
+  assert.deepEqual(sinks(`fun ping(@RequestParam host: String): String { val p = ProcessBuilder("sh", "-c", "ping " + host).start(); return "" }`, "jvm"), ["cmd_injection"]);
+  assert.deepEqual(sinks(`fun preview(@RequestParam url: String): String { return URL(url).readText() }`, "jvm"), ["ssrf"]);
+  assert.deepEqual(sinks(`get("/f") { val name = call.parameters["n"]; File("/srv/" + name).readText() }`, "jvm"), ["path_traversal"]);
+  assert.deepEqual(sinks(`public String f(@RequestParam String url) throws Exception { URL u = new URL(url); InputStream in = u.openStream(); return ""; }`, "jvm"), ["ssrf"]);
+  assert.deepEqual(sinks(`public String f(@RequestParam String url) throws Exception { URL u = new URL(url); return u.getHost(); }`, "jvm"), []);
+});
