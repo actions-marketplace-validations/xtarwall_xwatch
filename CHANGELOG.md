@@ -13,6 +13,16 @@
   read window of an interpolation that does not close lists the route, a quoted string spanning lines no longer closes
   the interpolation early, and a call split by a line break or a comment (`$this->f\n($h)`) is read or listed; `"${h}"`
   counts as the variable `$h`.
+- Mapper (PHP): a request superglobal read inside a double-quoted string, heredoc or backtick command (`"ping $_GET[h]"`,
+  `"{$_GET['h']}"`, `"${_GET['h']}"`, also `$_POST`, `$_REQUEST`, `$_COOKIE`) now counts as request input (it was
+  silent when nothing else in the handler read the request), and `"${q['h']}"` counts as an element of `$q`. Inside an
+  interpolation a backtick string holding `}` no longer closes it early, and one that a comment holding `}` closed early
+  lists the route when input follows anywhere in the literal.
+- Mapper: a compound write carries input into the name it writes (`$c .= $h`, `$c ??= $h`, `c += req.query.h`, `|=`,
+  `&=`, `^=`, `||=`, `&&=`); `$c = 'ping'; $c .= $h;` then `shell_exec("ping $c")` in a closure was silent, and
+  `shell_exec($c)` after it is now a certain finding instead of a possible one.
+- Mapper (JVM): the pom.xml dependency reader is one linear scan (a 512 KB `<dependency>` flood took about 200 ms
+  locally and up to 1 s on CI runners; now about 3 ms), with the same results.
 
 ## 0.2.7 (24 December 2026)
 
