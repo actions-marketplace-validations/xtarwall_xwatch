@@ -828,7 +828,10 @@ export interface HelperFile { code: string; masked: string }
  *  call past either is listed under "Not assessed" (over_budget), never passed as clean. */
 export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
 
-interface HelperDef { name: string; at: number; open: number; params: string[] | null; body: { start: number; end: number } | null | undefined }
+/** params: per parameter the names it binds (one, several when destructured, none when unreadable), and whether the last
+ *  one takes any number of arguments. reads: the body reads the request itself (cached per definition). */
+interface Params { names: string[][]; variadic: boolean }
+interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number } | null | undefined; reads?: boolean }
 interface HelperIndex { byName: Map<string, HelperDef[]>; table: Int32Array }
 const NOT_NAME = new Set(["if", "for", "while", "switch", "catch", "synchronized", "using", "foreach", "lock", "fixed", "return", "new", "else", "throw", "case", "await", "yield", "when", "elif", "sizeof", "typeof", "function", "fn", "func", "def", "match", "loop", "unsafe", "do", "try", "in", "is", "as", "not", "and", "or"]);
 const DEFS: Record<SinkLang, RegExp> = {
@@ -860,6 +863,8 @@ function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
       // the word before the name must be a type, not `new` / `return` / `else` (a call or an expression)
       const before = /([A-Za-z_]\w*)[^\w]*$/.exec(m.slice(Math.max(0, d.index! - 40), d.index!))?.[1];
       if (before && NOT_NAME.has(before)) continue;
+      // a call inside a lambda (`x => RunPing(x)`, `() -> runPing(h)`) is not a definition
+      if (/[=-]>[ \t]*$/.test(m.slice(Math.max(0, d.index! - 12), d.index!))) continue;
     }
     const open = d.index! + d[0].length - 1;
     const def: HelperDef = { name, at: d.index!, open: m[open] === "(" ? open : -1, params: null, body: undefined };
@@ -869,23 +874,62 @@ function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
   return ix;
 }
 
-/** the parameter names of a definition, in order (self / cls / this receivers left out). */
-function paramsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): string[] {
+/** the names a destructuring pattern binds: `{ host, port: p, ...rest }`, `[a, b]`, Rust `(a, b)`. */
+function destructured(t: string): string[] {
+  const inner = t.slice(1, Math.max(1, t.lastIndexOf(t[0] === "{" ? "}" : t[0] === "[" ? "]" : ")")));
+  return inner.split(",").map((p) => p.split("=")[0].split(":").pop()!.replace(/\.\.\./, "").replace(/^\s*(?:mut|ref)\s+/, "").trim()).filter((n) => IDENT.test(n));
+}
+
+/** the parameters of a definition, in order (self / cls / this receivers left out). */
+function paramsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): Params {
   if (d.params) return d.params;
   const args = d.open >= 0 ? callArgs(file.code, file.masked, d.open, ix.table) : [];
-  const out: string[] = [];
+  const names: string[][] = [];
+  let variadic = false;
   for (const a of args ?? []) {
-    let t = a.masked.replace(/@[\w.]+(?:\s*\([^()]*\))?/g, " ").replace(/\[[^\]]*\]/g, " ").split("=")[0].trim();
-    t = t.replace(/^(?:final|ref|out|in|params|mut|vararg|readonly|this)\s+/, "").replace(/^[*&]+\s*/, "");
+    const raw = a.masked.trim();
+    variadic = /\.\.\.|^\*|\bvararg\b|^params\b/.test(raw);
+    if ((lang === "js" && /^[{[]/.test(raw)) || (lang === "rust" && /^(?:mut\s+)?\(/.test(raw))) { names.push(destructured(raw.replace(/^mut\s+/, ""))); continue; }
+    let t = raw.replace(/@[\w.]+(?:\s*\([^()]*\))?/g, " ").replace(/\[[^\]]*\]/g, " ").split("=")[0].trim();
+    t = t.replace(/^(?:final|ref|out|in|params|mut|vararg|readonly|this)\s+/, "").replace(/^[*&]+\s*/, "").replace(/^\.\.\./, "");
     let n: string | undefined;
     if (lang === "php") n = /\$[A-Za-z_]\w*/.exec(t)?.[0];
     else if (lang === "jvm" || lang === "dotnet") n = t.includes(":") ? /^[A-Za-z_]\w*/.exec(t)?.[0] : /([A-Za-z_]\w*)\s*$/.exec(t)?.[1];
-    else n = /^[A-Za-z_$][\w$]*/.exec(t)?.[0];
-    out.push(n && !["self", "cls"].includes(n) ? n : "");
+    else n = /^(?:mut\s+)?([A-Za-z_$][\w$]*)/.exec(t)?.[1];
+    // a receiver is not an argument at the call (Python self / cls, Rust &self, a TypeScript `this:` parameter)
+    if (n && (n === "self" || n === "cls" || (lang === "js" && n === "this"))) { variadic = false; continue; }
+    names.push(n ? [n] : []);
   }
-  if (lang === "python" || lang === "rust") while (out[0] === "") out.shift(); // the receiver
-  d.params = out;
-  return out;
+  d.params = { names, variadic };
+  return d.params;
+}
+
+/** The `{` that opens a definition's body, walking from just after its parameter list with the bracket table: result
+ *  lists and array types are jumped (`(map[string]interface{}, error)`), a Go `interface{}` / `struct{..}` is a type,
+ *  and in JavaScript / TypeScript a `{` right after `:`, `|`, `&`, `<` or `,` in a return-type annotation is a type.
+ *  -1 when it cannot be lined up (a `;`, an expression body `=` / `=>`, nothing within 400 chars): ambiguous, so a
+ *  tainted call to it is listed as not fully checked. */
+function bodyBrace(m: string, table: Int32Array, from: number, lang: SinkLang): number {
+  const lim = Math.min(m.length, from + 400);
+  let typed = false, prev = ")";
+  for (let i = from; i < lim; i++) {
+    const ch = m[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") continue;
+    if (ch === ";") return -1;
+    if (ch === "=" && (lang === "js" || lang === "jvm" || lang === "dotnet")) return -1;
+    if (ch === ":") typed = true;
+    if (ch === "(" || ch === "[") { const j = table[i]; if (j < 0 || j >= lim) return -1; i = j; prev = m[j]; continue; }
+    if (ch === "{") {
+      const j = table[i];
+      if (j < 0) return -1;
+      const goType = lang === "go" && /\b(?:interface|struct)\s*$/.test(m.slice(Math.max(from, i - 16), i));
+      const tsType = lang === "js" && typed && /[:|&<,]/.test(prev);
+      if (goType || tsType) { if (j >= lim) return -1; i = j; prev = "}"; continue; }
+      return i;
+    }
+    prev = ch;
+  }
+  return -1;
 }
 
 /** the body of a definition (offsets into the file), worked out on first use; null when it cannot be lined up. */
@@ -896,20 +940,20 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
   if (lang === "python" || lang === "ruby") {
     const indent = /^[ \t]*/.exec(m.slice(m.lastIndexOf("\n", d.at) + 1))![0].length;
     let i = m.indexOf("\n", d.open >= 0 && ix.table[d.open] > 0 ? ix.table[d.open] : d.at);
-    let end = m.length;
-    for (let lines = 0; i >= 0 && i < m.length && lines < 4000; lines++) {
+    let end = m.length, lines = 0;
+    for (; i >= 0 && i < m.length && lines < 4000; lines++) {
       const ls = i + 1, le = m.indexOf("\n", ls) < 0 ? m.length : m.indexOf("\n", ls);
       const line = m.slice(ls, le), ind = /^[ \t]*/.exec(line)![0].length;
       if (line.trim() && ind <= indent) { end = lang === "ruby" && /^\s*end\b/.test(line) ? le : ls; break; }
       i = le < m.length ? le : -1;
     }
-    body = { start: d.at, end };
+    // past the line cap without the body's end: it cannot be lined up (never the rest of the file)
+    body = lines >= 4000 ? null : { start: d.at, end };
   } else {
     const close = d.open >= 0 ? ix.table[d.open] : -1;
     if (close > 0) {
-      const after = m.slice(close + 1, close + 400);
-      const b = /^[^;{}]*?\{/.exec(after);
-      if (b) { const o = close + 1 + b[0].length - 1; const e = ix.table[o]; if (e > o) body = { start: d.at, end: e + 1 }; }
+      const o = bodyBrace(m, ix.table, close + 1, lang), e = o >= 0 ? ix.table[o] : -1;
+      if (e > o) body = { start: d.at, end: e + 1 };
     }
   }
   if (body && body.end - body.start > MAX_HANDLER_BYTES) body = null;
@@ -920,6 +964,10 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
 const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer"]);
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
 
+/** work units one followHelpers call may spend on call sites (1 + the argument text of each), before reading their
+ *  arguments: a handler with very many or deeply nested calls stays linear; past it the route is over_budget. */
+export const HELPER_WORK = 4 * 1024 * 1024;
+
 /**
  * Request input handed to a same-file helper (XW8): `run_ping(host)`, `fetchPreview(url)`, `$this->lookup($id)`. Each
  * helper defined in the handler's own file and called with an argument that carries request input (or that reads the
@@ -928,13 +976,16 @@ const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-
  * A tainted call past that budget lists the route as not fully checked ("over_budget"). A guard-like check in the
  * handler (an allow-list, a base-folder check) still makes a helper's SSRF / path hit Possible; a helper's own check
  * does too (no line given, as the check sits in the helper).
+ * XW9: which arguments carry input is decided BEFORE any exit, so a tainted call is never dropped: arguments that
+ * cannot be read, an argument no parameter takes (unless the last one is variadic), or a body that cannot be lined up
+ * make the route over_budget; an overloaded name follows every candidate; destructured parameters take the input.
  */
 function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, masked: string, lang: SinkLang, file: HelperFile): SinkResult {
   const ix = indexOf(file, lang);
   if (!ix || ix.byName.size === 0) return own.res;
   const R = RULES[lang];
   const out = new Map<SinkKind, SinkHit>(own.res.hits.map((h) => [h.kind, h]));
-  let skipped = own.res.skipped, followed = 0, over = false;
+  let skipped = own.res.skipped, followed = 0, over = false, work = HELPER_WORK;
   const memo = new Set<string>();
   const merge = (h: SinkHit) => {
     const guardAt = h.kind === "ssrf" ? own.ctx.ssrfHintAt : h.kind === "path_traversal" ? own.ctx.pathHintAt : -1;
@@ -942,43 +993,68 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     const cur = out.get(h.kind);
     if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
   };
-  const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, self: HelperDef | null) => {
+  const reads = (d: HelperDef, hMasked: string) => (d.reads ??= R.source.test(hMasked));
+  const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number) => {
     const table = ctx.table;
     for (const m of bodyMasked.matchAll(CALL)) {
+      if (work < 0) return;
       const defs = ix.byName.get(m[1]);
-      if (!defs || defs.length !== 1 || defs[0] === self) continue; // an overloaded or ambiguous name is not followed
+      if (!defs) continue;
       // a declaration, not a call: `def ping(`, `fun ping(`, `function ping(`, or a Java / C# `String ping(`
       const pre = bodyMasked.slice(Math.max(0, m.index! - 40), m.index!);
       if (/(?:^|[^\w$])(?:def|fn|func|function|fun)[ \t]+$/.test(pre)) continue;
       const word = /([A-Za-z_]\w*[>\]?]?)[ \t]+$/.exec(pre)?.[1];
       if (word && (lang === "jvm" || lang === "dotnet") && !CALL_WORDS.has(word)) continue;
-      const d = defs[0];
-      const open = m.index! + m[0].length - 1;
-      const args = callArgs(bodyCode, bodyMasked, open, table);
-      if (!args) continue;
-      const params = paramsOf(file, ix, d, lang);
-      const fed = new Set<string>();
-      args.forEach((a, i) => {
-        if (!ctx.carries(a)) return;
-        const kw = (lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked) : null;
-        const p = kw ? kw[1] : params[i];
-        if (p) fed.add(p);
-      });
-      const body = bodyOf(file, ix, d, lang);
-      if (!body) { if (fed.size) over = true; continue; }
-      const hCode = file.code.slice(body.start, body.end), hMasked = file.masked.slice(body.start, body.end);
-      if (fed.size === 0 && !R.source.test(hMasked)) continue;
-      const key = `${d.at}:${[...fed].sort().join(",")}`;
-      if (memo.has(key)) continue;
-      if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) { over = true; continue; }
-      memo.add(key); followed++;
-      const r = sinksOnce(hCode, hMasked, lang, [...fed]);
-      for (const h of r.res.hits) merge(h);
-      if (r.res.skipped && !skipped) skipped = r.res.skipped;
-      visit(hCode, hMasked, r.ctx, depth + 1, d);
+      const open = m.index! + m[0].length - 1, end = table[open];
+      // the work budget is charged before the arguments are read
+      work -= 1 + (end > open ? end - open : Math.min(4000, bodyMasked.length - open));
+      if (work < 0) { over = true; return; }
+      const args = end > open ? callArgs(bodyCode, bodyMasked, open, table) : null;
+      if (!args) {
+        // arguments that cannot be read: if the call's text carries input, the route is not fully checked
+        const e = Math.min(bodyMasked.length, open + 4000);
+        if (ctx.carries({ code: bodyCode.slice(open, e), masked: bodyMasked.slice(open, e) })) over = true;
+        continue;
+      }
+      const tainted = args.map((a) => ctx.carries(a));
+      const anyTaint = tainted.some(Boolean);
+      const kws = args.map((a) => ((lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked)?.[1] : undefined));
+      // an overloaded name: every candidate whose parameters can take these arguments, a bodiless declaration (an
+      // interface or abstract method) only when nothing else is there
+      const fits = (d: HelperDef) => { const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean); };
+      let cands = defs.length === 1 ? defs : defs.filter(fits);
+      if (cands.length > 1) { const bodied = cands.filter((d) => bodyOf(file, ix, d, lang)); if (bodied.length) cands = bodied; }
+      if (cands.length === 0) { if (anyTaint) over = true; continue; }
+      for (const d of cands) {
+        const params = paramsOf(file, ix, d, lang);
+        const fed = new Set<string>();
+        let lost = false;
+        args.forEach((a, i) => {
+          if (!tainted[i]) return;
+          const kw = kws[i];
+          const p = kw ? (params.names.some((n) => n.includes(kw)) ? [kw] : params.variadic ? params.names[params.names.length - 1] : undefined)
+            : i < params.names.length ? params.names[i] : params.variadic ? params.names[params.names.length - 1] : undefined;
+          if (p && p.length) for (const n of p) fed.add(n);
+          else lost = true;
+        });
+        if (lost) over = true; // input handed to an argument no parameter name takes (`arguments[0]`, an unreadable one)
+        const body = bodyOf(file, ix, d, lang);
+        if (!body) { if (fed.size || lost) over = true; continue; }
+        const hCode = file.code.slice(body.start, body.end), hMasked = file.masked.slice(body.start, body.end);
+        if (fed.size === 0 && !reads(d, hMasked)) continue;
+        const key = `${d.at}:${[...fed].sort().join(",")}`;
+        if (memo.has(key)) continue;
+        if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) { over = true; continue; }
+        memo.add(key); followed++;
+        const r = sinksOnce(hCode, hMasked, lang, [...fed]);
+        for (const h of r.res.hits) merge(h);
+        if (r.res.skipped && !skipped) skipped = r.res.skipped;
+        visit(hCode, hMasked, r.ctx, depth + 1);
+        if (work < 0) return;
+      }
     }
   };
-  visit(code, masked, own.ctx, 0, null);
+  visit(code, masked, own.ctx, 0);
   if (over && !skipped) skipped = "over_budget";
   return { hits: [...out.values()], ...(skipped ? { skipped } : {}) };
 }
