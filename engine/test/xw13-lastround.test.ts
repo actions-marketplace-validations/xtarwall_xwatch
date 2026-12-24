@@ -131,3 +131,27 @@ test("7: a default carrying input seeds its parameter for later defaults and the
 test("7: literal defaults stay quiet", () => {
   NONE(`function svc(h, cmd = "ping -c 1 8.8.8.8") {\n  return execSync(cmd);\n}\n\napp.get("/x", (req, res) => {\n  res.send(svc(req.query.h));\n});\n`, 'app.get("/x"', "js");
 });
+
+/* review of this round (20:20 IST): predicate / regex line ends, Python t-strings, many templates stay linear */
+test("4: a trailing predicate name (`quiet?`) or regex (`/re/`) ends the arguments (quiet)", () => {
+  // the second parameter reaches the command: swallowing the next line would be a false hit
+  const two = `def run_ping(host, flag)\n  system("ping -c 1 " + host + flag.to_s)\nend\n\n`;
+  NONE(two + `def show\n  run_ping "8.8.8.8", quiet?\n  log params[:h]\nend\n`, "def show", "ruby");
+  NONE(two + `def show\n  run_ping "8.8.8.8", /x/\n  log params[:h]\nend\n`, "def show", "ruby");
+});
+test("2: a Python t-string interpolates like an f-string (hit)", () => {
+  CMD(pyroute(`t"out: {os.system('ping -c 1 ' + h)}"`), "@app.route", "python");
+});
+test("1: a handler with many tainted names and many templates stays linear (hostile)", { timeout: 20_000 }, () => {
+  const make = (n: number) => {
+    let b = `def show\n`;
+    for (let i = 0; i < n; i++) b += `  v${i} = params[:h${i}]\n`;
+    for (let i = 0; i < n; i++) b += `  render plain: "out: #{f(v${i})}"\n`;
+    return b + `end\n`;
+  };
+  const time = (n: number) => { const src = make(n), t0 = performance.now(); run(src, "def show", "ruby", false); return performance.now() - t0; };
+  time(200);
+  const small = time(1000), big = time(4000);
+  // 4x the input: a linear walk takes about 4x; a quadratic one about 16x
+  assert.ok(big < Math.max(50, small) * 10, `${small.toFixed(1)} ms -> ${big.toFixed(1)} ms`);
+});

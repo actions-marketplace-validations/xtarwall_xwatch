@@ -716,7 +716,8 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
   let tplUnread = false;
   for (const t of templates(code, masked, lang)) {
     if (t.unsure || tplDepth >= MAX_TPL_DEPTH) { if (carries(t.code, t.masked, taint, R, lang)) tplUnread = true; continue; }
-    const r = sinksOnce(t.code, t.masked, lang, [...taint], tplDepth + 1);
+    // seeded with only the names the interpolation uses: each one costs its own length, never the whole taint set
+    const r = sinksOnce(t.code, t.masked, lang, usedTaint(t.code, t.masked, taint, lang), tplDepth + 1);
     tplHits.push(...r.res.hits);
     if (r.res.skipped) tplUnread = true;
   }
@@ -1164,7 +1165,7 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
     const pfx = triple ? q - 2 : q, pre = code.slice(Math.max(0, pfx - 3), Math.max(0, pfx));
     const kind: "read" | "plain" | "unknown" = lang === "jvm" ? (quote === '"' ? "read" : quote === "'" ? "plain" : "unknown")
       : lang === "ruby" ? (quote === '"' || quote === "`" ? "read" : quote === "'" || /%[qwi]$/.test(code.slice(Math.max(0, q - 2), q)) ? "plain" : "unknown")
-      : lang === "python" ? (quote === '"' || quote === "'" ? (/(?:^|\W)(?:[fF][rR]?|[rR][fF])$/.test(pre) ? "read" : "plain") : "unknown")
+      : lang === "python" ? (quote === '"' || quote === "'" ? (/(?:^|\W)(?:[fFtT][rR]?|[rR][fFtT])$/.test(pre) ? "read" : "plain") : "unknown")
       : quote === "'" ? "plain"
       : quote !== '"' ? "unknown"
       : triple ? (/\$\$$/.test(pre) ? "unknown" : /\$$/.test(pre) ? "read" : "plain")
@@ -1203,16 +1204,18 @@ const RUBY_AMBIG = /(?:^|;|\b(?:then|else|do)\b|\|[^|\n]{0,200}\|)[ \t]*(?:[A-Za
  *  closing bracket, or a trailing modifier (` if ..`, ` unless ..`, ` do`); -1 when it cannot be lined up. */
 function rubyArgsEnd(m: string, table: Int32Array, from: number): number {
   const lim = Math.min(m.length, from + MULTI_CHARS);
-  let last = "";
+  // last: the last non-blank character; spaced: a blank came right before it
+  let last = "", spaced = false, blank = false;
   for (let i = from; i < lim; i++) {
     const c = m[i];
-    if (c === "(" || c === "[" || c === "{") { const j = table[i]; if (j < 0 || j >= lim) return -1; i = j; last = m[j]; continue; }
+    if (c === "(" || c === "[" || c === "{") { const j = table[i]; if (j < 0 || j >= lim) return -1; i = j; last = m[j]; spaced = blank; blank = false; continue; }
     if (c === ")" || c === "]" || c === "}" || c === ";") return i;
-    // XW13 item 4: the arguments go on after a trailing `,` / `\` / binary operator, or onto a next line that starts with
-    // `.` / `&.` (a chained call)
-    if (c === "\n") { if (/[,\\+\-*\/%|&^<>=~?:.]/.test(last) || /^\n[ \t]*&?\.(?!\.)/.test(m.slice(i, i + 200))) continue; return i; }
-    if (c === " " || c === "\t" || c === "\r") { if (/^[ \t]+(?:if|unless|while|until|rescue|do|and|or)\b/.test(m.slice(i, i + 10))) return i; continue; }
-    last = c;
+    // XW13 item 4: the arguments go on after a trailing `,` / `\` / binary operator, or onto a next line that starts
+    // with `.` / `&.` (a chained call); a `?` / `/` right after a word or a literal ends a predicate name (`quiet?`) or
+    // a regex (`/re/`), so only a spaced one is an operator
+    if (c === "\n") { if (/[,\\+\-*%|&^<>=~:.]/.test(last) || (/[?\/]/.test(last) && spaced) || /^\n[ \t]*&?\.(?!\.)/.test(m.slice(i, i + 200))) continue; return i; }
+    if (c === " " || c === "\t" || c === "\r") { if (/^[ \t]+(?:if|unless|while|until|rescue|do|and|or)\b/.test(m.slice(i, i + 10))) return i; blank = true; continue; }
+    last = c; spaced = blank; blank = false;
   }
   return lim >= m.length ? m.length : -1;
 }
