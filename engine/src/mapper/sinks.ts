@@ -87,7 +87,7 @@ const RULES: Record<SinkLang, Rules> = {
     paramsAreInput: false,
     cmdCalls: /(?<![\w>$:])(?:shell_exec|exec|system|passthru|popen|proc_open)\s*\(/g,
     cmd: firstArgShell,
-    ssrfCalls: /(?<![\w>$])curl_init\s*\(|\bHttp::(?:get|post|put|delete)\s*\(|\$(?:client|http|guzzle)->(?:get|post|request)\s*\(/g,
+    ssrfCalls: /(?<![\w>$])curl_init\s*\(|\bHttp::(?:get|post|put|delete)\s*\(|\$(?:client|http|guzzle|httpClient)->(?:get|post|request)\s*\(|\$this->(?:client|http|guzzle|httpClient)->(?:get|post|request)\s*\(/g,
     pathCalls: /(?<![\w>$:])(?:file_get_contents|fopen|readfile|file|unlink|file_put_contents)\s*\(|\bresponse\(\)\s*->\s*(?:download|file)\s*\(/g,
     sqlCalls: /(?:->|::)(?:query|exec|prepare|raw|select|statement|unprepared|whereRaw|selectRaw)\s*\(|(?<![\w>$])mysqli_query\s*\(/g,
   },
@@ -106,7 +106,7 @@ const RULES: Record<SinkLang, Rules> = {
     cmdCalls: /\bRuntime\.getRuntime\(\)\.exec\s*\(|(?:\bnew\s+|(?<![\w.$]))ProcessBuilder\s*\(/g,
     // exec(String) is split and run; exec(<one whole array>) is argv (the program check reads element 0)
     cmd: (c) => (/ProcessBuilder/.test(c.name) ? c.args.length >= 3 && SHELL_LIT.test(c.args[0].code) && SHELL_FLAG.test(c.args[1].code) : c.args.length === 1 && !wholeArray(c.args[0].masked)),
-    ssrfCalls: /(?:\bnew\s+|(?<![\w.$]))URL\s*\(|\bURI\.create\s*\(|\bnew\s+URI\s*\(|\bnew\s+Http(?:Get|Post|Put|Delete|Head|Patch)\s*\(|\bHttpRequest\.newBuilder\s*\(|\bJsoup\.connect\s*\(|\brestTemplate\.(?:getForObject|getForEntity|exchange|postForObject|postForEntity)\s*\(|\.uri\s*\(/g,
+    ssrfCalls: /(?:\bnew\s+|(?<![\w.$]))URL\s*\(|\bURI\.create\s*\(|\bnew\s+URI\s*\(|\bnew\s+Http(?:Get|Post|Put|Delete|Head|Patch)\s*\(|\bHttpRequest\.newBuilder\s*\(|\bJsoup\.connect\s*\(|\brestTemplate\.(?:getForObject|getForEntity|exchange|postForObject|postForEntity)\s*\(|\.uri\s*\(|(?<![\w.$])(?:client|httpClient)\.(?:get|post|put|delete|request)\s*\(/g,
     pathCalls: /(?:\bnew\s+|(?<![\w.$]))File(?:InputStream|OutputStream|Reader)?\s*\(|\bFiles\.(?:readAllBytes|readString|readAllLines|newInputStream|write|delete|copy)\s*\(|\bPaths\.get\s*\(|\bPath\.of\s*\(/g,
     sqlCalls: /\.(?:executeQuery|executeUpdate|execute|createQuery|createNativeQuery|queryForObject|queryForList|query|update)\s*\(/g,
   },
@@ -212,6 +212,7 @@ const esc = (s: string) => s.replace(/[$]/g, "\\$");
 const TOKEN = /(?<![\w$.])[A-Za-z_$][\w$]*/g;
 const INTERP = /(?:\$\{|#\{|\{)\s*([A-Za-z_$][\w$]*)/g;
 const PHP_VAR = /\$[A-Za-z_]\w*/g;
+const KT_TEMPLATE = /\$([A-Za-z_]\w*)/g;
 
 /** The tainted names an expression uses: one pass over its identifiers (masked: outside strings) and its
  *  interpolations (code: a template, f-string, "#{}", PHP "$x" or C# $"{x}"); Set lookups, so it stays linear. */
@@ -221,6 +222,8 @@ function usedTaint(code: string, masked: string, taint: ReadonlySet<string>, lan
   for (const m of masked.matchAll(TOKEN)) if (taint.has(m[0])) out.push(m[0]);
   for (const m of code.matchAll(INTERP)) if (taint.has(m[1])) out.push(m[1]);
   if (lang === "php") for (const m of code.matchAll(PHP_VAR)) if (taint.has(m[0])) out.push(m[0]);
+  // Kotlin string templates without braces ("ping -c 1 $host")
+  if (lang === "jvm") for (const m of code.matchAll(KT_TEMPLATE)) if (taint.has(m[1])) out.push(m[1]);
   return out;
 }
 
@@ -615,6 +618,13 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
       if (/Command::new\s*\(\s*"(?:\/bin\/)?(?:sh|bash)"\s*\)\s*\.arg\s*\(\s*"-c"\s*\)/.test(chainCode) && carries(chainCode, chainMasked, taint, R, lang)) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
     }
   }
+  // Ruby: `ping -c 1 #{host}` (masked keeps the backticks and blanks the body; the interpolation is read from code)
+  if (lang === "ruby" && !highCmd()) {
+    for (const m of masked.matchAll(/`[^`\n]{0,4000}`/g)) {
+      const s = m.index! + 1, e = m.index! + m[0].length - 1;
+      if (has({ code: code.slice(s, e), masked: masked.slice(s, e) })) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
+    }
+  }
   const jvmOpens = lang === "jvm" && /\.\s*(?:openStream|openConnection|getContent|readText|readBytes)\s*\(/.test(masked);
   // weak / strong depends only on guard words anywhere in the handler, so the first hit of a kind is final: stop there
   for (const c of calls(code, masked, R.ssrfCalls, table)) {
@@ -626,7 +636,7 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
       // URI.create(x) / new URI(x) only parsed for its parts (`.getHost()`) sends nothing (FIX-LIST 12)
       if (/^(?:URI\.create|new\s+URI)$/.test(c.name) && /^\s*\([^;{}]{0,2000}?\)\s*\.\s*(?:getHost|getScheme|getPort|getPath|getQuery|getAuthority|getUserInfo)\s*\(/.test(after)) continue;
     }
-    const urlArgs = /NewRequest|\.request$|HttpRequestMessage/.test(c.name) ? c.args.slice(0, 3) : c.args.slice(0, 1);
+    const urlArgs = /NewRequest|(?:\.|->)request$|HttpRequestMessage/.test(c.name) ? c.args.slice(0, 3) : c.args.slice(0, 1);
     const hit = ctx.ssrfHit(urlArgs);
     if (hit) { out.set("ssrf", hit); break; }
   }

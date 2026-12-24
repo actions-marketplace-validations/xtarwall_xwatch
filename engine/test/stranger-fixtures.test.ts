@@ -44,6 +44,16 @@ const STACKS: { stack: string; framework: RegExp }[] = [
   { stack: "sinatra", framework: /^Sinatra/ },
   { stack: "axum", framework: /^Axum/ },
   { stack: "aspnet", framework: /^ASP\.NET Core/ },
+  // XW8: every framework the packs map now has its own four-hole app and safe twin
+  { stack: "go-chi", framework: /^chi/ },
+  { stack: "go-echo", framework: /^Echo/ },
+  { stack: "go-fiber", framework: /^Fiber/ },
+  { stack: "django", framework: /^Django/ },
+  { stack: "symfony", framework: /^Symfony/ },
+  { stack: "ktor", framework: /^Ktor/ },
+  { stack: "actix", framework: /^Actix Web/ },
+  { stack: "rails", framework: /^Rails/ },
+  { stack: "aspnet-controllers", framework: /^ASP\.NET Core/ },
 ];
 
 for (const { stack, framework } of STACKS) {

@@ -78,7 +78,7 @@ const ALLOW_ANY = /\bpermission_classes\s*=\s*[[(]\s*AllowAny\s*,?\s*[\])]|@perm
 const OWNER_MENTION = /\b(user_id|owner_id|created_by|created_by_id|author_id|account_id|tenant_id|org_id|organization_id|workspace_id)\b|\b(self\.request\.user|request\.user|current_user|g\.user)\b/;
 const OWNER_KEY = "(?:user|owner|author|created_by|account|tenant|org|organization|workspace)(?:_id)?";
 const SIGNED_IN = ["self\\.request\\.user", "request\\.user", "current_user", "g\\.user", "request\\.auth"];
-const DB_BY_ID = /\.objects\.(get|filter|update|delete|select_for_update)\b|\bget_object_or_404\s*\(|\.query\.(get|filter_by|filter|get_or_404)\b|\b(session|db)\.(get|query|execute|delete|scalar|scalars)\s*\(|\.(find_one|find_one_and_update|find_one_and_delete|delete_one|update_one)\s*\(|\bcursor\.execute\s*\(|\.get_or_404\s*\(|\bselect\s*\(/;
+const DB_BY_ID = /\.objects\.(get|filter|update|delete|select_for_update)\b|\bget_object_or_404\s*\(|\.query\.(get|filter_by|filter|get_or_404)\b|\b(session|db)\.(get|query|execute|delete|scalar|scalars)\s*\(|\.(find_one|find_one_and_update|find_one_and_delete|delete_one|update_one)\s*\(|\bcursor\.execute\s*\(|\b\w*(?:cursor|cur)\.(?:execute|executemany)\s*\(|\bconnection\.cursor\s*\(|\.get_or_404\s*\(|\bselect\s*\(/;
 
 const MONEY = /\bstripe\.|\bpaddle\b|\bPaymentIntent\b|\bcheckout\.Session\b|\bCharge\.create\b|\bRefund\.create\b|\bSubscription\.(create|modify|delete)\b/i;
 const CREDITS = /\bcredits?\b|\bcredit_balance\b|\bbalance\b|\bquota\b|\bremaining_credits\b|\btokens_remaining\b/i;
