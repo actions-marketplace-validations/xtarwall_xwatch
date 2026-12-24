@@ -9,12 +9,19 @@
   argument list, owner-scoped query) gives 0 findings. Before this, the Express app showed 1 of 4 and Go net/http routes
   were not checked.
 - **New local code checks, run on every language pack:** command injection (CWE-78), server-side request forgery
-  (CWE-918), path traversal (CWE-22) and SQL joined from request input (CWE-89, until now JavaScript / TypeScript only).
+  (CWE-918), path traversal (CWE-22) and SQL joined from request input (CWE-89; on packs other than JavaScript /
+  TypeScript only text joined inside the query call or in a one-line assignment is seen: multi-line concatenation,
+  `sql +=` and `StringBuilder` are not detected yet).
   They read the handler's own code on your machine ("same handler, simple flow"), say "looks like" and are Suspected.
   They fail closed: when a guard is not tied to the value that reaches the call (a `normalize` alone, a check after the
   call, a check on another variable) the finding is kept at lower confidence; a handler they cannot read (over 256 KB)
-  is listed under "Not assessed". Tested on the ten stacks above for CWE-78 and CWE-918, on JavaScript / TypeScript and
-  Python for CWE-22, on JavaScript / TypeScript for CWE-89.
+  is listed under "Not assessed", and so is a handler whose body they did not read (in another file, over a pack's read
+  cap); an Express handler exported by another repo file (`ctrl.ping`, `require("./ctrl").ping`) is followed one step.
+  A deny-list name never clears SSRF; an allow-list or base-folder check clears a call only when it exits on failure or
+  encloses the call. An explicit `sh -c` is read on every pack, and Kotlin constructors without `new`. The checks stay
+  linear on large handlers (tables built once per handler). Tested on the ten stacks above for CWE-78 and CWE-918, on
+  JavaScript / TypeScript and Python for CWE-22, on JavaScript / TypeScript for CWE-89, plus the forms in
+  engine/test/xw4-review.test.ts.
 - **Routes that answer every method are checked as POST routes, not skipped:** Go `HandleFunc` / `Handle` without a
   method and gin `Any`, Django function views, Spring `@RequestMapping` without a method (decided for every method; the
   weakest answer wins), axum `any`, Next.js Pages API handlers with no method check, Laravel `Route::any`, ASP.NET Core

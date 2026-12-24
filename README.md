@@ -62,9 +62,20 @@ Also tested:
 - **Path traversal (CWE-22):** request input used as a file path, on JavaScript / TypeScript and Python handlers. A
   `normalize` / `realpath` alone does not clear it (reported at lower confidence); a prefix check or `basename` on the
   same value, before the call, does.
-- **SQL built from request input (CWE-89):** on JavaScript / TypeScript handlers.
+- **SQL built from request input (CWE-89):** on JavaScript / TypeScript handlers. On the other packs the SQL check
+  sees text joined inside the query call or in a one-line assignment passed to it; multi-line concatenation, `sql +=`
+  and `StringBuilder` / `.append` are not detected yet.
+- **Command injection (CWE-78), more forms:** an explicit shell with `-c` on every pack (`spawn("sh", ["-c", x])`,
+  `subprocess.run(["sh", "-c", x])`, Ruby `system("sh", "-c", x)`), `require("child_process").exec(..)` and a
+  promisified `execAsync(..)`; Kotlin `ProcessBuilder(..)`, `URL(x).readText()` and `File(..)` (no `new`) are read too.
+- **Not fooled by look-alike guards:** a deny-list check (`DISALLOWED_HOSTS`, `unsafeHosts`) never clears SSRF; an
+  allow-list or base-folder check clears a call only when it exits on failure or encloses the call (a base-folder check
+  also needs a resolved path and a non-literal base); anything else is kept at lower confidence.
+- **Handlers in another file:** an Express / Hono / Fastify handler exported by another file of the repo
+  (`app.get("/x", ctrl.ping)`, `require("./ctrl").ping`) is followed one step for these checks; a handler they cannot
+  read at all is listed under "Not assessed" with why.
 - The same command, SSRF, path and SQL patterns run on the Go, Java / Kotlin, PHP, Ruby, Rust and C# handlers too; only
-  the rows above count as tested claims.
+  the rows and forms above count as tested claims.
 - **Routes that answer every method are checked as POST routes,** not skipped, and the finding says so: Go
   `HandleFunc` / `Handle` without a method, Django function views, Spring `@RequestMapping` without a method, axum
   `any`, Next.js Pages API handlers with no method check, Laravel `Route::any`, ASP.NET Core `Map`, Rails
