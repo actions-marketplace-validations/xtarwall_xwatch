@@ -13,6 +13,7 @@ import { prepareRb } from "./lang/ruby/source.ts";
 import { preparePy } from "./lang/python/source.ts";
 import { prepareJvm } from "./lang/jvm/source.ts";
 import { prepareCs } from "./lang/dotnet/source.ts";
+import { preparePhp } from "./lang/php/source.ts";
 
 export type SinkKind = "cmd_injection" | "ssrf" | "path_traversal" | "sql_concat";
 /** weak = a guard-like check was found in the handler (at offset `guardAt` of the handler text): it may or may not cover
@@ -1130,14 +1131,21 @@ function defaultsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkL
 /** XW12 item 2 / XW13 items 1, 2, 5: the expressions interpolated into string literals, each prepared as code of its own
  *  with the pack's own lexer (the masked text blanks a literal's whole body, interpolations included): Kotlin
  *  `"${ping(h)}"` and raw `"""..${ping(h)}.."""`, Ruby `"#{ping(h)}"` (double quotes / backticks), Python `f"{ping(h)}"`
- *  and `f"""..{ping(h)}.."""`, C# `$"{Ping(h)}"` and `$"""..{Ping(h)}.."""`. JavaScript templates are code already. An
+ *  and `f"""..{ping(h)}.."""`, C# `$"{Ping(h)}"` and `$"""..{Ping(h)}.."""`, PHP `"{$this->ping($h)}"`, `"${f($h)}"`,
+ *  `"{${system($h)}}"` (double quotes, backticks, heredocs; 0.2.8 item 1). JavaScript templates are code already. An
  *  escaped opener (`\${`, `{{`) is literal text; a plain name (`#{h}`) is skipped (nothing in it can be a sink).
  *  unsure (the caller lists it when its text carries input; never parsed further): an interpolation that never closes
  *  within 2,000 characters; one whose brackets do not balance once lexed; one that calls something inside a literal
  *  whose kind cannot be told (a Ruby heredoc or `%Q(..)`, a C# `$$"""` raw string). Linear: each literal run is walked
  *  back once. */
-const TPL_OPEN: Partial<Record<SinkLang, RegExp>> = { jvm: /\$\{/g, ruby: /#\{/g, python: /\{/g, dotnet: /\{/g };
-const PACK_LEX: Partial<Record<SinkLang, (t: string) => { code: string; masked: string }>> = { ruby: prepareRb, python: preparePy, jvm: (t) => prepareJvm(t, true), dotnet: prepareCs };
+const TPL_OPEN: Partial<Record<SinkLang, RegExp>> = { jvm: /\$\{/g, ruby: /#\{/g, python: /\{/g, dotnet: /\{/g, php: /\{\$|\$\{/g };
+/** 0.2.8 item 1: PHP's lexer reads text before `<?php` as inline HTML, so an interpolation is lexed behind an open tag. */
+const PHP_TAG = "<?php ";
+function preparePhpExpr(t: string): { code: string; masked: string } {
+  const p = preparePhp(PHP_TAG + t);
+  return { code: p.code.slice(PHP_TAG.length), masked: p.masked.slice(PHP_TAG.length) };
+}
+const PACK_LEX: Partial<Record<SinkLang, (t: string) => { code: string; masked: string }>> = { ruby: prepareRb, python: preparePy, jvm: (t) => prepareJvm(t, true), dotnet: prepareCs, php: preparePhpExpr };
 /** an interpolation that is just a name or member chain (`h`, `user.name`, `@x`): no call, nothing to read. */
 const PLAIN_TPL = /^\s*[A-Za-z_$@][\w$@.!?]*\s*$/;
 /** something that may call: `f(`, a backtick, or a Ruby call without brackets (`system "x", h`). */
@@ -1157,7 +1165,11 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
   let after = 0, known = -1, knownQ = -1;
   for (const m of code.matchAll(re)) {
     const i = m.index!;
-    if (i < after || masked[i] !== "x" || code[i - 1] === "\\") continue;
+    if (i < after || masked[i] !== "x") continue;
+    // an escaped opener is literal text; PHP: an odd run of backslashes escapes it (`\{$h}`), an even one does not
+    // (`\\{$h}` is a backslash, then an interpolation)
+    if (lang === "php") { let b = i; while (b > 0 && code[b - 1] === "\\") b--; if ((i - b) % 2 === 1) continue; }
+    else if (code[i - 1] === "\\") continue;
     // the literal's opening quote (kept in the masked text): walk back over its blanked body (line breaks included: a
     // multi-line literal), once per run
     let j = i;
@@ -1167,7 +1179,12 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
     const quote = masked[q] ?? "";
     const triple = (quote === '"' || quote === "'") && code[q - 1] === quote && code[q - 2] === quote;
     const pfx = triple ? q - 2 : q, pre = code.slice(Math.max(0, pfx - 3), Math.max(0, pfx));
-    const kind: "read" | "plain" | "unknown" = lang === "jvm" ? (quote === '"' ? "read" : quote === "'" ? "plain" : "unknown")
+    const kind: "read" | "plain" | "unknown" = lang === "php"
+      // double quotes / backticks interpolate; a heredoc (`<<<ID`, `<<<"ID"`; the lexer keeps `<<<` and blanks the
+      // label) does, a nowdoc (`<<<'ID'`) and single quotes do not
+      ? (quote === '"' || quote === "`" ? "read" : quote === "'" ? "plain"
+        : quote === "<" && code.slice(q - 2, q + 1) === "<<<" ? (/^[ \t]*'/.test(code.slice(q + 1, q + 80)) ? "plain" : "read") : "unknown")
+      : lang === "jvm" ? (quote === '"' ? "read" : quote === "'" ? "plain" : "unknown")
       : lang === "ruby" ? (quote === '"' || quote === "`" ? "read" : quote === "'" || /%[qwi]$/.test(code.slice(Math.max(0, q - 2), q)) ? "plain" : "unknown")
       : lang === "python" ? (quote === '"' || quote === "'" ? (/(?:^|\W)(?:[fFtT][rR]?|[rR][fFtT])$/.test(pre) ? "read" : "plain") : "unknown")
       : quote === "'" ? "plain"
@@ -1176,7 +1193,8 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
       : /(?:\$@?|@\$)$/.test(pre) ? "read" : "plain";
     if (kind === "plain") continue;
     if (kind === "read" && (lang === "python" || lang === "dotnet") && code[i + 1] === "{") { after = i + 2; continue; }
-    const from = i + m[0].length, lim = Math.min(code.length, from + 2000);
+    // PHP `{$expr}` keeps its `$` (the expression is `$this->f($h)`); `${expr}` is the text after the brace
+    const from = lang === "php" && m[0] === "{$" ? i + 1 : i + m[0].length, lim = Math.min(code.length, from + 2000);
     let depth = 1, k = from;
     for (; k < lim; k++) {
       const c = code[k];
@@ -1190,7 +1208,8 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
     if (PLAIN_TPL.test(inner) || !CALLISH.test(inner)) continue;
     if (kind === "unknown") { out.push({ code: inner, masked: inner, unsure: true }); continue; }
     const p = (PACK_LEX[lang] ?? prepare)(inner);
-    if (p.code.length !== inner.length || !balanced(p.masked)) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
+    // PHP: a comment or `?>` the lexer blanked (inline HTML) would hide text: not read further, listed
+    if (p.code.length !== inner.length || !balanced(p.masked) || (lang === "php" && p.code !== inner)) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
     out.push({ code: p.code, masked: p.masked });
   }
   return out;

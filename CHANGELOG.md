@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Mapper (PHP): a call inside PHP string interpolation (`"{$this->runPing($h)}"`, `"${system($h)}"`,
+  `"{${system($h)}}"`, in double quotes, backticks and heredocs) is now read with the PHP lexer like the other
+  languages' templates (it was silently never read); single quotes and nowdocs stay quiet, an even run of backslashes
+  before `{$` no longer hides a real interpolation, and one that cannot be lined up with input lists the route as not
+  fully checked.
+
 ## 0.2.7 (24 December 2026)
 
 - Mapper: a sink inside a NESTED string template whose input name is not the first identifier is now found (the template seed also takes every tainted identifier in the raw interpolation text).
