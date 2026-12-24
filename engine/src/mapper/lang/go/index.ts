@@ -784,20 +784,31 @@ export function mapGo(files: RepoFile[]): GoMapResult {
 
   // a Use() inside a helper that receives the router (middlewares.Register(r)) may guard the helper's siblings too: it
   // reaches the router it was passed as a weak use (blocks a "none", never sets a guard)
+  // The carried mark is one bit (weak text folds to one "?"), so it is spread in ONE linear pass over the whole graph,
+  // not one walk per helper (a 6,000-helper chain made that 6,000 x 256 steps). A node takes the mark when a helper
+  // other than itself reaches it through parameter routers; each node keeps at most two distinct origins (enough to
+  // tell "only itself, round a cycle" from "someone else"), so every node is visited at most twice. No depth cap: the
+  // mark may only turn a "none" into "unknown", so spreading further is the safe side.
   const paramSet = new Set(paramNode.values());
+  const CARRIED: Use = { pos: Number.MAX_SAFE_INTEGER, file: "", mw: OVERFLOW, scoped: true };
+  const origins = new Map<number, number[]>();
+  const carriedOn = new Set<number>();
+  const cq: { p: number; from: number }[] = [];
   for (const n of paramSet) {
     if (!nodes[n].uses.length) continue;
-    const carried: Use = { pos: Number.MAX_SAFE_INTEGER, file: "", mw: nodes[n].uses.slice(0, MAX_USES).reduce((acc, u) => join2(acc, asWeak(u.mw)), EMPTY), scoped: true };
-    if (carried.mw === EMPTY) continue;
-    const seen = new Set<number>([n]);
-    const queue = nodes[n].edges.map((e) => e.parent);
-    for (let i = 0; i < queue.length && i < 256; i++) {
-      const p = queue[i];
-      if (seen.has(p)) continue;
-      seen.add(p);
-      nodes[p].uses.push(carried);
-      if (paramSet.has(p)) queue.push(...nodes[p].edges.map((e) => e.parent));
-    }
+    let weak = false;
+    for (let i = 0; i < nodes[n].uses.length && i < MAX_USES && !weak; i++) weak = asWeak(nodes[n].uses[i].mw) !== EMPTY;
+    if (!weak) continue;
+    for (const e of nodes[n].edges) cq.push({ p: e.parent, from: n });
+  }
+  for (let i = 0; i < cq.length; i++) {
+    const { p, from } = cq[i];
+    const o = origins.get(p) ?? [];
+    if (o.length >= 2 || o.includes(from)) continue;
+    o.push(from);
+    origins.set(p, o);
+    if (from !== p && !carriedOn.has(p)) { carriedOn.add(p); nodes[p].uses.push(CARRIED); }
+    if (paramSet.has(p)) for (const e of nodes[p].edges) cq.push({ p: e.parent, from });
   }
 
   /* ---------------- prefixes ---------------- */
