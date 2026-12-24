@@ -136,3 +136,18 @@ test("item 15: compound-write floods (chained, line breaks, unclosed brackets) s
     assert.ok(ms < 2000, `${name} took ${ms.toFixed(0)} ms (budget 2000 ms)`);
   }
 });
+
+/* ---------------- FIX-LIST-XW17 item 2 (23:09 review): the first line of a compound write is read whole ---------------- */
+
+test("fix 2: a single-line compound write longer than the 4000-char cap still carries input written after the cap", () => {
+  const pad = "'" + "a".repeat(5000) + "'";
+  assert.deepEqual(js(`function f(req){ let c = 'ping';\n c += ${pad} + req.query.h;\n require('child_process').exec(c); }`).kinds.filter((k) => k.includes("cmd")).length > 0, true);
+  assert.deepEqual(run(`${D}c = 'ping';\n        ${D}c .= ${pad} . ${D}h;\n        return shell_exec(${D}c);`).kinds, CMD);
+  // quiet twin: no input after the pad
+  assert.deepEqual(run(`${D}c = 'ping';\n        ${D}c .= ${pad} . 'x';\n        return shell_exec(${D}c);`), QUIET);
+});
+
+test("fix 2b: a compound write nested in a multi-line callback on a compound right-hand side is still recorded", () => {
+  const src = `function f(req){ let out = '';\n out += [1].map(function () {\n  let c = 'ping';\n  c += req.query.h;\n  require('child_process').exec(c);\n  return 1;\n }).join('');\n return out; }`;
+  assert.equal(js(src).kinds.some((k) => k.includes("cmd")), true);
+});
