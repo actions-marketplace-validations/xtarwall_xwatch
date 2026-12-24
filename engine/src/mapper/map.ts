@@ -26,7 +26,14 @@ import { mapRuby } from "./lang/ruby/index.ts";
 import { CODE_EXT, PY_ONLY, JVM_ONLY, GO_ONLY, PHP_ONLY, RS_ONLY, NET_ONLY, RB_ONLY } from "./files.ts";
 import { mapPhp } from "./lang/php/index.ts";
 import { runPack } from "./lang/pack.ts";
-import { handlerSinks, type SinkKind } from "./sinks.ts";
+import { handlerSinks, type SinkKind, type HelperFile, type SinkLang } from "./sinks.ts";
+import { preparePy } from "./lang/python/source.ts";
+import { prepareJvm } from "./lang/jvm/source.ts";
+import { prepareGo } from "./lang/go/source.ts";
+import { preparePhp } from "./lang/php/source.ts";
+import { prepareRb } from "./lang/ruby/source.ts";
+import { prepareCs } from "./lang/dotnet/source.ts";
+import { prepareRust } from "./lang/rust/source.ts";
 import { mapRust } from "./lang/rust/index.ts";
 import type { RepoSignals } from "./facts.ts";
 import type { CoverageEntry, FoundRoute, HandleEntry } from "./types.ts";
@@ -61,7 +68,7 @@ export interface MapResult {
 /** weak = a guard-like check was seen in the handler (at `guard`, "file:line" when found): lower confidence, still
  *  reported, never cleared. LOCAL ONLY. */
 export interface LocalCheckHit { kind: SinkKind; method: string; path: string; file: string; line: number; anyMethod?: boolean; weak?: boolean; guard?: string }
-export interface LocalSkip { method: string; path: string; file: string; line: number; reason: "too_large" | "unreadable" | "body_not_read" }
+export interface LocalSkip { method: string; path: string; file: string; line: number; reason: "too_large" | "unreadable" | "body_not_read" | "calls_unread" | "over_budget" }
 
 /** The language pack's framework, read from its manifests and imports (local only, never sent). Each file is tested on
  *  its own (first 64 KB, at most 400 files) with `[ \t]*` line starts, so a huge blank-line file stays linear. */
@@ -224,12 +231,30 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
   // file text is read only when a Possible finding needs its check's line (a pack's own failures stay coverage)
   const byPathFile = new Map(allFiles.map((f) => [f.path, f]));
   const byPathText = (p: string): string | undefined => { try { return byPathFile.get(p)?.text; } catch { return undefined; } };
+  // the handler's own file, prepared once with its pack's rules, so same-file helper calls can be followed (XW8)
+  const helperFiles = new Map<string, HelperFile | null>();
+  const helperFile = (path: string, lang: SinkLang): HelperFile | undefined => {
+    const key = `${lang}:${path}`;
+    if (!helperFiles.has(key)) {
+      let hf: HelperFile | null = null;
+      try {
+        const t = byPathText(path);
+        if (t !== undefined && t.length <= 4 * 256 * 1024) {
+          const s = lang === "python" ? preparePy(t) : lang === "jvm" ? prepareJvm(t, /\.kts?$/.test(path)) : lang === "go" ? prepareGo(t)
+            : lang === "php" ? preparePhp(t) : lang === "ruby" ? prepareRb(t) : lang === "dotnet" ? prepareCs(t) : lang === "rust" ? prepareRust(t) : prepare(t);
+          hf = { code: s.code, masked: s.masked };
+        }
+      } catch { hf = null; }
+      helperFiles.set(key, hf);
+    }
+    return helperFiles.get(key) ?? undefined;
+  };
   for (const x of rows) {
     const at = { method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line };
     // a handler whose body was not read (in another file, over a pack's read cap, unresolved) is listed, never passed
     const code = x.r.bodyKnown ? x.r.code : x.r.sinkCode, masked = x.r.bodyKnown ? x.r.masked : x.r.sinkMasked;
     if (code === undefined || masked === undefined || (!x.r.bodyKnown && !code)) { local.skipped.push({ ...at, reason: "body_not_read" }); continue; }
-    const s = handlerSinks(code, masked, x.r.lang ?? "js");
+    const s = handlerSinks(code, masked, x.r.lang ?? "js", helperFile(x.r.sinkFile ?? x.r.file, x.r.lang ?? "js"));
     if (s.skipped) local.skipped.push({ ...at, reason: s.skipped });
     const kinds = new Map<SinkKind, { weak: boolean; guardAt?: number }>(s.hits.map((h) => [h.kind, { weak: h.weak === true, guardAt: h.guardAt }]));
     if (!x.r.lang && buildsSqlFromInput(code, masked)) kinds.set("sql_concat", { weak: false });

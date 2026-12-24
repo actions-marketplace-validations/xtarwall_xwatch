@@ -15,7 +15,7 @@ export type SinkKind = "cmd_injection" | "ssrf" | "path_traversal" | "sql_concat
 export interface SinkHit { kind: SinkKind; weak?: true; guardAt?: number }
 /** skipped = the handler was NOT read by these checks (too large, or its text could not be lined up); the report lists
  *  the route under "Not assessed" with why, so a skip is never silent. */
-export interface SinkResult { hits: SinkHit[]; skipped?: "too_large" | "unreadable" | "calls_unread" }
+export interface SinkResult { hits: SinkHit[]; skipped?: "too_large" | "unreadable" | "calls_unread" | "over_budget" }
 /** handler bodies over this size are not read (generated or hostile code): the checks stay linear. */
 export const MAX_HANDLER_BYTES = 256 * 1024;
 export type SinkLang = "js" | "python" | "go" | "php" | "ruby" | "jvm" | "dotnet" | "rust";
@@ -264,8 +264,9 @@ function assignsOf(code: string, masked: string, lang: SinkLang, table: Int32Arr
   return out;
 }
 
-function taintedNames(code: string, masked: string, assigns: Assign[], R: Rules, lang: SinkLang): Set<string> {
-  const taint = new Set<string>(R.paramsAreInput ? inputParams(code, masked, lang) : []);
+function taintedNames(code: string, masked: string, assigns: Assign[], R: Rules, lang: SinkLang, seed?: readonly string[]): Set<string> {
+  // a helper body (XW8) starts from the parameters its caller fed request input to, never from its own signature
+  const taint = new Set<string>(seed ?? (R.paramsAreInput ? inputParams(code, masked, lang) : []));
   for (let pass = 0; pass < 3; pass++) {
     const before = taint.size;
     for (const a of assigns) {
@@ -362,11 +363,11 @@ class HandlerCtx {
   readonly masked: string;
   readonly R: Rules;
   readonly lang: SinkLang;
-  constructor(code: string, masked: string, R: Rules, lang: SinkLang) {
+  constructor(code: string, masked: string, R: Rules, lang: SinkLang, seed?: readonly string[]) {
     this.code = code; this.masked = masked; this.R = R; this.lang = lang;
     this.table = bracketTable(masked);
     this.assigns = assignsOf(code, masked, lang, this.table);
-    this.taint = taintedNames(code, masked, this.assigns, R, lang);
+    this.taint = taintedNames(code, masked, this.assigns, R, lang, seed);
     this.pathHintAt = PATH_HINT.exec(masked)?.index ?? -1;
     this.ssrfHintAt = SSRF_HINT.exec(masked)?.index ?? -1;
   }
@@ -632,14 +633,19 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): { r
  * The injection-class sinks one handler reaches with request input. `lang` is the language pack ("js" for JavaScript /
  * TypeScript). Returns each kind at most once; a handler it could not read comes back with `skipped`, never silent.
  */
-export function handlerSinks(code: string, masked: string, lang: SinkLang): SinkResult {
-  const R = RULES[lang];
+export function handlerSinks(code: string, masked: string, lang: SinkLang, file?: HelperFile): SinkResult {
   if (!code) return { hits: [] };
   if (code.length !== masked.length) return { hits: [], skipped: "unreadable" };
   if (code.length > MAX_HANDLER_BYTES) return { hits: [], skipped: "too_large" };
-  const ctx = new HandlerCtx(code, masked, R, lang);
+  const own = sinksOnce(code, masked, lang);
+  return file ? followHelpers(own, code, masked, lang, file) : own.res;
+}
+
+function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly string[]): { res: SinkResult; ctx: HandlerCtx } {
+  const R = RULES[lang];
+  const ctx = new HandlerCtx(code, masked, R, lang, seed);
   const taint = ctx.taint, table = ctx.table;
-  if (!R.source.test(masked) && taint.size === 0) return { hits: [] };
+  if (!R.source.test(masked) && taint.size === 0) return { res: { hits: [] }, ctx };
   const out = new Map<SinkKind, SinkHit>();
   const has = (a: { code: string; masked: string } | undefined) => !!a && ctx.carries(a);
   // a sink call whose argument list never closes cannot be judged: the route is listed as not fully checked
@@ -760,7 +766,172 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
     if (!q) continue;
     if (joinsSql(q, taint, R, lang) || sqlVars.has(q.masked.trim()) || (multi && multi.reaches(q))) { out.set("sql_concat", { kind: "sql_concat" }); break; }
   }
-  if (multi?.partial && !out.has("sql_concat")) unread = true;
   if (unclosed(R.sqlCalls)) unread = true;
-  return { hits: [...out.values()], ...(unread ? { skipped: "calls_unread" as const } : {}) };
+  const res: SinkResult = { hits: [...out.values()], ...(unread ? { skipped: "calls_unread" as const } : {}) };
+  // past the multi-statement reading budget: listed as not fully checked, with that reason
+  if (multi?.partial && !out.has("sql_concat")) res.skipped = "over_budget";
+  return { res, ctx };
+}
+
+/* ------------------------------------------------------------------ helper calls (XW8) ------------------------------------------------------------------ */
+
+/** The comment-free / string-blanked text of the file that holds the handler (same rules as the handler text). */
+export interface HelperFile { code: string; masked: string }
+/** helper bodies followed per handler, and how deep a chain of helpers is followed: a fixed, linear budget. A tainted
+ *  call past either is listed under "Not assessed" (over_budget), never passed as clean. */
+export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
+
+interface HelperDef { name: string; at: number; open: number; params: string[] | null; body: { start: number; end: number } | null | undefined }
+interface HelperIndex { byName: Map<string, HelperDef[]>; table: Int32Array }
+const NOT_NAME = new Set(["if", "for", "while", "switch", "catch", "synchronized", "using", "foreach", "lock", "fixed", "return", "new", "else", "throw", "case", "await", "yield", "when", "elif", "sizeof", "typeof", "function", "fn", "func", "def", "match", "loop", "unsafe", "do", "try", "in", "is", "as", "not", "and", "or"]);
+const DEFS: Record<SinkLang, RegExp> = {
+  python: /^([ \t]*)(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)[ \t]*\(/gm,
+  ruby: /^([ \t]*)def[ \t]+(?:self\.)?([A-Za-z_]\w*[!?]?)(?:[ \t]*\()?/gm,
+  go: /\bfunc[ \t]+(?:\([^()\n]{0,200}\)[ \t]*)?([A-Za-z_]\w*)[ \t]*\(/g,
+  php: /\bfunction[ \t]+&?([A-Za-z_]\w*)[ \t]*\(/g,
+  rust: /\bfn[ \t]+([A-Za-z_]\w*)[ \t]*(?:<[^>{};\n]{0,200}>)?[ \t]*\(/g,
+  js: /\bfunction[ \t]*\*?[ \t]+([A-Za-z_$][\w$]*)[ \t]*\(/g,
+  // Kotlin `fun name(`, or a Java / C# method: a name after a return type (an identifier, `>` or `]`), body `{` after
+  jvm: /\bfun[ \t]+(?:<[^>\n]{0,200}>[ \t]*)?(?:[\w.]+\.)?([A-Za-z_]\w*)[ \t]*\(|(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
+  dotnet: /(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
+};
+const helperIndex = new WeakMap<HelperFile, Map<SinkLang, HelperIndex>>();
+
+function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
+  if (file.code.length !== file.masked.length || file.masked.length > 4 * MAX_HANDLER_BYTES) return null;
+  let per = helperIndex.get(file);
+  if (!per) helperIndex.set(file, (per = new Map()));
+  let ix = per.get(lang);
+  if (ix) return ix;
+  const m = file.masked;
+  ix = { byName: new Map(), table: bracketTable(m) };
+  for (const d of m.matchAll(DEFS[lang])) {
+    const indented = lang === "python" || lang === "ruby";
+    const name = indented ? d[2] : (d[1] ?? d[2]);
+    if (!name || NOT_NAME.has(name)) continue;
+    if ((lang === "jvm" && !d[1]) || lang === "dotnet") {
+      // the word before the name must be a type, not `new` / `return` / `else` (a call or an expression)
+      const before = /([A-Za-z_]\w*)[^\w]*$/.exec(m.slice(Math.max(0, d.index! - 40), d.index!))?.[1];
+      if (before && NOT_NAME.has(before)) continue;
+    }
+    const open = d.index! + d[0].length - 1;
+    const def: HelperDef = { name, at: d.index!, open: m[open] === "(" ? open : -1, params: null, body: undefined };
+    let l = ix.byName.get(name); if (!l) ix.byName.set(name, (l = [])); l.push(def);
+  }
+  per.set(lang, ix);
+  return ix;
+}
+
+/** the parameter names of a definition, in order (self / cls / this receivers left out). */
+function paramsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): string[] {
+  if (d.params) return d.params;
+  const args = d.open >= 0 ? callArgs(file.code, file.masked, d.open, ix.table) : [];
+  const out: string[] = [];
+  for (const a of args ?? []) {
+    let t = a.masked.replace(/@[\w.]+(?:\s*\([^()]*\))?/g, " ").replace(/\[[^\]]*\]/g, " ").split("=")[0].trim();
+    t = t.replace(/^(?:final|ref|out|in|params|mut|vararg|readonly|this)\s+/, "").replace(/^[*&]+\s*/, "");
+    let n: string | undefined;
+    if (lang === "php") n = /\$[A-Za-z_]\w*/.exec(t)?.[0];
+    else if (lang === "jvm" || lang === "dotnet") n = t.includes(":") ? /^[A-Za-z_]\w*/.exec(t)?.[0] : /([A-Za-z_]\w*)\s*$/.exec(t)?.[1];
+    else n = /^[A-Za-z_$][\w$]*/.exec(t)?.[0];
+    out.push(n && !["self", "cls"].includes(n) ? n : "");
+  }
+  if (lang === "python" || lang === "rust") while (out[0] === "") out.shift(); // the receiver
+  d.params = out;
+  return out;
+}
+
+/** the body of a definition (offsets into the file), worked out on first use; null when it cannot be lined up. */
+function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): { start: number; end: number } | null {
+  if (d.body !== undefined) return d.body;
+  const m = file.masked;
+  let body: { start: number; end: number } | null = null;
+  if (lang === "python" || lang === "ruby") {
+    const indent = /^[ \t]*/.exec(m.slice(m.lastIndexOf("\n", d.at) + 1))![0].length;
+    let i = m.indexOf("\n", d.open >= 0 && ix.table[d.open] > 0 ? ix.table[d.open] : d.at);
+    let end = m.length;
+    for (let lines = 0; i >= 0 && i < m.length && lines < 4000; lines++) {
+      const ls = i + 1, le = m.indexOf("\n", ls) < 0 ? m.length : m.indexOf("\n", ls);
+      const line = m.slice(ls, le), ind = /^[ \t]*/.exec(line)![0].length;
+      if (line.trim() && ind <= indent) { end = lang === "ruby" && /^\s*end\b/.test(line) ? le : ls; break; }
+      i = le < m.length ? le : -1;
+    }
+    body = { start: d.at, end };
+  } else {
+    const close = d.open >= 0 ? ix.table[d.open] : -1;
+    if (close > 0) {
+      const after = m.slice(close + 1, close + 400);
+      const b = /^[^;{}]*?\{/.exec(after);
+      if (b) { const o = close + 1 + b[0].length - 1; const e = ix.table[o]; if (e > o) body = { start: d.at, end: e + 1 }; }
+    }
+  }
+  if (body && body.end - body.start > MAX_HANDLER_BYTES) body = null;
+  d.body = body;
+  return body;
+}
+
+const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer"]);
+const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
+
+/**
+ * Request input handed to a same-file helper (XW8): `run_ping(host)`, `fetchPreview(url)`, `$this->lookup($id)`. Each
+ * helper defined in the handler's own file and called with an argument that carries request input (or that reads the
+ * request itself) is read with those parameters as input, the same checks as a handler body, and its own helper calls
+ * are followed the same way: at most MAX_HELPERS bodies and MAX_HELPER_DEPTH deep (memoised per helper + parameters).
+ * A tainted call past that budget lists the route as not fully checked ("over_budget"). A guard-like check in the
+ * handler (an allow-list, a base-folder check) still makes a helper's SSRF / path hit Possible; a helper's own check
+ * does too (no line given, as the check sits in the helper).
+ */
+function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, masked: string, lang: SinkLang, file: HelperFile): SinkResult {
+  const ix = indexOf(file, lang);
+  if (!ix || ix.byName.size === 0) return own.res;
+  const R = RULES[lang];
+  const out = new Map<SinkKind, SinkHit>(own.res.hits.map((h) => [h.kind, h]));
+  let skipped = own.res.skipped, followed = 0, over = false;
+  const memo = new Set<string>();
+  const merge = (h: SinkHit) => {
+    const guardAt = h.kind === "ssrf" ? own.ctx.ssrfHintAt : h.kind === "path_traversal" ? own.ctx.pathHintAt : -1;
+    const hit: SinkHit = guardAt >= 0 ? { kind: h.kind, weak: true, guardAt } : h.weak ? { kind: h.kind, weak: true } : { kind: h.kind };
+    const cur = out.get(h.kind);
+    if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
+  };
+  const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, self: HelperDef | null) => {
+    const table = ctx.table;
+    for (const m of bodyMasked.matchAll(CALL)) {
+      const defs = ix.byName.get(m[1]);
+      if (!defs || defs.length !== 1 || defs[0] === self) continue; // an overloaded or ambiguous name is not followed
+      // a declaration, not a call: `def ping(`, `fun ping(`, `function ping(`, or a Java / C# `String ping(`
+      const pre = bodyMasked.slice(Math.max(0, m.index! - 40), m.index!);
+      if (/(?:^|[^\w$])(?:def|fn|func|function|fun)[ \t]+$/.test(pre)) continue;
+      const word = /([A-Za-z_]\w*[>\]?]?)[ \t]+$/.exec(pre)?.[1];
+      if (word && (lang === "jvm" || lang === "dotnet") && !CALL_WORDS.has(word)) continue;
+      const d = defs[0];
+      const open = m.index! + m[0].length - 1;
+      const args = callArgs(bodyCode, bodyMasked, open, table);
+      if (!args) continue;
+      const params = paramsOf(file, ix, d, lang);
+      const fed = new Set<string>();
+      args.forEach((a, i) => {
+        if (!ctx.carries(a)) return;
+        const kw = (lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked) : null;
+        const p = kw ? kw[1] : params[i];
+        if (p) fed.add(p);
+      });
+      const body = bodyOf(file, ix, d, lang);
+      if (!body) { if (fed.size) over = true; continue; }
+      const hCode = file.code.slice(body.start, body.end), hMasked = file.masked.slice(body.start, body.end);
+      if (fed.size === 0 && !R.source.test(hMasked)) continue;
+      const key = `${d.at}:${[...fed].sort().join(",")}`;
+      if (memo.has(key)) continue;
+      if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) { over = true; continue; }
+      memo.add(key); followed++;
+      const r = sinksOnce(hCode, hMasked, lang, [...fed]);
+      for (const h of r.res.hits) merge(h);
+      if (r.res.skipped && !skipped) skipped = r.res.skipped;
+      visit(hCode, hMasked, r.ctx, depth + 1, d);
+    }
+  };
+  visit(code, masked, own.ctx, 0, null);
+  if (over && !skipped) skipped = "over_budget";
+  return { hits: [...out.values()], ...(skipped ? { skipped } : {}) };
 }

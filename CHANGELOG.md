@@ -15,6 +15,11 @@
   `String.format`, `format!`), reaching a query call in the same handler. Placeholders with a separate parameter list
   stay quiet. JDBC `prepareStatement(text)` is now a query call. The reading has a fixed budget per handler; past it
   the route is listed under "Not assessed", never passed.
+- **Request input handed to a same-file helper function is followed, on every pack:** the helper is read with the
+  parameters its caller fed input to (same checks as a handler body), and its own helper calls the same way, up to 3
+  deep and 8 helper bodies per handler. A tainted call past that budget lists the route under "Not assessed" with the
+  reason, never as clean. A literal argument stays quiet; an allow-list check in the handler still makes a helper's
+  SSRF finding Possible.
 
 ## 0.2.6 (24 December 2026)
 

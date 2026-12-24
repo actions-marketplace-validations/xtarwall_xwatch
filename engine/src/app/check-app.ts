@@ -81,6 +81,7 @@ const REASONS: Record<string, string> = {
   local_too_large: "the local code checks (command injection, SSRF, path traversal, SQL) did not read this handler: it is over 256 KB",
   local_unreadable: "the local code checks (command injection, SSRF, path traversal, SQL) could not read this handler's text",
   local_calls_unread: "the local code checks (command injection, SSRF, path traversal, SQL) could not read a call in this handler to its end, so it was not fully checked",
+  local_over_budget: "the local code checks (command injection, SSRF, path traversal, SQL) stopped at their fixed reading budget for this handler (helper calls followed, or SQL built over many statements), so it was not fully checked",
   local_body_not_read: "the local code checks (command injection, SSRF, path traversal, SQL) did not read this handler: its body is in another file or over the read cap",
 };
 

@@ -94,6 +94,9 @@ test("rust: push_str, += and format! over several statements", () => {
 test("the multi-statement reading stays linear on a hostile handler (many continued lines)", () => {
   const big = py(...Array.from({ length: 4000 }, (_, i) => `q${i} = "SELECT a FROM t WHERE x = " + \\`), `cur.execute(q0)`);
   const t0 = performance.now();
-  sql(big, "python");
+  const p = prepare(big);
+  const r = handlerSinks(p.code, p.masked, "python");
   assert.ok(performance.now() - t0 < 2000, "took too long");
+  // past the reading budget the route is listed as not fully checked, never passed silently
+  assert.equal(r.skipped, "over_budget");
 });
