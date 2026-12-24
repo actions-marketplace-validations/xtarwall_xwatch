@@ -15,7 +15,7 @@ export type SinkKind = "cmd_injection" | "ssrf" | "path_traversal" | "sql_concat
 export interface SinkHit { kind: SinkKind; weak?: true; guardAt?: number }
 /** skipped = the handler was NOT read by these checks (too large, or its text could not be lined up); the report lists
  *  the route under "Not assessed" with why, so a skip is never silent. */
-export interface SinkResult { hits: SinkHit[]; skipped?: "too_large" | "unreadable" | "calls_unread" }
+export interface SinkResult { hits: SinkHit[]; skipped?: "too_large" | "unreadable" | "calls_unread" | "over_budget" }
 /** handler bodies over this size are not read (generated or hostile code): the checks stay linear. */
 export const MAX_HANDLER_BYTES = 256 * 1024;
 export type SinkLang = "js" | "python" | "go" | "php" | "ruby" | "jvm" | "dotnet" | "rust";
@@ -87,7 +87,7 @@ const RULES: Record<SinkLang, Rules> = {
     paramsAreInput: false,
     cmdCalls: /(?<![\w>$:])(?:shell_exec|exec|system|passthru|popen|proc_open)\s*\(/g,
     cmd: firstArgShell,
-    ssrfCalls: /(?<![\w>$])curl_init\s*\(|\bHttp::(?:get|post|put|delete)\s*\(|\$(?:client|http|guzzle)->(?:get|post|request)\s*\(/g,
+    ssrfCalls: /(?<![\w>$])curl_init\s*\(|\bHttp::(?:get|post|put|delete)\s*\(|\$(?:client|http|guzzle|httpClient)->(?:get|post|request)\s*\(|\$this->(?:client|http|guzzle|httpClient)->(?:get|post|request)\s*\(/g,
     pathCalls: /(?<![\w>$:])(?:file_get_contents|fopen|readfile|file|unlink|file_put_contents)\s*\(|\bresponse\(\)\s*->\s*(?:download|file)\s*\(/g,
     sqlCalls: /(?:->|::)(?:query|exec|prepare|raw|select|statement|unprepared|whereRaw|selectRaw)\s*\(|(?<![\w>$])mysqli_query\s*\(/g,
   },
@@ -106,9 +106,9 @@ const RULES: Record<SinkLang, Rules> = {
     cmdCalls: /\bRuntime\.getRuntime\(\)\.exec\s*\(|(?:\bnew\s+|(?<![\w.$]))ProcessBuilder\s*\(/g,
     // exec(String) is split and run; exec(<one whole array>) is argv (the program check reads element 0)
     cmd: (c) => (/ProcessBuilder/.test(c.name) ? c.args.length >= 3 && SHELL_LIT.test(c.args[0].code) && SHELL_FLAG.test(c.args[1].code) : c.args.length === 1 && !wholeArray(c.args[0].masked)),
-    ssrfCalls: /(?:\bnew\s+|(?<![\w.$]))URL\s*\(|\bURI\.create\s*\(|\bnew\s+URI\s*\(|\bnew\s+Http(?:Get|Post|Put|Delete|Head|Patch)\s*\(|\bHttpRequest\.newBuilder\s*\(|\bJsoup\.connect\s*\(|\brestTemplate\.(?:getForObject|getForEntity|exchange|postForObject|postForEntity)\s*\(|\.uri\s*\(/g,
+    ssrfCalls: /(?:\bnew\s+|(?<![\w.$]))URL\s*\(|\bURI\.create\s*\(|\bnew\s+URI\s*\(|\bnew\s+Http(?:Get|Post|Put|Delete|Head|Patch)\s*\(|\bHttpRequest\.newBuilder\s*\(|\bJsoup\.connect\s*\(|\brestTemplate\.(?:getForObject|getForEntity|exchange|postForObject|postForEntity)\s*\(|\.uri\s*\(|(?<![\w.$])(?:client|httpClient)\.(?:get|post|put|delete|request)\s*\(/g,
     pathCalls: /(?:\bnew\s+|(?<![\w.$]))File(?:InputStream|OutputStream|Reader)?\s*\(|\bFiles\.(?:readAllBytes|readString|readAllLines|newInputStream|write|delete|copy)\s*\(|\bPaths\.get\s*\(|\bPath\.of\s*\(/g,
-    sqlCalls: /\.(?:executeQuery|executeUpdate|execute|createQuery|createNativeQuery|queryForObject|queryForList|query|update)\s*\(/g,
+    sqlCalls: /\.(?:executeQuery|executeUpdate|execute|createQuery|createNativeQuery|queryForObject|queryForList|queryForMap|query|update|prepareStatement|prepareCall|addBatch)\s*\(/g,
   },
   dotnet: {
     source: /\bRequest\.(Query|Form|Headers|RouteValues|Cookies)\b|\bcontext\.Request\.(Query|Form|Headers)\b/,
@@ -212,6 +212,7 @@ const esc = (s: string) => s.replace(/[$]/g, "\\$");
 const TOKEN = /(?<![\w$.])[A-Za-z_$][\w$]*/g;
 const INTERP = /(?:\$\{|#\{|\{)\s*([A-Za-z_$][\w$]*)/g;
 const PHP_VAR = /\$[A-Za-z_]\w*/g;
+const KT_TEMPLATE = /\$([A-Za-z_]\w*)/g;
 
 /** The tainted names an expression uses: one pass over its identifiers (masked: outside strings) and its
  *  interpolations (code: a template, f-string, "#{}", PHP "$x" or C# $"{x}"); Set lookups, so it stays linear. */
@@ -221,6 +222,8 @@ function usedTaint(code: string, masked: string, taint: ReadonlySet<string>, lan
   for (const m of masked.matchAll(TOKEN)) if (taint.has(m[0])) out.push(m[0]);
   for (const m of code.matchAll(INTERP)) if (taint.has(m[1])) out.push(m[1]);
   if (lang === "php") for (const m of code.matchAll(PHP_VAR)) if (taint.has(m[0])) out.push(m[0]);
+  // Kotlin string templates without braces ("ping -c 1 $host")
+  if (lang === "jvm") for (const m of code.matchAll(KT_TEMPLATE)) if (taint.has(m[1])) out.push(m[1]);
   return out;
 }
 
@@ -261,8 +264,9 @@ function assignsOf(code: string, masked: string, lang: SinkLang, table: Int32Arr
   return out;
 }
 
-function taintedNames(code: string, masked: string, assigns: Assign[], R: Rules, lang: SinkLang): Set<string> {
-  const taint = new Set<string>(R.paramsAreInput ? inputParams(code, masked, lang) : []);
+function taintedNames(code: string, masked: string, assigns: Assign[], R: Rules, lang: SinkLang, seed?: readonly string[]): Set<string> {
+  // a helper body (XW8) starts from the parameters its caller fed request input to, never from its own signature
+  const taint = new Set<string>(seed ?? (R.paramsAreInput ? inputParams(code, masked, lang) : []));
   for (let pass = 0; pass < 3; pass++) {
     const before = taint.size;
     for (const a of assigns) {
@@ -295,7 +299,8 @@ function* calls(code: string, masked: string, re: RegExp, table: Int32Array): Ge
 function joinsSql(a: { code: string; masked: string }, taint: Set<string>, R: Rules, lang: SinkLang): boolean {
   if (!SQL_TEXT.test(a.code)) return false;
   const joined = /\+|\.format\s*\(|\bSprintf\s*\(|\bString\.format\s*\(|\bformat!\s*\(|\.concat\s*\(|(?<![%\w])%\s*[(\w]/.test(a.masked)
-    || /\bf["']|\$"|#\{|\$\{/.test(a.code) || (lang === "php" && /"[^"]*\$\w+/.test(a.code));
+    || /\bf["']|\$"|#\{|\$\{/.test(a.code) || (lang === "php" && (/"[^"]*\$\w+/.test(a.code) || PHP_DOT.test(a.masked)))
+    || (lang === "jvm" && /"[^"\n]*\$[A-Za-z_]/.test(a.code)); // PHP 'text' . $x; Kotlin "text $x"
   return joined && carries(a.code, a.masked, taint, R, lang);
 }
 
@@ -358,11 +363,11 @@ class HandlerCtx {
   readonly masked: string;
   readonly R: Rules;
   readonly lang: SinkLang;
-  constructor(code: string, masked: string, R: Rules, lang: SinkLang) {
+  constructor(code: string, masked: string, R: Rules, lang: SinkLang, seed?: readonly string[]) {
     this.code = code; this.masked = masked; this.R = R; this.lang = lang;
     this.table = bracketTable(masked);
     this.assigns = assignsOf(code, masked, lang, this.table);
-    this.taint = taintedNames(code, masked, this.assigns, R, lang);
+    this.taint = taintedNames(code, masked, this.assigns, R, lang, seed);
     this.pathHintAt = PATH_HINT.exec(masked)?.index ?? -1;
     this.ssrfHintAt = SSRF_HINT.exec(masked)?.index ?? -1;
   }
@@ -532,18 +537,159 @@ function shellForm(c: Call): Call["args"] | null {
   return null;
 }
 
+/** A text join: +, %, .format, Sprintf, String.format, format!, .concat, PHP's `.` (read over masked text). */
+const JOIN_OP = /\+|\.format\s*\(|\bSprintf\s*\(|\bString\.format\s*\(|\bformat!\s*\(|\.concat\s*\(|(?<![%\w])%\s*[(\w]/;
+const PHP_DOT = /['")\]\w]\s*\.(?![.=])\s*[$'"(\w]/;
+/** `q += x`, PHP `$q .= x`, Ruby `q << x`. */
+const AUG = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\+=|\.=|<<(?![=<]))[ \t]*/g;
+/** a builder fed piece by piece: sb.append(..) (chained too), b.WriteString(..), s.push_str(..), parts.append(..),
+ *  sb.Append / AppendFormat / AppendLine, fmt.Fprintf(&b, ..). */
+const BUILD = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\.|->)[ \t]*(?:append|Append|AppendFormat|AppendLine|WriteString|push_str|push|concat|insert|Insert|extend|add)\s*\(|\bfmt\.Fprintf\s*\(\s*&?([A-Za-z_]\w*)\s*,/g;
+/** the query text read back from a builder or a holder: `sb.toString()`, `b.String()`, `sb.ToString()`, `&q`, `q.as_str()`. */
+const READ_BACK = /^&?\s*(\$?[A-Za-z_]\w*)(?:\s*(?:\.|->)\s*(?:toString|String|ToString|to_string|as_str|toSql|getSQL|join)\s*\(\s*\))?$/;
+const MULTI_LINES = 30, MULTI_CHARS = 4000;
+/** a bare reassignment at a statement start (`sql = sql + " WHERE id = " + id`) on the packs whose assignment table only
+ *  reads declarations (JVM, .NET, Rust); never `==` or `=>`, never `this.x =` or `a.b =`. A statement also starts after
+ *  a brace-less control header's `)` (`if (x) sql = ..`), `else`, `do`, and a `case ..:` / `default:` label (XW10 item
+ *  10); a bare `:` never counts (a Kotlin `val q: String = ..` is a declaration, not a set of `String`). */
+const BARE_SET = /(?:^|[;{})]|\b(?:else|do)\b|\bcase\b[^:;\n]{0,200}:|\bdefault[ \t]*:)[ \t]*([A-Za-z_]\w*)[ \t]*=(?![=>])/gm;
+
+/** What the multi-statement reading found, read by the query-call loop. `charge` spends the shared reading budget (each
+ *  query call's text, before it is read: nested calls stay linear). partial = past the budget; unsure = a query call's
+ *  text uses a name whose statement was read only in part (cut at MULTI_LINES / MULTI_CHARS or a bracket that never
+ *  closes in the window), so the route is listed as not fully checked rather than clean. */
+interface SqlMulti { reaches: (q: { code: string; masked: string }) => boolean; charge: (n: number) => boolean; readonly partial: boolean; readonly unsure: boolean }
+
+/**
+ * SQL text built over several statements (XW8, CWE-89 on the language packs): a name that holds SQL text (assigned a
+ * SQL literal, or a builder / list given one) and is fed request input in ANOTHER statement (`q += ..`, `$q .= ..`,
+ * `q << ..`, `sb.append(..)` chains, `b.WriteString(..)`, `parts.append(..)`, `q = q + ..`), or one assignment spread
+ * over several lines (a trailing `+` / `.` / `||`, a leading `+` / `.`, a parenthesised join). The query call is hit
+ * when its text is such a name (as itself, `&q`, `sb.toString()`, `b.String()`...), or a holder joined inline
+ * (`execute(sql % uid)`). Parameters stay quiet: `sql += " AND owner_id = ?"` feeds no input to the text.
+ * XW9: a local taint set follows fragments fed input and assembled later (`cond += uid; q = "..." + cond`), and a name
+ * assigned from a joined one is joined (`q = sb.toString()`, `q = " ".join(parts)`); passes repeat until nothing changes
+ * (at most 4). Linear: each statement is read once, each pass costs its names, and everything is charged to one fixed
+ * budget; past it the handler is listed as not fully read (`partial`), never silently passed.
+ */
+function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): SqlMulti {
+  const { code, masked, table, R, lang } = ctx;
+  const st = { budget: 4 * masked.length + 100_000, partial: false, unsure: false };
+  /** set by span: the statement was cut before its real end. */
+  let cut = false;
+  /** exclusive end of the statement starting at `from`, continuation-aware and bounded. */
+  const span = (from: number): number => {
+    cut = false;
+    const lim = Math.min(masked.length, from + MULTI_CHARS);
+    let lines = 0;
+    for (let i = from; i < lim; i++) {
+      if (--st.budget < 0) { st.partial = true; cut = true; return Math.min(lim, i + 1); }
+      const ch = masked[i];
+      if (ch === "(" || ch === "[" || ch === "{") { const j = table[i]; if (j > i && j < lim) { i = j; continue; } cut = true; return lim; }
+      if (ch === ";" || ch === ")" || ch === "]" || ch === "}") return i;
+      if (ch === "\n") {
+        let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
+        let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
+        const prev = b >= from ? masked[b] : "", next = f < lim ? masked[f] : "";
+        const cont = /[+.|\\,(&]/.test(prev) || (/[+.|?]/.test(next) && !(next === "." && masked[f + 1] === "."));
+        if (!cont) return i;
+        if (++lines > MULTI_LINES) { cut = true; return i; }
+        st.budget -= f - i; i = f - 1;
+      }
+    }
+    if (lim < masked.length) cut = true;
+    return lim;
+  };
+  const piece = (s: number, e: number) => ({ code: code.slice(s, e), masked: masked.slice(s, e) });
+  /** every name an expression may use (the same reads as usedTaint), for Set lookups in each pass: a name used only
+   *  inside an interpolation (f"{q}", "#{q}", $"{q}", Kotlin "$q") counts too (XW10 item 9). */
+  const namesIn = (p: { code: string; masked: string }): string[] => {
+    const out = new Set<string>();
+    for (const m of p.masked.matchAll(TOKEN)) out.add(m[0]);
+    for (const m of p.code.matchAll(INTERP)) out.add(m[1]);
+    if (lang === "php") for (const m of p.code.matchAll(PHP_VAR)) out.add(m[0]);
+    if (lang === "jvm") for (const m of p.code.matchAll(KT_TEMPLATE)) out.add(m[1]);
+    return [...out];
+  };
+  const joinOp = (p: { code: string; masked: string }) => JOIN_OP.test(p.masked) || /\bf["']|\$"|#\{|\$\{/.test(p.code)
+    || (lang === "php" && (PHP_DOT.test(p.masked) || /"[^"\n]*\$\w+/.test(p.code))) || (lang === "jvm" && /"[^"\n]*\$[A-Za-z_]/.test(p.code));
+  type Ev = { at: number; name: string; kind: "set" | "feed"; cut: boolean; sql: boolean; src: boolean; join: boolean; names: string[] };
+  const evs: Ev[] = [];
+  const add = (at: number, name: string, kind: Ev["kind"], s: number) => {
+    const e = span(s), text = piece(s, e);
+    st.budget -= e - s;
+    evs.push({ at, name, kind, cut, sql: SQL_TEXT.test(text.code), src: R.source.test(text.masked), join: joinOp(text), names: namesIn(text) });
+  };
+  for (const a of ctx.assigns) {
+    const names = a.lhs.split(",").map((t) => t.trim()).filter((n) => IDENT.test(n) || /^\$\w+$/.test(n));
+    if (names.length === 1) add(a.index, names[0], "set", a.rhsAt);
+  }
+  if (lang === "jvm" || lang === "dotnet" || lang === "rust") for (const m of masked.matchAll(BARE_SET)) add(m.index!, m[1], "set", m.index! + m[0].length);
+  for (const m of masked.matchAll(AUG)) add(m.index!, m[1], "feed", m.index! + m[0].length);
+  // from the call's "(" (chained appends ride along), past the receiver
+  for (const m of masked.matchAll(BUILD)) add(m.index!, m[1] ?? m[2], "feed", m.index! + m[0].length - (m[2] ? 0 : 1));
+  evs.sort((x, y) => x.at - y.at);
+  const lt = new Set<string>(ctx.taint), hold = new Set<string>(), fed = new Set<string>(), joined = new Set<string>(sqlVars), unsure = new Set<string>();
+  const any = (l: string[], s: Set<string>) => s.size > 0 && l.some((t) => s.has(t));
+  let cost = 0;
+  for (const e of evs) cost += 1 + e.names.length;
+  for (let pass = 0; pass < 4 && !st.partial; pass++) {
+    st.budget -= cost;
+    if (st.budget < 0) { st.partial = true; break; }
+    const before = lt.size + hold.size + fed.size + joined.size + unsure.size;
+    for (const e of evs) {
+      const input = e.src || any(e.names, lt);
+      if (e.cut || any(e.names, unsure)) unsure.add(e.name);
+      if (input) lt.add(e.name);
+      if (e.sql) hold.add(e.name);
+      if (e.kind === "set") {
+        // one assignment read to its real end (several lines), or `q = q + <input>` / `q = base + <input>`
+        if (input && e.join && (e.sql || any(e.names, hold))) joined.add(e.name);
+      } else {
+        if (input) fed.add(e.name);
+        if (hold.has(e.name) && fed.has(e.name)) joined.add(e.name);
+      }
+      // text taken from a joined name is joined: q = sb.toString(), q = " ".join(parts), q += cond
+      if (any(e.names, joined)) joined.add(e.name);
+    }
+    if (lt.size + hold.size + fed.size + joined.size + unsure.size === before) break;
+  }
+  const carriesLt = (q: { code: string; masked: string }) => R.source.test(q.masked) || usedTaint(q.code, q.masked, lt, lang).length > 0;
+  return {
+    get partial() { return st.partial; },
+    get unsure() { return st.unsure; },
+    charge: (n) => { st.budget -= n; if (st.budget < 0) { st.partial = true; return false; } return true; },
+    reaches: (q) => {
+      const rb = READ_BACK.exec(q.masked.trim());
+      if (rb && joined.has(rb[1])) return true;
+      const ts = namesIn(q);
+      if (any(ts, joined)) return true;
+      // SQL text (a literal, or a holder) joined inline at the call with input or a fragment fed input (XW10 item 8):
+      // execute(sql % uid), query(sql + id), sql.format(id), execute("SELECT .. WHERE " + cond) after cond += uid
+      if ((SQL_TEXT.test(q.code) || any(ts, hold)) && joinOp(q) && carriesLt(q)) return true;
+      if (any(ts, unsure)) st.unsure = true;
+      return false;
+    },
+  };
+}
+
 /**
  * The injection-class sinks one handler reaches with request input. `lang` is the language pack ("js" for JavaScript /
  * TypeScript). Returns each kind at most once; a handler it could not read comes back with `skipped`, never silent.
  */
-export function handlerSinks(code: string, masked: string, lang: SinkLang): SinkResult {
-  const R = RULES[lang];
+export function handlerSinks(code: string, masked: string, lang: SinkLang, file?: HelperFile): SinkResult {
   if (!code) return { hits: [] };
   if (code.length !== masked.length) return { hits: [], skipped: "unreadable" };
   if (code.length > MAX_HANDLER_BYTES) return { hits: [], skipped: "too_large" };
-  const ctx = new HandlerCtx(code, masked, R, lang);
+  const own = sinksOnce(code, masked, lang);
+  return file ? followHelpers(own, code, masked, lang, file) : own.res;
+}
+
+function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly string[]): { res: SinkResult; ctx: HandlerCtx } {
+  const R = RULES[lang];
+  const ctx = new HandlerCtx(code, masked, R, lang, seed);
   const taint = ctx.taint, table = ctx.table;
-  if (!R.source.test(masked) && taint.size === 0) return { hits: [] };
+  if (!R.source.test(masked) && taint.size === 0) return { res: { hits: [] }, ctx };
   const out = new Map<SinkKind, SinkHit>();
   const has = (a: { code: string; masked: string } | undefined) => !!a && ctx.carries(a);
   // a sink call whose argument list never closes cannot be judged: the route is listed as not fully checked
@@ -615,6 +761,13 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
       if (/Command::new\s*\(\s*"(?:\/bin\/)?(?:sh|bash)"\s*\)\s*\.arg\s*\(\s*"-c"\s*\)/.test(chainCode) && carries(chainCode, chainMasked, taint, R, lang)) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
     }
   }
+  // Ruby: `ping -c 1 #{host}` (masked keeps the backticks and blanks the body; the interpolation is read from code)
+  if (lang === "ruby" && !highCmd()) {
+    for (const m of masked.matchAll(/`[^`\n]{0,4000}`/g)) {
+      const s = m.index! + 1, e = m.index! + m[0].length - 1;
+      if (has({ code: code.slice(s, e), masked: masked.slice(s, e) })) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
+    }
+  }
   const jvmOpens = lang === "jvm" && /\.\s*(?:openStream|openConnection|getContent|readText|readBytes)\s*\(/.test(masked);
   // weak / strong depends only on guard words anywhere in the handler, so the first hit of a kind is final: stop there
   for (const c of calls(code, masked, R.ssrfCalls, table)) {
@@ -626,7 +779,7 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
       // URI.create(x) / new URI(x) only parsed for its parts (`.getHost()`) sends nothing (FIX-LIST 12)
       if (/^(?:URI\.create|new\s+URI)$/.test(c.name) && /^\s*\([^;{}]{0,2000}?\)\s*\.\s*(?:getHost|getScheme|getPort|getPath|getQuery|getAuthority|getUserInfo)\s*\(/.test(after)) continue;
     }
-    const urlArgs = /NewRequest|\.request$|HttpRequestMessage/.test(c.name) ? c.args.slice(0, 3) : c.args.slice(0, 1);
+    const urlArgs = /NewRequest|(?:\.|->)request$|HttpRequestMessage/.test(c.name) ? c.args.slice(0, 3) : c.args.slice(0, 1);
     const hit = ctx.ssrfHit(urlArgs);
     if (hit) { out.set("ssrf", hit); break; }
   }
@@ -651,11 +804,362 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
   for (const a of ctx.assigns) {
     if (IDENT.test(a.lhs) || /^\$\w+$/.test(a.lhs)) if (joinsSql({ code: a.rhsCode, masked: a.rhsMasked }, taint, R, lang)) sqlVars.add(a.lhs);
   }
+  const multi = lang === "js" ? null : sqlAcrossStatements(ctx, sqlVars);
   for (const c of calls(code, masked, R.sqlCalls, table)) {
     const q = c.args.find((a) => !/^\s*(ctx|context|r\.Context\(\))\s*$/.test(a.masked));
     if (!q) continue;
-    if (joinsSql(q, taint, R, lang) || sqlVars.has(q.masked.trim())) { out.set("sql_concat", { kind: "sql_concat" }); break; }
+    // each query call's text is charged before it is read, so nested calls (execute(execute(..))) stay linear
+    if (multi && !multi.charge(q.masked.length)) break;
+    if (joinsSql(q, taint, R, lang) || sqlVars.has(q.masked.trim()) || (multi && multi.reaches(q))) { out.set("sql_concat", { kind: "sql_concat" }); break; }
   }
   if (unclosed(R.sqlCalls)) unread = true;
-  return { hits: [...out.values()], ...(unread ? { skipped: "calls_unread" as const } : {}) };
+  const res: SinkResult = { hits: [...out.values()], ...(unread ? { skipped: "calls_unread" as const } : {}) };
+  // past the multi-statement reading budget, or a query built from a statement read only in part: listed as not fully
+  // checked, with that reason (never passed as clean)
+  if (multi && !out.has("sql_concat")) {
+    if (multi.partial) res.skipped = "over_budget";
+    else if (multi.unsure && !res.skipped) res.skipped = "calls_unread";
+  }
+  return { res, ctx };
+}
+
+/* ------------------------------------------------------------------ helper calls (XW8) ------------------------------------------------------------------ */
+
+/** The comment-free / string-blanked text of the file that holds the handler (same rules as the handler text). */
+export interface HelperFile { code: string; masked: string }
+/** helper bodies followed per handler, and how deep a chain of helpers is followed: a fixed, linear budget. A tainted
+ *  call past either is listed under "Not assessed" (over_budget), never passed as clean. */
+export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
+
+/** params: per parameter the names it binds (one, several when destructured, none when unreadable) and whether that
+ *  pattern was read only in part; rest = the parameter that takes any number of positional arguments (`*args`,
+ *  `...xs`, `vararg`, `params`), kwrest = Python / Ruby `**kwargs` (-1 when none). reads: the body reads the request
+ *  itself (cached per definition). decl: certainly no body (a `;` after the signature, `abstract`, an interface member,
+ *  a type declared with no body). type: a class / record / struct header (`data class UserDto(..)`, `record R(..)`). */
+interface Params { names: string[][]; partial: boolean[]; rest: number; kwrest: number; variadic: boolean }
+interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean }
+interface HelperIndex { byName: Map<string, HelperDef[]>; table: Int32Array }
+const NOT_NAME = new Set(["if", "for", "while", "switch", "catch", "synchronized", "using", "foreach", "lock", "fixed", "return", "new", "else", "throw", "case", "await", "yield", "when", "elif", "sizeof", "typeof", "function", "fn", "func", "def", "match", "loop", "unsafe", "do", "try", "in", "is", "as", "not", "and", "or"]);
+const DEFS: Record<SinkLang, RegExp> = {
+  python: /^([ \t]*)(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)[ \t]*\(/gm,
+  ruby: /^([ \t]*)def[ \t]+(?:self\.)?([A-Za-z_]\w*[!?]?)(?:[ \t]*\()?/gm,
+  go: /\bfunc[ \t]+(?:\([^()\n]{0,200}\)[ \t]*)?([A-Za-z_]\w*)[ \t]*\(/g,
+  php: /\bfunction[ \t]+&?([A-Za-z_]\w*)[ \t]*\(/g,
+  rust: /\bfn[ \t]+([A-Za-z_]\w*)[ \t]*(?:<[^>{};\n]{0,200}>)?[ \t]*\(/g,
+  js: /\bfunction[ \t]*\*?[ \t]+([A-Za-z_$][\w$]*)[ \t]*\(/g,
+  // Kotlin `fun name(`, or a Java / C# method: a name after a return type (an identifier, `>` or `]`), body `{` after
+  jvm: /\bfun[ \t]+(?:<[^>\n]{0,200}>[ \t]*)?(?:[\w.]+\.)?([A-Za-z_]\w*)[ \t]*\(|(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
+  dotnet: /(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
+};
+const helperIndex = new WeakMap<HelperFile, Map<SinkLang, HelperIndex>>();
+
+function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
+  if (file.code.length !== file.masked.length || file.masked.length > 4 * MAX_HANDLER_BYTES) return null;
+  let per = helperIndex.get(file);
+  if (!per) helperIndex.set(file, (per = new Map()));
+  let ix = per.get(lang);
+  if (ix) return ix;
+  const m = file.masked;
+  ix = { byName: new Map(), table: bracketTable(m) };
+  for (const d of m.matchAll(DEFS[lang])) {
+    const indented = lang === "python" || lang === "ruby";
+    const name = indented ? d[2] : (d[1] ?? d[2]);
+    if (!name || NOT_NAME.has(name)) continue;
+    if ((lang === "jvm" && !d[1]) || lang === "dotnet") {
+      // the word before the name must be a type, not `new` / `return` / `else` (a call or an expression)
+      const before = /([A-Za-z_]\w*)[^\w]*$/.exec(m.slice(Math.max(0, d.index! - 40), d.index!))?.[1];
+      if (before && NOT_NAME.has(before)) continue;
+      // a call inside a lambda (`x => RunPing(x)`, `() -> runPing(h)`) is not a definition
+      if (/[=-]>[ \t]*$/.test(m.slice(Math.max(0, d.index! - 12), d.index!))) continue;
+    }
+    const open = d.index! + d[0].length - 1;
+    const def: HelperDef = { name, at: d.index!, open: m[open] === "(" ? open : -1, params: null, body: undefined };
+    // a primary constructor on a type header: Kotlin `class Svc(..)` / `data class D(..)`, Java `record R(..)`, C#
+    // `record R(..)` / `class C(..)` / `record struct S(..)`
+    if ((lang === "jvm" || lang === "dotnet") && /\b(?:class|record|struct)[ \t]+$/.test(m.slice(Math.max(0, d.index! - 16), d.index!))) def.type = true;
+    let l = ix.byName.get(name); if (!l) ix.byName.set(name, (l = [])); l.push(def);
+  }
+  per.set(lang, ix);
+  return ix;
+}
+
+/** positions of `ch` outside brackets in `s` (masked text). */
+function topLevel(s: string, ch: string): number[] {
+  const out: number[] = [];
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (c === ch && depth === 0) out.push(i);
+  }
+  return out;
+}
+
+/** the names a destructuring pattern binds: `{ host, port: p, ...rest }`, `[a, b]`, Rust `(a, b)`, nested ones
+ *  (`{ opts: { host }, n }`, `[[a, b], c]`) read recursively. The pattern is the bracket opened at index 0 (a type
+ *  annotation after it, `{ a, b }: { a: string }`, is never read as names). ok = false when the bracket never closes, or
+ *  an element is neither a name nor a pattern (or nests too deep): the caller then treats the parameter as partly
+ *  unreadable, so a tainted argument for it lists the route as not fully checked (XW10 items 11, 14). */
+function destructured(t: string, depth = 0): { names: string[]; ok: boolean } {
+  const end = closeAt(t, 0, t.length + 1);
+  if (end < 0 || depth > 8) return { names: [], ok: false };
+  const obj = t[0] === "{", inner = t.slice(1, end - 1);
+  const names: string[] = [];
+  let ok = true, from = 0;
+  for (const cut of [...topLevel(inner, ","), inner.length]) {
+    let e = inner.slice(from, cut).trim();
+    from = cut + 1;
+    if (!e) continue;
+    e = e.replace(/^\.\.\./, "").replace(/^(?:mut|ref)\s+/, "").trim();
+    const eq = topLevel(e, "=").find((i) => e[i + 1] !== "=" && e[i + 1] !== ">" && e[i - 1] !== "=" && e[i - 1] !== "!");
+    if (eq !== undefined) e = e.slice(0, eq).trim();
+    if (obj) { const colon = topLevel(e, ":")[0]; if (colon !== undefined) e = e.slice(colon + 1).trim(); }
+    if (/^[{[(]/.test(e)) { const r = destructured(e, depth + 1); names.push(...r.names); ok &&= r.ok; }
+    else if (IDENT.test(e)) names.push(e);
+    else ok = false;
+  }
+  return { names, ok };
+}
+
+/** the parameters of a definition, in order (self / cls / this receivers left out). */
+function paramsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): Params {
+  if (d.params) return d.params;
+  const args = d.open >= 0 ? callArgs(file.code, file.masked, d.open, ix.table) : [];
+  const names: string[][] = [], partial: boolean[] = [];
+  let rest = -1, kwrest = -1;
+  for (const a of args ?? []) {
+    const raw = a.masked.trim();
+    const kw = (lang === "python" || lang === "ruby") && /^\*\*/.test(raw);
+    const pos = !kw && ((lang === "python" || lang === "ruby") ? /^\*/.test(raw) : /\.\.\.|^\*|\bvararg\b|^params\b/.test(raw));
+    if ((lang === "js" && /^[{[]/.test(raw)) || (lang === "rust" && /^(?:mut\s+)?\(/.test(raw))) {
+      const r = destructured(raw.replace(/^mut\s+/, ""));
+      names.push(r.names); partial.push(!r.ok);
+      continue;
+    }
+    let t = raw.replace(/@[\w.]+(?:\s*\([^()]*\))?/g, " ").replace(/\[[^\]]*\]/g, " ").split("=")[0].trim();
+    // modifiers, and Kotlin / C# primary-constructor properties (`private val host: String`)
+    t = t.replace(/^(?:(?:final|ref|out|in|params|mut|vararg|readonly|this|val|var|private|public|protected|internal|override|open)\s+)+/, "").replace(/^[*&]+\s*/, "").replace(/^\.\.\./, "");
+    let n: string | undefined;
+    if (lang === "php") n = /\$[A-Za-z_]\w*/.exec(t)?.[0];
+    else if (lang === "jvm" || lang === "dotnet") n = t.includes(":") ? /^[A-Za-z_]\w*/.exec(t)?.[0] : /([A-Za-z_]\w*)\s*$/.exec(t)?.[1];
+    else n = /^(?:mut\s+)?([A-Za-z_$][\w$]*)/.exec(t)?.[1];
+    // a receiver is not an argument at the call (Python self / cls, Rust &self, a TypeScript `this:` parameter)
+    if (n && (n === "self" || n === "cls" || (lang === "js" && n === "this"))) continue;
+    if (kw) kwrest = names.length;
+    else if (pos) rest = names.length;
+    names.push(n ? [n] : []); partial.push(false);
+  }
+  d.params = { names, partial, rest, kwrest, variadic: rest >= 0 || kwrest >= 0 };
+  return d.params;
+}
+
+/** The `{` that opens a definition's body, walking from just after its parameter list with the bracket table: result
+ *  lists and array types are jumped (`(map[string]interface{}, error)`), a Go `interface{}` / `struct{..}` is a type,
+ *  and in JavaScript / TypeScript a `{` right after `:`, `|`, `&`, `<` or `,` in a return-type annotation is a type.
+ *  -2 when there is certainly no body (XW10 item 12): a `;` after the signature (an interface / abstract method, a TS
+ *  overload signature, a C# positional record), the enclosing scope closing (`}`), or the next line starting another
+ *  declaration (a Kotlin interface member or a `data class` with no body). -1 when it cannot be lined up (an expression
+ *  body `=` / `=>`, nothing within 400 chars): ambiguous, so a tainted call to it is listed as not fully checked. */
+const NEXT_DECL = /^(?:@|(?:fun|val|var|public|private|protected|internal|override|abstract|open|sealed|class|interface|object|data|enum|record|struct|static|final|void|suspend|func|fn|pub|function|export|async|const|let|def|namespace|package|import)\b)/;
+function bodyBrace(m: string, table: Int32Array, from: number, lang: SinkLang): number {
+  const lim = Math.min(m.length, from + 400);
+  let typed = false, prev = ")";
+  for (let i = from; i < lim; i++) {
+    const ch = m[i];
+    if (ch === "\n") {
+      let f = i + 1; while (f < lim && /\s/.test(m[f])) f++;
+      if (NEXT_DECL.test(m.slice(f, f + 12))) return -2;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") continue;
+    if (ch === ";" || ch === "}") return -2;
+    if (ch === "=" && (lang === "js" || lang === "jvm" || lang === "dotnet")) return -1;
+    if (ch === ":") typed = true;
+    if (ch === "(" || ch === "[") { const j = table[i]; if (j < 0 || j >= lim) return -1; i = j; prev = m[j]; continue; }
+    if (ch === "{") {
+      const j = table[i];
+      if (j < 0) return -1;
+      const goType = lang === "go" && /\b(?:interface|struct)\s*$/.test(m.slice(Math.max(from, i - 16), i));
+      const tsType = lang === "js" && typed && /[:|&<,]/.test(prev);
+      if (goType || tsType) { if (j >= lim) return -1; i = j; prev = "}"; continue; }
+      return i;
+    }
+    prev = ch;
+  }
+  return -1;
+}
+
+/** the body of a definition (offsets into the file), worked out on first use; null when it cannot be lined up, or when
+ *  there is certainly none (then d.decl is set). */
+function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): { start: number; end: number; brace: number } | null {
+  if (d.body !== undefined) return d.body;
+  const m = file.masked;
+  let body: { start: number; end: number; brace: number } | null = null;
+  if (lang === "python" || lang === "ruby") {
+    const indent = /^[ \t]*/.exec(m.slice(m.lastIndexOf("\n", d.at) + 1))![0].length;
+    let i = m.indexOf("\n", d.open >= 0 && ix.table[d.open] > 0 ? ix.table[d.open] : d.at);
+    let end = m.length, lines = 0;
+    for (; i >= 0 && i < m.length && lines < 4000; lines++) {
+      const ls = i + 1, le = m.indexOf("\n", ls) < 0 ? m.length : m.indexOf("\n", ls);
+      const line = m.slice(ls, le), ind = /^[ \t]*/.exec(line)![0].length;
+      if (line.trim() && ind <= indent) { end = lang === "ruby" && /^\s*end\b/.test(line) ? le : ls; break; }
+      i = le < m.length ? le : -1;
+    }
+    // past the line cap without the body's end: it cannot be lined up (never the rest of the file)
+    body = lines >= 4000 ? null : { start: d.at, end, brace: -1 };
+  } else if ((lang === "jvm" || lang === "dotnet" || lang === "php") && /\babstract\b/.test(m.slice(m.lastIndexOf("\n", d.at) + 1, d.at))) {
+    d.decl = true;
+  } else {
+    const close = d.open >= 0 ? ix.table[d.open] : -1;
+    if (close > 0) {
+      const o = bodyBrace(m, ix.table, close + 1, lang), e = o >= 0 ? ix.table[o] : -1;
+      if (o === -2) d.decl = true;
+      if (o >= 0 && e > o) body = { start: d.at, end: e + 1, brace: o };
+    }
+  }
+  if (body && body.end - body.start > MAX_HANDLER_BYTES) body = null;
+  d.body = body;
+  return body;
+}
+
+/** words that may stand right before a call on the JVM / .NET packs (any other word there makes it a declaration).
+ *  `new` (decision 24 Dec): a same-file constructor is followed like a helper. */
+/** a call between a definition's parameter list and its body brace (or the end of a bodiless declaration): a supertype
+ *  call `class Svc(h: String) : Base(h)`, `record R(string Id) : Base(Id);`, `: base(h)`. Read once per definition. */
+function headerCalls(file: HelperFile, ix: HelperIndex, d: HelperDef, body: { brace: number } | null): boolean {
+  if (d.headerCall !== undefined) return d.headerCall;
+  const close = d.open >= 0 ? ix.table[d.open] : -1, m = file.masked;
+  let end = close + 1;
+  if (close < 0) end = -1;
+  else if (body && body.brace > close) end = body.brace;
+  else {
+    const lim = Math.min(m.length, close + 400);
+    while (end < lim && m[end] !== ";" && m[end] !== "\n" && m[end] !== "{") { const j = m[end] === "(" ? ix.table[end] : -1; end = j > end && j < lim ? j + 1 : end + 1; }
+  }
+  d.headerCall = end > close + 1 && /[\w$>\]?)][ \t]*\(/.test(m.slice(close + 1, end));
+  return d.headerCall;
+}
+
+const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer", "new"]);
+const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
+
+/** work units one followHelpers call may spend on call sites (1 + the argument text of each), before reading their
+ *  arguments: a handler with very many or deeply nested calls stays linear; past it the route is over_budget. */
+export const HELPER_WORK = 4 * 1024 * 1024;
+
+/**
+ * Request input handed to a same-file helper (XW8): `run_ping(host)`, `fetchPreview(url)`, `$this->lookup($id)`. Each
+ * helper defined in the handler's own file and called with an argument that carries request input (or that reads the
+ * request itself) is read with those parameters as input, the same checks as a handler body, and its own helper calls
+ * are followed the same way: at most MAX_HELPERS bodies and MAX_HELPER_DEPTH deep (memoised per helper + parameters).
+ * A tainted call past that budget lists the route as not fully checked ("over_budget"). A guard-like check in the
+ * handler (an allow-list, a base-folder check) still makes a helper's SSRF / path hit Possible; a helper's own check
+ * does too (no line given, as the check sits in the helper).
+ * XW9: which arguments carry input is decided BEFORE any exit, so a tainted call is never dropped: arguments that
+ * cannot be read, an argument no parameter takes (unless the last one is variadic), or a body that cannot be lined up
+ * make the route over_budget; an overloaded name follows every candidate; destructured parameters take the input.
+ */
+function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, masked: string, lang: SinkLang, file: HelperFile): SinkResult {
+  const ix = indexOf(file, lang);
+  if (!ix || ix.byName.size === 0) return own.res;
+  const R = RULES[lang];
+  const out = new Map<SinkKind, SinkHit>(own.res.hits.map((h) => [h.kind, h]));
+  let skipped = own.res.skipped, followed = 0, over = false, work = HELPER_WORK;
+  const memo = new Set<string>();
+  const merge = (h: SinkHit) => {
+    const guardAt = h.kind === "ssrf" ? own.ctx.ssrfHintAt : h.kind === "path_traversal" ? own.ctx.pathHintAt : -1;
+    const hit: SinkHit = guardAt >= 0 ? { kind: h.kind, weak: true, guardAt } : h.weak ? { kind: h.kind, weak: true } : { kind: h.kind };
+    const cur = out.get(h.kind);
+    if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
+  };
+  const reads = (d: HelperDef, hMasked: string) => (d.reads ??= R.source.test(hMasked));
+  const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number) => {
+    const table = ctx.table;
+    for (const m of bodyMasked.matchAll(CALL)) {
+      if (work < 0) return;
+      const defs = ix.byName.get(m[1]);
+      if (!defs) continue;
+      // a declaration, not a call: `def ping(`, `fun ping(`, `function ping(`, or a Java / C# `String ping(`
+      const pre = bodyMasked.slice(Math.max(0, m.index! - 40), m.index!);
+      if (/(?:^|[^\w$])(?:def|fn|func|function|fun)[ \t]+$/.test(pre)) continue;
+      const word = /([A-Za-z_]\w*[>\]?]?)[ \t]+$/.exec(pre)?.[1];
+      if (word && (lang === "jvm" || lang === "dotnet") && !CALL_WORDS.has(word)) continue;
+      const open = m.index! + m[0].length - 1, end = table[open];
+      // the work budget is charged before the arguments are read
+      work -= 1 + (end > open ? end - open : Math.min(4000, bodyMasked.length - open));
+      if (work < 0) { over = true; return; }
+      const args = end > open ? callArgs(bodyCode, bodyMasked, open, table) : null;
+      if (!args) {
+        // arguments that cannot be read: if the call's text carries input, the route is not fully checked
+        const e = Math.min(bodyMasked.length, open + 4000);
+        if (ctx.carries({ code: bodyCode.slice(open, e), masked: bodyMasked.slice(open, e) })) over = true;
+        continue;
+      }
+      const tainted = args.map((a) => ctx.carries(a));
+      const anyTaint = tainted.some(Boolean);
+      const kws = args.map((a) => ((lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked)?.[1] : undefined));
+      // an overloaded name: every candidate whose parameters can take these arguments, a bodiless declaration (an
+      // interface or abstract method) only when nothing else is there
+      // an argument unpacked at the call (`*xs`, `**kw`, `...xs`, Go `xs...`): which parameter takes it is unknown
+      const spread = args.map((a) => (lang === "js" || lang === "php" ? /^\s*\.\.\./ : lang === "go" ? /\.\.\.\s*$/ : lang === "python" || lang === "ruby" || lang === "jvm" ? /^\s*\*/ : /$^/).test(a.masked));
+      const fits = (d: HelperDef) => { const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean) || spread.some(Boolean); };
+      let cands = defs.length === 1 ? defs : defs.filter(fits);
+      // XW10 item 12: drop only candidates that certainly have no body (an interface / abstract declaration), and only
+      // when another one is left; a body that merely cannot be lined up stays, so a tainted call to it is listed
+      if (cands.length > 1) { const real = cands.filter((d) => bodyOf(file, ix, d, lang) || !d.decl); if (real.length) cands = real; }
+      if (cands.length === 0) { if (anyTaint) over = true; continue; }
+      for (const d of cands) {
+        const params = paramsOf(file, ix, d, lang);
+        const fed = new Set<string>();
+        let lost = false, seeded = false;
+        const take = (k: number) => { const p = params.names[k]; if (p && p.length) for (const n of p) fed.add(n); if (!p || !p.length || params.partial[k]) lost = true; };
+        args.forEach((a, i) => {
+          if (!tainted[i]) return;
+          // XW10 item 13: an unpacked argument seeds every parameter; a keyword goes to its parameter, else to
+          // **kwargs (a Python / Ruby rest) or a trailing variadic; a positional one at / after the variadic goes to it
+          if (spread[i]) { if (!seeded) { seeded = true; params.names.forEach((_, k) => take(k)); if (params.names.length === 0) lost = true; } return; }
+          const kw = kws[i];
+          if (kw) {
+            const k = params.names.findIndex((n) => n.includes(kw));
+            if (k >= 0 && k !== params.rest && k !== params.kwrest) { fed.add(kw); if (params.partial[k]) lost = true; }
+            else if (params.kwrest >= 0) take(params.kwrest);
+            else if (lang !== "python" && params.rest >= 0) take(params.rest);
+            else lost = true;
+            return;
+          }
+          const k = params.rest >= 0 && i >= params.rest ? params.rest : i;
+          if (k === params.kwrest || k >= params.names.length) lost = true;
+          else take(k);
+        });
+        if (lost) over = true; // input handed to an argument no parameter name takes (`arguments[0]`, an unreadable one)
+        const body = bodyOf(file, ix, d, lang);
+        // decision 24 Dec: a data carrier (a record / data class / type header with no body) stores values; nothing in it
+        // can reach a sink, so it is not followed and does not make the route Not assessed
+        // a call in the header after the parameter list (`: Base(host)`, C# `: base(h)`) runs code this reader does not
+        // follow: a tainted constructor call is then listed, never passed quietly
+        if ((d.type || d.decl || body) && fed.size && headerCalls(file, ix, d, body)) over = true;
+        if (!body && d.decl && d.type) continue;
+        if (!body) { if (fed.size || lost) over = true; continue; }
+        // an empty type body (`record R(String id) {}`), or a constructor / method that only assigns fields: no call in
+        // it, so nothing can reach a sink (not followed, not counted against the helper budget). Read once per definition
+        // over `code`, so a call inside a string template counts.
+        if ((lang === "jvm" || lang === "dotnet") && body.brace >= 0 && (d.inert ??= !/[\w$>\]?)][ \t]*\(|`/.test(file.code.slice(body.brace + 1, body.end - 1)))) continue;
+        const hCode = file.code.slice(body.start, body.end), hMasked = file.masked.slice(body.start, body.end);
+        if (fed.size === 0 && !reads(d, hMasked)) continue;
+        const key = `${d.at}:${[...fed].sort().join(",")}`;
+        if (memo.has(key)) continue;
+        if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) { over = true; continue; }
+        memo.add(key); followed++;
+        const r = sinksOnce(hCode, hMasked, lang, [...fed]);
+        for (const h of r.res.hits) merge(h);
+        if (r.res.skipped && !skipped) skipped = r.res.skipped;
+        visit(hCode, hMasked, r.ctx, depth + 1);
+        if (work < 0) return;
+      }
+    }
+  };
+  visit(code, masked, own.ctx, 0);
+  if (over && !skipped) skipped = "over_budget";
+  return { hits: [...out.values()], ...(skipped ? { skipped } : {}) };
 }

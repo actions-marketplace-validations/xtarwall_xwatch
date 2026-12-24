@@ -1,0 +1,4 @@
+{
+    "name": "example/app",
+    "require": { "php": "^8.2", "symfony/framework-bundle": "^7.1", "symfony/http-client": "^7.1", "symfony/process": "^7.1", "doctrine/dbal": "^4.0" }
+}

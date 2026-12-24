@@ -81,7 +81,7 @@ const SIGNED_IN = [
 ];
 const OWNER_MENTION = /\b(?:user_id|owner_id|author_id|created_by|account_id|tenant_id|team_id|org_id|organization_id|workspace_id)\b|->user\s*\(|\bAuth::(?:user|id)\b|\bauth\s*\(\s*\)\s*->\s*(?:user|id)\b|\bgetUser\s*\(|->get(?:Owner|Author)\s*\(/;
 const POLICY = /\bauthorize\w{0,20}\s*\(|\bGate::|->can(?:not)?\s*\(|\bdenyAccessUnlessGranted\s*\(|\bisGranted\s*\(/;
-const DB_BY_ID = /::(?:find|findOrFail|findMany|firstWhere|where|whereKey|destroy)\s*\(|->(?:find|findOrFail|findOneBy|findBy|firstWhere|whereKey)\s*\(|\bDB::(?:table|select|update|delete|statement)\s*\(|->getRepository\s*\(|->createQueryBuilder\s*\(|->prepare\s*\(/;
+const DB_BY_ID = /::(?:find|findOrFail|findMany|firstWhere|where|whereKey|destroy)\s*\(|->(?:find|findOrFail|findOneBy|findBy|firstWhere|whereKey)\s*\(|\bDB::(?:table|select|update|delete|statement)\s*\(|->getRepository\s*\(|->createQueryBuilder\s*\(|->prepare\s*\(|->(?:fetchAssociative|fetchAllAssociative|fetchNumeric|fetchOne|executeQuery)\s*\(/;
 
 // touches
 const MONEY = /\bStripe\\|\bStripeClient\b|\bPaymentIntent\b|->(?:charges|refunds|paymentIntents|checkout|subscriptions|invoices)\s*->|\bCashier\b|->(?:charge|refund|newSubscription|checkout|invoiceFor)\s*\(|\bpaddle\b/i;

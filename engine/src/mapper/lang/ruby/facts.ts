@@ -185,7 +185,10 @@ export function rbHandlerFacts(h: RbHandler, sig: RbSignals): HandlerFacts {
   const code = h.code + "\n" + h.extraCode;
   const tags = new Set(h.shape.filter((s) => s.startsWith("lit:")).map((s) => s.slice(4)));
   const all = [...h.guards];
-  const own = classifyText(h.masked, h.code);
+  // the action's own name is not a check (`def set_role`, `def admin_report`): blanked (same length) before reading
+  const def = /^(\s*def[ \t]+(?:self\.)?)([A-Za-z_]\w*[!?]?)/.exec(h.masked);
+  const unname = (x: string) => (def ? x.slice(0, def[1].length) + "_".repeat(def[2].length) + x.slice(def[0].length) : x);
+  const own = classifyText(unname(h.masked), unname(h.code));
   if (own !== "clear") all.push({ kind: own, weak: own === "maybe" });
   let best: GuardKind = "clear";
   for (const g of all) if (!g.weak && g.kind !== "maybe" && STRENGTH[g.kind] > STRENGTH[best]) best = g.kind;

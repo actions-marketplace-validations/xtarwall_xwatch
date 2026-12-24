@@ -123,7 +123,7 @@ function ownerFinderArgs(masked: string): string[] {
   }
   return out;
 }
-const DB_BY_ID = /\.(findById|findByIdOrNull|getById|getReferenceById|getOne|deleteById|existsById|findOne)\s*\(|\.find(First)?By\w*\s*\(|\b(jdbcTemplate|namedParameterJdbcTemplate|jdbcClient|jdbc)\w*\.\w+\s*\(|\bentityManager\.(find|createQuery|createNativeQuery)\s*\(|\.selectAll\s*\(|\.select\s*\{|\btransaction\s*\{|\bnewSuspendedTransaction\s*\{/;
+const DB_BY_ID = /\.(findById|findByIdOrNull|getById|getReferenceById|getOne|deleteById|existsById|findOne)\s*\(|\.find(First)?By\w*\s*\(|\b(jdbcTemplate|namedParameterJdbcTemplate|jdbcClient|jdbc)\w*\.\w+\s*\(|\bentityManager\.(find|createQuery|createNativeQuery)\s*\(|\.selectAll\s*\(|\.select\s*\{|\btransaction\s*\{|\bnewSuspendedTransaction\s*\{|\.(prepareStatement|executeQuery)\s*\(/;
 
 const MONEY = /\b(PaymentIntent|Charge|Refund|Subscription|Invoice|Payout|Transfer)\.(create|retrieve|update|cancel|capture|pay)\b|\b(PaymentIntent|Charge|Refund|Subscription|Payout|Transfer)CreateParams\b|\bSessionCreateParams\b|\b[sS]tripe\w*\.\w|\b[pP]addle\w*\.\w|\bpayment(Service|Gateway|Provider|Client)\w*\.\w/;
 const CREDITS = /\bcredits?\b|\bcreditBalance\b|\bbalance\b|\bquota\b|\bremainingCredits\b|\b(get|set|add|deduct|consume)(Credits?|Balance|Quota)\b/i;

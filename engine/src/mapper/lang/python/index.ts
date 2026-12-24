@@ -449,7 +449,8 @@ export function mapPython(files: RepoFile[]): PyMapResult {
       imports: pf.imports.all, bodyKnown, params: paramNames(segments), models,
     }, sig, drfView);
     adjust?.(facts);
-    found.push({ file: at.file, line: at.line, method, segments, code: handler.code, masked: handler.masked, wrappers: "", imports: pf.imports.all, bodyKnown, facts, lang: "python", ...(anyMethod ? { anyMethod } : {}) });
+    // the view lives in another file than its url rule (Django): a Possible finding's check line is looked up there
+    found.push({ file: at.file, line: at.line, method, segments, code: handler.code, masked: handler.masked, wrappers: "", imports: pf.imports.all, bodyKnown, facts, lang: "python", ...(anyMethod ? { anyMethod } : {}), ...(pf.path !== at.file ? { sinkFile: pf.path } : {}) });
   };
   const defText = (pf: PyFile, d: PyDef): Wrap => plainWrap(text(pf, { start: d.at, end: d.body.end }));
   const decText = (pf: PyFile, d: PyDef): Wrap => d.decorators.reduce((w, s) => addWrap(w, depWrap(repo, pf, s)), EMPTY);

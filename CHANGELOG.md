@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **Nine more stacks have their own stranger test app:** chi, Echo and Fiber (Go), Django, Symfony, Ktor, actix-web,
+  Rails and ASP.NET Core controllers, each with the same four holes and a safe twin. All four holes are found on every
+  one, and each safe twin gives 0 high findings (its allow-listed fetch is shown as Possible). Fixes they drove: a Rails
+  action's own name (`def set_role`) no longer reads as a sign-in check; Ruby backtick commands, Kotlin `"$name"`
+  templates, Ktor `HttpClient` calls and Symfony `$this->client->request(method, url)` are read; personal-data reads are
+  seen through Django cursors, Doctrine DBAL fetch calls and plain JDBC; a Possible finding on a Django view or a Rails
+  action names its check's line in the view / controller file.
+- **SQL joined from request input over several statements (CWE-89), on every language pack:** `sql +=`, PHP `.=`,
+  Ruby `<<`, a concatenation spread over several lines, StringBuilder / StringBuffer / strings.Builder / `push_str` /
+  a list of parts fed piece by piece, and text built over several statements (f-string, `format`, `Sprintf`,
+  `String.format`, `format!`), reaching a query call in the same handler. Placeholders with a separate parameter list
+  stay quiet. JDBC `prepareStatement(text)` is now a query call. The reading has a fixed budget per handler; past it
+  the route is listed under "Not assessed", never passed.
+- **Request input handed to a same-file helper function is followed, on every pack:** the helper is read with the
+  parameters its caller fed input to (same checks as a handler body), and its own helper calls the same way, up to 3
+  deep and 8 helper bodies per handler. A tainted call past that budget lists the route under "Not assessed" with the
+  reason, never as clean. A literal argument stays quiet; an allow-list check in the handler still makes a helper's
+  SSRF finding Possible.
+
 ## 0.2.6 (24 December 2026)
 
 - **`xwatch check` finds the real holes on ten stacks, offline.** A test app per stack (Express, Flask, FastAPI, Go
@@ -11,7 +32,7 @@
 - **New local code checks, run on every language pack:** command injection (CWE-78), server-side request forgery
   (CWE-918), path traversal (CWE-22) and SQL joined from request input (CWE-89; on packs other than JavaScript /
   TypeScript only text joined inside the query call or in a one-line assignment is seen: multi-line concatenation,
-  `sql +=` and `StringBuilder` are not detected yet).
+  `sql +=` and `StringBuilder` are not detected yet; detected since Unreleased, see above).
   They read the handler's own code on your machine ("same handler, simple flow"), say "looks like" and are Suspected.
   They fail closed: a guard-like check they recognise (an allow-list check, `basename`, a base-folder check) never
   clears a finding; it makes it **Possible** (medium, never high): "Possible: a check was seen at <file:line>; confirm

@@ -58,6 +58,15 @@ your machine. Findings are **Suspected** (read from the code, never attacked).
 | Ruby | Sinatra | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
 | Rust | Axum | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
 | C# | ASP.NET Core (minimal API) | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Go | chi | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Go | Echo | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Go | Fiber | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Python | Django | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| PHP | Symfony | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Kotlin | Ktor | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Rust | actix-web | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Ruby | Rails | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| C# | ASP.NET Core (controllers) | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
 
 **"Possible" findings.** When a local code check sees a guard-like check in the handler (an allow-list check before a
 fetch, a `basename` or a base-folder check before a file read), it does not decide for you whether that check really
@@ -70,9 +79,16 @@ no shell, a query with parameters, a URL or path with no request input in it.
 Also tested:
 - **Path traversal (CWE-22):** request input used as a file path, on JavaScript / TypeScript and Python handlers. With a
   `normalize`, `realpath`, `basename` or base-folder check in the handler it is reported as Possible.
-- **SQL built from request input (CWE-89):** on JavaScript / TypeScript handlers. On the other packs the SQL check
-  sees text joined inside the query call or in a one-line assignment passed to it; multi-line concatenation, `sql +=`
-  and `StringBuilder` / `.append` are not detected yet.
+- **SQL built from request input (CWE-89):** on JavaScript / TypeScript handlers, and on Python, Go, PHP, Ruby,
+  Java / Kotlin, C# and Rust handlers also when the text is built over several statements: `sql +=`, PHP `.=`, Ruby
+  `<<`, a concatenation spread over several lines, StringBuilder / StringBuffer / strings.Builder / `push_str` / a list
+  of parts fed piece by piece, and text built with f-strings, `format`, `Sprintf`, `String.format` or `format!` before
+  the query call. Placeholders with a separate parameter list stay quiet.
+- **Request input handed to a helper function in the same file** (`run_ping(host)`, `fetchPreview(url)`,
+  `$this->lookup($id)`): the helper is read with those parameters as input, on every pack, and its own helper calls are
+  followed up to 3 deep and 8 helper bodies per handler. Past that budget the route is listed under "Not assessed"
+  with why, never passed. An allow-list check in the handler still makes a helper's SSRF finding Possible. Helpers in
+  other files, overloaded names and Ruby methods defined without parentheses are not followed.
 - **Command injection (CWE-78), more forms:** an explicit shell with `-c` on every pack (`spawn("sh", ["-c", x])`,
   `subprocess.run(["sh", "-c", x])`, Ruby `system("sh", "-c", x)`), `require("child_process").exec(..)` and a
   promisified `execAsync(..)`; Kotlin `ProcessBuilder(..)`, `URL(x).readText()` and `File(..)` (no `new`) are read too;
@@ -277,8 +293,9 @@ wildcards (Google Cloud has no `*` permission), CloudFront, Pulumi YAML resource
 
 XWatch is not the full engine: no hosted checks on every push, no live protection, and its findings output is redacted (no proof-of-concept, only a digest prefix). The harness behind the numbers above and the ledger verifier are not public yet. None of those results come from a customer's app. [All stated gaps](https://xtarwall.com/#not-yet).
 
-The app check (`xwatch check`) reads each route handler's own code. SQL built in a repository or helper function that
-the handler calls is not seen by its local SQL check.
+The app check (`xwatch check`) reads each route handler's own code and the helper functions in the same file that it
+hands request input to (a fixed budget). SQL built in a repository or helper in another file is not seen by its local
+SQL check.
 
 ## Add it to your coding agent
 
