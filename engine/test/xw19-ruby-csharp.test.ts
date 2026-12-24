@@ -4,8 +4,8 @@
  * 3. Ruby keyword arguments to a method with no keyword parameter and no **opts arrive as one hash in the next free
  *    positional slot: `f(host: h)` to `def f(host, opts = {})` puts the hash in `host` (read, not listed). A layout
  *    where Ruby fills slots out of order (a required parameter after an optional one or a splat) stays listed.
- * 4. C# multi-dollar raw strings (`$$"""..{{Ping(h)}}.."""`) are read: n `$` = n braces open and close a hole; fewer
- *    braces are literal text. A hole that does not close with n braces is listed.
+ * 4. (removed 25 Dec, dispatcher freeze decision 01:25: C# interpolation holes behave as on main;
+ *    multi-dollar raw strings stay listed, see xw13-lastround test 2; reading them moves to 0.2.9)
  * 7. Ruby bare calls after another word: `if run_ping h`, `puts run_ping h`, `x = 1 if run_ping h`.
  * 8. Ruby bare-call continuation: a trailing `/` is a regex end only when the lexer closed a regex literal there; an
  *    unspaced `/` or `?` after `)` / `]` / `}` (or a `/` after a word) is an operator; when it cannot be told and the
@@ -48,22 +48,6 @@ test("3: the hash in host leaves opts empty (quiet); out-of-order or too many sl
   LISTED(`def run_ping(a = 1, host)\n  system("ping -c 1 " + host.to_s)\nend\n\ndef show\n  run_ping(target: params[:h])\nend\n`, "def show", "ruby");
   // more arguments than slots (Ruby raises): listed, never passed
   LISTED(hashDef("opts.to_s") + `def show\n  run_ping("a", "b", target: params[:h])\nend\n`, "def show", "ruby");
-});
-
-/* 4. C# multi-dollar raw strings */
-const svc = `public class Svc\n{\n    public static string RunPing(string host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return "";\n    }\n}\n\n`;
-const cs = (lit: string) => svc + `public class C\n{\n    [HttpGet("/x")]\n    public IActionResult Handler([FromQuery] string h)\n    {\n        return Ok(${lit});\n    }\n}\n`;
-const MK = '[HttpGet("/x")]';
-test("4: a call in a $$ raw-string hole is read (hit)", () => {
-  CMD(cs(`$$"""\n            out: {{RunPing(h)}}\n            """`), MK, "dotnet");
-  CMD(cs(`$$"""\n            {"a": {{{RunPing(h)}}}}\n            """`), MK, "dotnet");
-  CMD(cs(`$$$"""\n            out: {{{RunPing(h)}}}\n            """`), MK, "dotnet");
-});
-test("4: fewer braces than dollars are literal text; no input stays quiet; a hole that does not close is listed", () => {
-  NONE(cs(`$$"""\n            out: {RunPing(h)}\n            """`), MK, "dotnet");
-  NONE(cs(`$$$"""\n            out: {{RunPing(h)}}\n            """`), MK, "dotnet");
-  NONE(cs(`$$"""\n            out: {{RunPing("8.8.8.8")}} {{h}}\n            """`), MK, "dotnet");
-  LISTED(cs(`$$"""\n            out: {{RunPing(h)} x\n            """`), MK, "dotnet");
 });
 
 /* 7. Ruby bare calls after another word */

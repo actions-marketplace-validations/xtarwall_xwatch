@@ -18,9 +18,7 @@
   next free positional slot (`run_ping(host: h)` to `def run_ping(host, opts = {})` fills `host` and is read, where it
   was only listed); a layout where Ruby fills slots out of order (a required parameter after an optional one or a
   splat), a splat at the call, or more arguments than slots still lists the route.
-- Mapper (C#): calls inside multi-dollar raw strings (`$$"""..{{RunPing(h)}}.."""`, `$$$"""..{{{..}}}.."""`) are now
-  read (they were only listed); fewer braces than dollars are literal text, and a hole that does not close with as many
-  braces lists the route.
+- Mapper (C#): multi-dollar raw strings (`$$"""..{{RunPing(h)}}.."""`) stay listed (reading them moves to 0.2.9).
 - Mapper (Ruby): a call without brackets after another word is now read (`if run_ping h`, `unless run_ping h`,
   `puts run_ping h`, `x = 1 if run_ping h`); it was silent.
 - Mapper (Ruby): a bracket-less call's arguments that end a line in `/` or `?` are told apart by the literal, not the

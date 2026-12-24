@@ -1348,36 +1348,19 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
       : lang === "python" ? (quote === '"' || quote === "'" ? (/(?:^|\W)(?:[fFtT][rR]?|[rR][fFtT])$/.test(pre) ? "read" : "plain") : "unknown")
       : quote === "'" ? "plain"
       : quote !== '"' ? "unknown"
-      : triple ? (/\$$/.test(pre) ? "read" : "plain")
+      : triple ? (/\$\$$/.test(pre) ? "unknown" : /\$$/.test(pre) ? "read" : "plain")
       : /(?:\$@?|@\$)$/.test(pre) ? "read" : "plain";
     if (kind === "plain") continue;
-    // 0.2.9 item 4: a C# raw string with n `$` (`$$"""..{{Ping(h)}}.."""`): n braces open a hole and n close it; a
-    // shorter run of braces is literal text, and in a longer one the extra braces before the hole are literal
-    let multi = 1;
-    if (lang === "dotnet" && triple) { while (pfx - multi >= 0 && code[pfx - multi] === "$") multi++; multi--; }
-    let run = 0;
-    if (multi >= 2) { while (run < 64 && code[i + run] === "{") run++; if (run < multi) { after = i + run; continue; } }
-    else if (kind === "read" && (lang === "python" || lang === "dotnet") && code[i + 1] === "{") { after = i + 2; continue; }
+    if (kind === "read" && (lang === "python" || lang === "dotnet") && code[i + 1] === "{") { after = i + 2; continue; }
     // PHP (one-character openers, so an escaped `\{` before `${` still lets the `${` open: XW14 fix 1): `{$expr}` keeps
     // its `$` (the expression is `$this->f($h)`); `${expr}` is the text after the brace
-    const from = lang === "php" ? (m[0] === "{" ? i + 1 : i + 2) : multi >= 2 ? i + run : i + m[0].length, lim = Math.min(code.length, from + 2000);
+    const from = lang === "php" ? (m[0] === "{" ? i + 1 : i + 2) : i + m[0].length, lim = Math.min(code.length, from + 2000);
     let depth = 1, k = from;
     for (; k < lim; k++) {
       const c = code[k];
       // a quoted string inside the interpolation is jumped (PHP: across line breaks, as preparePhp reads it: XW14 fix 2)
       // (0.2.8 item 10 / XW14 fix 5: a PHP backtick string too)
       if (c === '"' || c === "'" || (c === "`" && lang === "php")) { let e = k + 1; while (e < lim && code[e] !== c && (lang === "php" || code[e] !== "\n")) e += code[e] === "\\" ? 2 : 1; k = e; continue; }
-      // XW21 item a: a C# block comment that closes within the read window and holds no brace is jumped (the call after
-      // it is read). A line comment, a block comment that does not close, or one holding a brace cannot be told from a
-      // format specifier (`{d:yyyy//MM}`, `$"{x:/*}" + $"{f(h)}" + $"{y:*/}"`): the hole is treated as unclosed, so the
-      // rest of the literal is listed as unsure (never silent)
-      if (lang === "dotnet" && c === "/" && (code[k + 1] === "*" || code[k + 1] === "/")) {
-        let e = k + 2;
-        if (code[k + 1] === "*") while (e + 1 < lim && !(code[e] === "*" && code[e + 1] === "/") && code[e] !== "{" && code[e] !== "}") e++;
-        if (code[k + 1] === "/" || e + 1 >= lim || code[e] !== "*") { k = lim; break; }
-        k = e + 1;
-        continue;
-      }
       if (c === "{") depth++;
       else if (c === "}" && --depth === 0) break;
     }
@@ -1392,34 +1375,16 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
       out.push({ code: code.slice(i, e), masked: code.slice(i, e), unsure: true }); litEnd = e;
     };
     after = k + 1;
-    // a multi-dollar hole closes with as many braces as it opened with; anything else cannot be lined up (listed)
-    if (multi >= 2 && k < lim) {
-      if (code.slice(k, k + multi) !== "}".repeat(multi)) { const t = code.slice(from, k); if (!PLAIN_TPL.test(t)) out.push({ code: t, masked: t, unsure: true }); continue; }
-      after = k + multi;
-    }
     // never decided from the truncated slice (XW14 fix 2): input written past the read window still lists the route
-    // XW21 item c: the literal is walked from the opener (a short literal ends before lim: what follows it is code, read
-    // as such), and reading resumes at the end of the text emitted for it, never at lim + 1 (a later literal in the
-    // window would be skipped); when it was emitted already (the early return), at the end of that text too.
-    // XW22 item 1: C# only (its lexer blanks nested strings and carriage returns, so the walk from the opener reaches the
-    // literal's real end). Every other language keeps the walk from lim (fail closed): a CRLF Kotlin raw string or a
-    // Python f-string with nested same-kind quotes stops the walk early, and text emitted from the opener would miss
-    // the input after it
-    if (k >= lim) {
-      if (lang === "dotnet") { toLiteralEnd(i); after = Math.max(i + 1, litEnd); } else toLiteralEnd(lim);
-      continue;
-    }
+    if (k >= lim) { toLiteralEnd(lim); continue; }
     const inner = code.slice(from, k);
     // PHP: lexed before the filters (XW14 fix 3): a comment or `?>` the lexer blanked (inline HTML) would hide text, so
     // the interpolation is not read further and is listed when it carries input (`$this->f /* c */ ($h)`). The walker
     // may have closed early on a `}` inside such a comment (`{$this->f(/* } */ $h)}`), so the unsure text runs on to the
     // end of the literal (0.2.8 item 10 / XW14 fix 5: fail closed)
-    // XW22 item 2: C# is lexed before the filters too (comments blanked), so a block comment between a name and its
-    // bracket (`RunPing /* c */ (h)`) cannot make the call look like a plain name; the filters read the lexed text
-    const lexed = lang === "php" ? preparePhpExpr(inner) : lang === "dotnet" ? prepareCs(inner) : undefined;
-    if (lang === "php" && lexed && lexed.code !== inner) { toLiteralEnd(k); continue; }
-    const probe = lang === "dotnet" && lexed ? lexed.code : inner;
-    if (PLAIN_TPL.test(probe) || !CALLISH.test(probe)) continue;
+    const lexed = lang === "php" ? preparePhpExpr(inner) : undefined;
+    if (lexed && lexed.code !== inner) { toLiteralEnd(k); continue; }
+    if (PLAIN_TPL.test(inner) || !CALLISH.test(inner)) continue;
     if (kind === "unknown") { out.push({ code: inner, masked: inner, unsure: true }); continue; }
     const p = lexed ?? (PACK_LEX[lang] ?? prepare)(inner);
     if (p.code.length !== inner.length || !balanced(p.masked)) {

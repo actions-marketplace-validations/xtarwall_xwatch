@@ -6,8 +6,8 @@
  * 2. Ruby keyword hash: an argument with a top-level `=>` (`"a" => 1`, `:host => h`) or a quoted-symbol key (`"a": 1`)
  *    belongs to the keyword hash, never to the positional arguments; a key that cannot be told goes to **opts or is
  *    listed.
- * 3. C# interpolation holes skip block and line comments: a `}}` inside a comment never closes a `$$` hole early, so a
- *    call after it is read.
+ * 3. (removed 25 Dec, dispatcher freeze decision 01:25: C# interpolation holes behave as on main;
+ *    multi-dollar raw strings stay listed, see xw13-lastround test 2; reading them moves to 0.2.9)
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -78,25 +78,4 @@ test("2: a method with keyword parameters: a symbol key is a keyword (hit); a ke
   // with **opts the pair lands there AND the route is listed (the key could bind a named keyword: fail closed)
   { const r = run(kwDef(", **o", "o.to_s") + `def show\n  run_ping("x", "t" => params[:h])\nend\n`, "def show", "ruby");
     assert.ok(r.kinds.includes("cmd_injection") && r.skipped !== undefined, JSON.stringify(r)); }
-});
-
-/* 3. C# comments inside a `$$` hole */
-const svc = `public class Svc\n{\n    public static string RunPing(string host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return "";\n    }\n}\n\n`;
-const cs = (lit: string) => svc + `public class C\n{\n    [HttpGet("/x")]\n    public IActionResult Handler([FromQuery] string h)\n    {\n        return Ok(${lit});\n    }\n}\n`;
-const MK = '[HttpGet("/x")]';
-const HIT_OR_LISTED = (src: string) => {
-  const r = run(src, MK, "dotnet");
-  assert.ok(r.kinds.includes("cmd_injection") || r.skipped === "over_budget" || r.skipped === "calls_unread", `silent:\n${src}\n${JSON.stringify(r)}`);
-};
-test("3: a `}}` inside a comment in a $$ hole never hides the call after it (hit or listed)", () => {
-  HIT_OR_LISTED(cs(`$$"""\n            out: {{ /* }} */ RunPing(h) }}\n            """`));
-  HIT_OR_LISTED(cs(`$$"""\n            out: {{ // }}\n              RunPing(h) }}\n            """`));
-  HIT_OR_LISTED(cs(`$"""\n            out: { /* } */ RunPing(h) }\n            """`));
-  // a closed block comment with no brace is jumped (hit, XW21); a line comment or a format specifier like
-  // {d:yyyy//MM} lists the rest: never silent
-  HIT_OR_LISTED(cs(`$$"""\n            out: {{RunPing(h) /* note */}}\n            """`));
-  HIT_OR_LISTED(cs(`$"{DateTime.Now:yyyy//MM} {Svc.RunPing(h)}"`));
-});
-test("3: holes with no comment and no input stay quiet", () => {
-  NONE(cs(`$$"""\n            out: {{ RunPing("8.8.8.8") }} {{h}}\n            """`), MK, "dotnet");
 });

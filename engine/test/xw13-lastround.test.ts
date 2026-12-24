@@ -78,8 +78,7 @@ test("2: a literal of unknown kind with a call on input is listed (heredoc, %Q, 
   LISTED(rping + `def show\n  h = params[:h]\n  render plain: <<~TXT\n    out: #{ping(h)}\n  TXT\nend\n`, "def show", "ruby");
   LISTED(rping + `def show\n  h = params[:h]\n  render plain: %Q(out: #{ping(h)})\nend\n`, "def show", "ruby");
   const svc = `public class Svc\n{\n    public static string RunPing(string host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return "";\n    }\n}\n\n`;
-  // 0.2.9 item 4 (XW19) SUPERSEDES the C# line here: a `$$"""` raw string is now read, so its hole is a hit
-  CMD(svc + `public class C\n{\n    [HttpGet("/x")]\n    public IActionResult Handler([FromQuery] string h)\n    {\n        return Ok($$"""\n            out: {{RunPing(h)}}\n            """);\n    }\n}\n`, '[HttpGet("/x")]', "dotnet");
+  LISTED(svc + `public class C\n{\n    [HttpGet("/x")]\n    public IActionResult Handler([FromQuery] string h)\n    {\n        return Ok($$"""\n            out: {{RunPing(h)}}\n            """);\n    }\n}\n`, '[HttpGet("/x")]', "dotnet");
 });
 test("2: unknown literals with no call, or no input, stay quiet", () => {
   NONE(rping + `def show\n  h = params[:h]\n  render plain: <<~TXT\n    out: #{h}\n  TXT\nend\n`, "def show", "ruby");
