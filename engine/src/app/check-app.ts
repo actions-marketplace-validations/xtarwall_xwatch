@@ -27,7 +27,7 @@ export type ConsentAnswer = "allow" | "not_now" | "dismissed";
 export interface AppCheckDeps {
   env: { [k: string]: string | undefined };
   homedir?: () => string;
-  mapper?: AppMapper & { last?: { coverage: CoverageEntry[]; localChecks?: LocalCheck[] } | null };
+  mapper?: AppMapper & { last?: { coverage: CoverageEntry[]; localChecks?: LocalCheck[]; anyMethod?: { file: string; line: number }[]; frameworkLabel?: string | null } | null };
   /** Ask the HUMAN (MCP elicitation). Absent = cannot ask here; the report says how to allow. */
   ask?: (message: string) => Promise<ConsentAnswer>;
   fetch?: FetchLike;
@@ -43,7 +43,7 @@ export interface AppCheckDeps {
 }
 
 /** A route a local code check flagged (mapper `localChecks`): read from code on this machine, never sent. */
-export interface LocalCheck { kind: "sql_concat"; method: string; path: string; file: string; line: number }
+export interface LocalCheck { kind: "sql_concat" | "cmd_injection" | "ssrf" | "path_traversal"; method: string; path: string; file: string; line: number; anyMethod?: boolean }
 
 /** origin (for exports only; the terminal report does not print it): "local" = a code check on this machine,
  *  "baseline" = the offline public checks, "brain" = suspected by the free Xtarwall brain. */
@@ -116,17 +116,41 @@ export function baselineFindings(s: Summary): { h: string; sev: Severity; cwe: s
   return out;
 }
 
+/** What each local code check says (public, well-known weak-spot kinds; "looks like": a simple same-handler flow). */
+const LOCAL_TEXT: Record<LocalCheck["kind"], { cwe: string; title: string; fix: string[] }> = {
+  sql_concat: { cwe: "CWE-89", title: "This route builds its database query by joining request input into the SQL text, so a caller may be able to change the query (SQL injection).", fix: [
+    "Pass request values as query parameters ($1 or ?) with the values in a separate array, never joined into the SQL text.",
+    "Or use your query builder or ORM methods, which send values apart from the query.",
+    "Check the input is the type you expect (for example a whole-number id) before the query runs.",
+  ] },
+  cmd_injection: { cwe: "CWE-78", title: "This route looks like it passes request input to a shell command, so a caller may be able to run their own commands on your server (command injection).", fix: [
+    "Do not build a shell command string from request input: call the program directly with an argument list (execFile / spawn without shell, subprocess.run([...]) without shell=True, exec.Command(\"ping\", host)).",
+    "Check the input against a strict pattern first (for example a host name or an IP address) and reject anything else.",
+    "If a library does the job (DNS lookup, image resize), use it instead of a command.",
+  ] },
+  ssrf: { cwe: "CWE-918", title: "This route looks like it fetches a URL taken from the request, so a caller may make your server call internal addresses such as cloud metadata or admin ports (server-side request forgery).", fix: [
+    "Parse the URL and allow only the hosts you expect (an allow-list), with https only.",
+    "Resolve the host and refuse private, loopback and link-local addresses (10.x, 127.x, 169.254.x, ::1) before connecting, and do not follow redirects to them.",
+    "Better still, take an id from the caller and look the URL up on your side.",
+  ] },
+  path_traversal: { cwe: "CWE-22", title: "This route looks like it opens a file path built from request input, so a caller may read or write files outside the folder you meant (path traversal).", fix: [
+    "Keep only the file name (basename) of the input, or map an id to a file name on your side.",
+    "Resolve the full path and check it still starts with your base folder before opening it.",
+    "Refuse names with \"..\", slashes or a leading drive or slash.",
+  ] },
+};
+
+export const ANY_METHOD_NOTE = "This handler answers every method, including POST.";
+
 /** Local code checks (public, well-known): they read code on this machine, so they run in both modes and are never sent. */
 export function localFindings(checks: readonly LocalCheck[]): ReportFinding[] {
-  return checks.filter((c) => c.kind === "sql_concat").map((c) => ({
-    sev: "high" as const, cwe: "CWE-89", xguardKind: true, origin: "local" as const, method: c.method, path: c.path, file: c.file, line: c.line,
-    title: "This route builds its database query by joining request input into the SQL text, so a caller may be able to change the query (SQL injection).",
-    fix: [
-      "Pass request values as query parameters ($1 or ?) with the values in a separate array, never joined into the SQL text.",
-      "Or use your query builder or ORM methods, which send values apart from the query.",
-      "Check the input is the type you expect (for example a whole-number id) before the query runs.",
-    ],
-  }));
+  return checks.filter((c) => c.kind in LOCAL_TEXT).map((c) => {
+    const t = LOCAL_TEXT[c.kind];
+    return {
+      sev: "high" as const, cwe: t.cwe, xguardKind: true, origin: "local" as const, method: c.method, path: c.path, file: c.file, line: c.line,
+      title: c.anyMethod ? `${t.title} ${ANY_METHOD_NOTE}` : t.title, fix: [...t.fix],
+    };
+  });
 }
 
 /** XWATCH_NO_TIPS=1 (or true/yes) hides the closing "When you need more" block. */
@@ -198,7 +222,9 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
   }
 
   const picture = {
-    framework: (FRAMEWORK_NAMES[built.summary.app.framework] ?? "framework not recognised") + (built.summary.app.frameworkMajor > 0 ? ` ${built.summary.app.frameworkMajor}` : ""),
+    // a language pack's framework has no name in schema v1 (the summary says "unknown"): the local label names it here
+    framework: built.summary.app.framework === "unknown" && mapper.last?.frameworkLabel ? mapper.last.frameworkLabel
+      : (FRAMEWORK_NAMES[built.summary.app.framework] ?? "framework not recognised") + (built.summary.app.frameworkMajor > 0 ? ` ${built.summary.app.frameworkMajor}` : ""),
     signIn: SIGN_IN_NAMES[built.summary.app.authProvider] ?? SIGN_IN_NAMES.unknown!,
     routes: (facts.routes ?? []).length + notAssessed.filter((n) => !n.path).length,
     money: count(facts, (t) => t.includes("money") || t.includes("credits")),
@@ -209,9 +235,11 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
   const liveRoutes = count(facts, (t) => t.some((x) => x === "money" || x === "credits" || x === "ai_call" || x === "personal_data"));
 
   const reattach = (h: string): HandleTarget | undefined => built.handles.get(h);
+  const anyMethod = new Set((mapper.last?.anyMethod ?? []).map((a) => `${a.file}:${a.line}`));
   const toReport = (f: { h: string; sev: Severity; cwe: string; title: string; fix: string[]; xguardKind?: boolean }, origin: "brain" | "baseline"): ReportFinding | null => {
     const t = reattach(f.h);
-    return t ? { sev: f.sev, cwe: f.cwe, title: f.title, fix: [...f.fix], xguardKind: f.xguardKind === true, method: t.method, path: t.path, file: t.file, line: t.line, origin } : null;
+    const title = t && t.method === "POST" && anyMethod.has(`${t.file}:${t.line}`) ? `${f.title} ${ANY_METHOD_NOTE}` : f.title;
+    return t ? { sev: f.sev, cwe: f.cwe, title, fix: [...f.fix], xguardKind: f.xguardKind === true, method: t.method, path: t.path, file: t.file, line: t.line, origin } : null;
   };
   const local = localFindings(mapper.last?.localChecks ?? []);
   const noTips = tipsHidden(deps.env);

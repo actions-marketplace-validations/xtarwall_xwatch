@@ -26,6 +26,7 @@ import { mapRuby } from "./lang/ruby/index.ts";
 import { CODE_EXT, PY_ONLY, JVM_ONLY, GO_ONLY, PHP_ONLY, RS_ONLY, NET_ONLY, RB_ONLY } from "./files.ts";
 import { mapPhp } from "./lang/php/index.ts";
 import { runPack } from "./lang/pack.ts";
+import { handlerSinks, type SinkKind } from "./sinks.ts";
 import { mapRust } from "./lang/rust/index.ts";
 import type { RepoSignals } from "./facts.ts";
 import type { CoverageEntry, FoundRoute, HandleEntry } from "./types.ts";
@@ -46,7 +47,43 @@ export interface MapResult {
    *  (Python); the payload builder reduces both to tags. */
   rawDeps: string[];
   /** LOCAL ONLY: routes a local code check flagged (they read code, so they never enter the summary or the payload). */
-  localChecks: { kind: "sql_concat"; method: string; path: string; file: string; line: number }[];
+  localChecks: LocalCheckHit[];
+  /** LOCAL ONLY: routes whose handler answers every method (checked as POST routes); the report says so. */
+  anyMethod: { file: string; line: number }[];
+  /** LOCAL ONLY: the language pack's framework in plain words ("Flask", "Go net/http"), for the terminal report when
+   *  schema v1 has no name for it (the summary's framework field stays "unknown"). null for a JavaScript app. */
+  frameworkLabel: string | null;
+}
+
+export interface LocalCheckHit { kind: SinkKind; method: string; path: string; file: string; line: number; anyMethod?: boolean }
+
+/** The language pack's framework, read from its manifests and imports (local only, never sent). */
+function packFramework(files: RepoFile[], pack: "python" | "jvm" | "go" | "php" | "rust" | "dotnet" | "ruby"): string {
+  const text = (re: RegExp, n = 400) => files.filter((f) => re.test(f.path)).slice(0, n).map((f) => f.text.slice(0, 64 * 1024)).join("\n");
+  switch (pack) {
+    case "python": {
+      const t = text(/(\.py|requirements[^/]*\.txt|pyproject\.toml|Pipfile|setup\.cfg)$/);
+      if (/^\s*(?:from|import)\s+fastapi\b/m.test(t)) return "FastAPI";
+      if (/^\s*(?:from|import)\s+django\b/m.test(t)) return "Django";
+      if (/^\s*(?:from|import)\s+flask\b/m.test(t)) return "Flask";
+      if (/^\s*(?:from|import)\s+starlette\b/m.test(t)) return "Starlette";
+      return "Python";
+    }
+    case "go": {
+      const t = text(/(^|\/)go\.mod$/);
+      if (/github\.com\/gin-gonic\/gin\b/.test(t)) return "Gin";
+      if (/github\.com\/go-chi\/chi\b/.test(t)) return "chi";
+      if (/github\.com\/labstack\/echo\b/.test(t)) return "Echo";
+      if (/github\.com\/gofiber\/fiber\b/.test(t)) return "Fiber";
+      if (/github\.com\/gorilla\/mux\b/.test(t)) return "gorilla/mux";
+      return "Go net/http";
+    }
+    case "jvm": { const t = text(/(pom\.xml|\.gradle(\.kts)?|libs\.versions\.toml)$/); return /springframework|spring-boot/.test(t) ? "Spring" : /ktor/.test(t) ? "Ktor" : "JVM"; }
+    case "php": { const t = text(/(^|\/)composer\.json$/); return /laravel\/framework/.test(t) ? "Laravel" : /symfony\//.test(t) ? "Symfony" : /slim\/slim/.test(t) ? "Slim" : "PHP"; }
+    case "rust": { const t = text(/(^|\/)Cargo\.toml$/); return /^\s*axum\b/m.test(t) ? "Axum" : /^\s*actix-web\b/m.test(t) ? "Actix Web" : /^\s*rocket\b/m.test(t) ? "Rocket" : "Rust"; }
+    case "dotnet": return "ASP.NET Core";
+    case "ruby": { const t = text(/(^|\/)Gemfile(\.lock)?$/); return /\brails\b/.test(t) ? "Rails" : /\bsinatra\b/.test(t) ? "Sinatra" : /\bhanami\b/.test(t) ? "Hanami" : "Ruby"; }
+  }
 }
 
 export class MapperInvariantError extends Error {}
@@ -80,6 +117,7 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
   const rb = runPack("ruby", allFiles, /\.rb$/, () => mapRuby(allFiles));
   // a JS framework wins the app facts; then a Python app's, then a JVM app's, then a Go app's, then a PHP app's, then a Rust app's, then a .NET app's, then a Ruby app's (framework "unknown" on schema v1)
   const pack = py.app ?? jvm.app ?? go.app ?? php.app ?? rs.app ?? net.app ?? rb.app;
+  const packName = py.app ? "python" : jvm.app ? "jvm" : go.app ? "go" : php.app ? "php" : rs.app ? "rust" : net.app ? "dotnet" : rb.app ? "ruby" : null;
   const app = jsApp.framework === "unknown" && pack ? {
     ...pack,
     authProvider: pack.authProvider !== "unknown" ? pack.authProvider : jsApp.authProvider,
@@ -187,8 +225,13 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     stats: { candidates, summarised: out.summary.routes.length, notUnderstood: uncovered.length, filesRead: allFiles.length, filesSkipped: skipped.length },
     allRoutes: rows.map((x) => ({ method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line, facts: { h: "", method: x.r.method, shape: x.shape, ...x.facts } })),
     rawDeps: [...new Set([...pkg.deps.keys(), ...py.depTags, ...jvm.depTags, ...go.depTags, ...php.depTags, ...rs.depTags, ...net.depTags, ...(rb.detected ? rb.depTags : [])])].sort(),
-    localChecks: rows.filter((x) => x.r.bodyKnown && !x.r.lang && buildsSqlFromInput(x.r.code, x.r.masked))
-      .map((x) => ({ kind: "sql_concat" as const, method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line })),
+    localChecks: rows.filter((x) => x.r.bodyKnown).flatMap((x) => {
+      const kinds = new Set<SinkKind>(handlerSinks(x.r.code, x.r.masked, x.r.lang ?? "js"));
+      if (!x.r.lang && buildsSqlFromInput(x.r.code, x.r.masked)) kinds.add("sql_concat");
+      return [...kinds].map((kind) => ({ kind, method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line, ...(x.r.anyMethod ? { anyMethod: true } : {}) }));
+    }),
+    anyMethod: rows.filter((x) => x.r.anyMethod).map((x) => ({ file: x.r.file, line: x.r.line })),
+    frameworkLabel: jsApp.framework === "unknown" && packName ? packFramework(allFiles, packName) : null,
   };
 }
 
