@@ -271,8 +271,12 @@ export function jvmFactsFor(h: JvmHandler, sig: JvmSignals): (r: JvmRoute) => Ha
   const adminHit = ADMIN_NAMED.test(scanM) || inCheck(h.masked, h.code, (m, c) => ADMIN_ATTR.test(m) || ADMIN_ROLE.test(c));
   const apiHit = APIKEY_NAMED.test(scanM) || inCheck(h.masked, h.code, (m, c) => /x-api-key/i.test(c) || /\bapi_?key\b/i.test(m));
   const sessionHit = h.ktorAuth || inCheck(h.masked, h.code, (m) => SESSION_FIXED.test(m) || ID_NULL.test(m), DENY_AUTH) || PRINCIPAL_OR_DENY.test(h.masked);
+  // the handler's own name is not a call it makes (`setRole(`, `verifyWebhook(`): blanked for the "none" test
+  const own = h.sigMasked ? /\b(\w+)\s*\(/.exec(h.sigMasked) : null;
+  const sigAt = own ? h.masked.indexOf(h.sigMasked) : -1;
+  const unnamed = own && sigAt >= 0 ? h.masked.slice(0, sigAt + own.index) + "_".repeat(own[1].length) + h.masked.slice(sigAt + own.index + own[1].length) : h.masked;
   const noneOk = h.bodyKnown && !sig.globalWeak && (ann === null || ann === "none") && !weakBlocks
-    && !authishBody(h.masked) && !authishWrap(h.wrapMasked) && !ADMIN_ATTR.test(h.masked);
+    && !authishBody(unnamed) && !authishWrap(h.wrapMasked) && !ADMIN_ATTR.test(h.masked);
 
   const money = MONEY.test(scanM), credits = CREDITS.test(h.masked), ai = AI.test(scanC);
   const dbAccess = DB_BY_ID.test(h.masked);

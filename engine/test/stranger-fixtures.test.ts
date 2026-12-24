@@ -39,6 +39,11 @@ const STACKS: { stack: string; framework: RegExp }[] = [
   { stack: "fastapi", framework: /^FastAPI/ },
   { stack: "go-nethttp", framework: /^Go net\/http/ },
   { stack: "go-gin", framework: /^Gin/ },
+  { stack: "spring", framework: /^Spring/ },
+  { stack: "laravel", framework: /^Laravel/ },
+  { stack: "sinatra", framework: /^Sinatra/ },
+  { stack: "axum", framework: /^Axum/ },
+  { stack: "aspnet", framework: /^ASP\.NET Core/ },
 ];
 
 for (const { stack, framework } of STACKS) {

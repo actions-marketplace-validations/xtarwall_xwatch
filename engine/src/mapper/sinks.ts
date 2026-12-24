@@ -96,7 +96,7 @@ const RULES: Record<SinkLang, Rules> = {
     source: /\bparams\b|\brequest\.(params|body|headers|query_string)\b/,
     paramsAreInput: false,
     cmdCalls: /(?<![\w.])(?:system|exec|spawn)\s*\(|\bOpen3\.(?:capture2|capture2e|capture3|popen3|popen2)\s*\(|\bIO\.popen\s*\(|(?<![\w.])%x\(/g,
-    cmd: (c) => c.args.length === 1 || c.name === "%x",
+    cmd: (c) => (c.args.length === 1 && !/^\s*(?:\[|%w)/.test(c.args[0].masked)) || c.name === "%x", // one array argument = argv, no shell
     ssrfCalls: /\bNet::HTTP\.(?:get|get_response|post_form)\s*\(|\bURI\.open\s*\(|\bHTTParty\.(?:get|post)\s*\(|\bFaraday\.(?:get|post)\s*\(|\bRestClient\.(?:get|post)\s*\(/g,
     pathCalls: /\bFile\.(?:read|open|write|delete|binread)\s*\(|(?<![\w.])send_file\s*\(|\bIO\.read\s*\(/g,
     sqlCalls: /\.(?:where|find_by_sql|execute|exec_query|select_all|order|joins|group|having)\s*\(/g,
@@ -106,7 +106,7 @@ const RULES: Record<SinkLang, Rules> = {
     paramsAreInput: true,
     cmdCalls: /\bRuntime\.getRuntime\(\)\.exec\s*\(|\bnew\s+ProcessBuilder\s*\(/g,
     cmd: (c) => (/ProcessBuilder/.test(c.name) ? c.args.length >= 3 && SHELL_LIT.test(c.args[0].code) && SHELL_FLAG.test(c.args[1].code) : c.args.length === 1),
-    ssrfCalls: /\bnew\s+URL\s*\(|\bURI\.create\s*\(|\brestTemplate\.(?:getForObject|getForEntity|exchange|postForObject|postForEntity)\s*\(|\.uri\s*\(/g,
+    ssrfCalls: /\bnew\s+URL\s*\(|\bHttpRequest\.newBuilder\s*\(|\bJsoup\.connect\s*\(|\brestTemplate\.(?:getForObject|getForEntity|exchange|postForObject|postForEntity)\s*\(|\.uri\s*\(/g,
     pathCalls: /\bnew\s+File(?:InputStream|OutputStream|Reader)?\s*\(|\bFiles\.(?:readAllBytes|readString|readAllLines|newInputStream|write|delete|copy)\s*\(|\bPaths\.get\s*\(|\bPath\.of\s*\(/g,
     sqlCalls: /\.(?:executeQuery|executeUpdate|execute|createQuery|createNativeQuery|queryForObject|queryForList|query|update)\s*\(/g,
   },
@@ -115,7 +115,7 @@ const RULES: Record<SinkLang, Rules> = {
     paramsAreInput: true,
     cmdCalls: /\bProcess\.Start\s*\(|\bnew\s+ProcessStartInfo\s*\(/g,
     cmd: (c) => c.args.length >= 2 && /^\s*"(?:cmd(?:\.exe)?|\/bin\/(?:ba)?sh|(?:ba)?sh|powershell(?:\.exe)?|pwsh)"\s*$/.test(c.args[0].code),
-    ssrfCalls: /(?<![\w.])\w*[cC]lient\.(?:GetAsync|PostAsync|GetStringAsync|GetStreamAsync|GetByteArrayAsync|GetFromJsonAsync|SendAsync)\s*\(|\bnew\s+HttpRequestMessage\s*\(|\bWebRequest\.Create\s*\(/g,
+    ssrfCalls: /(?<![\w.])(?:\w*[cC]lient|http)\.(?:GetAsync|PostAsync|GetStringAsync|GetStreamAsync|GetByteArrayAsync|GetFromJsonAsync|SendAsync)\s*\(|\bnew\s+HttpRequestMessage\s*\(|\bWebRequest\.Create\s*\(/g,
     pathCalls: /\b(?:System\.IO\.)?File\.(?:ReadAllText|ReadAllBytes|ReadAllLines|OpenRead|OpenWrite|WriteAllText|WriteAllBytes|Delete|Open)\s*\(|(?<![\w.])PhysicalFile\s*\(|\bnew\s+FileStream\s*\(/g,
     sqlCalls: /\.(?:FromSqlRaw|ExecuteSqlRaw|ExecuteSqlRawAsync|ExecuteReader|ExecuteNonQuery|ExecuteScalar|Query|QueryAsync|Execute|ExecuteAsync)\s*(?:<[^>]{0,80}>)?\s*\(|\bnew\s+(?:Sql|Npgsql|MySql|Sqlite)Command\s*\(/g,
   },
@@ -150,8 +150,10 @@ const NOT_INPUT = new Set(["self", "cls", "request", "req", "res", "response", "
 
 /** Handler parameters a framework fills from the request: FastAPI / Flask path params, Spring @RequestParam etc. */
 function inputParams(code: string, masked: string, lang: SinkLang): string[] {
-  const open = masked.indexOf("(");
-  if (open < 0 || open > 2000) return [];
+  // the signature's "(", after any leading annotations (@GetMapping("/x")) or attributes ([HttpGet("x")])
+  const lead = /^(?:\s*(?:@[\w.]+(?:\s*\([^()]{0,2000}\))?|\[[^\]]{0,2000}\]))*/.exec(masked)![0].length;
+  const open = masked.indexOf("(", lead);
+  if (open < 0 || open > lead + 2000) return [];
   const args = callArgs(code, masked, open) ?? [];
   const out: string[] = [];
   for (const a of args) {
@@ -364,6 +366,8 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
     }
   }
   for (const c of calls(code, masked, R.ssrfCalls)) {
+    // Java: `new URL(x)` alone sends nothing; `new URL(x).openStream()` / `.openConnection()` does
+    if (lang === "jvm" && /^new\s+URL$/.test(c.name) && !/^\s*\([^;{}]{0,2000}?\)\s*\.\s*(?:openStream|openConnection|getContent)\s*\(/.test(masked.slice(c.at + c.name.length, c.at + c.name.length + 2100))) continue;
     const urlArgs = /NewRequest|\.request$|HttpRequestMessage/.test(c.name) ? c.args.slice(0, 3) : c.args.slice(0, 1);
     const hit = ssrfHit(urlArgs, c.at, code, masked, taint, R, lang);
     if (hit) { const prev = out.get("ssrf"); if (!prev || prev.weak) out.set("ssrf", hit); if (!hit.weak) break; }
