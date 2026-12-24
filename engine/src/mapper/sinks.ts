@@ -837,7 +837,7 @@ export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
  *  itself (cached per definition). decl: certainly no body (a `;` after the signature, `abstract`, an interface member,
  *  a type declared with no body). type: a class / record / struct header (`data class UserDto(..)`, `record R(..)`). */
 interface Params { names: string[][]; partial: boolean[]; rest: number; kwrest: number; variadic: boolean }
-interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean }
+interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean }
 interface HelperIndex { byName: Map<string, HelperDef[]>; table: Int32Array }
 const NOT_NAME = new Set(["if", "for", "while", "switch", "catch", "synchronized", "using", "foreach", "lock", "fixed", "return", "new", "else", "throw", "case", "await", "yield", "when", "elif", "sizeof", "typeof", "function", "fn", "func", "def", "match", "loop", "unsafe", "do", "try", "in", "is", "as", "not", "and", "or"]);
 const DEFS: Record<SinkLang, RegExp> = {
@@ -1025,6 +1025,22 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
 
 /** words that may stand right before a call on the JVM / .NET packs (any other word there makes it a declaration).
  *  `new` (decision 24 Dec): a same-file constructor is followed like a helper. */
+/** a call between a definition's parameter list and its body brace (or the end of a bodiless declaration): a supertype
+ *  call `class Svc(h: String) : Base(h)`, `record R(string Id) : Base(Id);`, `: base(h)`. Read once per definition. */
+function headerCalls(file: HelperFile, ix: HelperIndex, d: HelperDef, body: { brace: number } | null): boolean {
+  if (d.headerCall !== undefined) return d.headerCall;
+  const close = d.open >= 0 ? ix.table[d.open] : -1, m = file.masked;
+  let end = close + 1;
+  if (close < 0) end = -1;
+  else if (body && body.brace > close) end = body.brace;
+  else {
+    const lim = Math.min(m.length, close + 400);
+    while (end < lim && m[end] !== ";" && m[end] !== "\n" && m[end] !== "{") { const j = m[end] === "(" ? ix.table[end] : -1; end = j > end && j < lim ? j + 1 : end + 1; }
+  }
+  d.headerCall = end > close + 1 && /[\w$>\]?)][ \t]*\(/.test(m.slice(close + 1, end));
+  return d.headerCall;
+}
+
 const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer", "new"]);
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
 
@@ -1120,6 +1136,9 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         const body = bodyOf(file, ix, d, lang);
         // decision 24 Dec: a data carrier (a record / data class / type header with no body) stores values; nothing in it
         // can reach a sink, so it is not followed and does not make the route Not assessed
+        // a call in the header after the parameter list (`: Base(host)`, C# `: base(h)`) runs code this reader does not
+        // follow: a tainted constructor call is then listed, never passed quietly
+        if ((d.type || d.decl || body) && fed.size && headerCalls(file, ix, d, body)) over = true;
         if (!body && d.decl && d.type) continue;
         if (!body) { if (fed.size || lost) over = true; continue; }
         // an empty type body (`record R(String id) {}`), or a constructor / method that only assigns fields: no call in

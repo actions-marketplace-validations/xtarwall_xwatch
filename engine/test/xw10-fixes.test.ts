@@ -163,3 +163,9 @@ test("ctor / spread: many calls to a large inert constructor, and many unpacked 
   run(src, "def handler", "python");
   assert.ok(performance.now() - t0 < 2000, `took too long: ${performance.now() - t0} ms`);
 });
+test("ctor: a supertype call in the header (`: Base(h)`) is never passed quietly (Kotlin, C# record)", () => {
+  CMD_OR_OVER(`open class Base(host: String) {\n    init { Runtime.getRuntime().exec("ping -c 1 " + host) }\n}\nclass Svc(host: String) : Base(host)\n\n`
+    + `fun Route.routes() {\n    get("/x") {\n        val h = call.parameters["h"]\n        Svc(h!!)\n    }\n}\n`, 'get("/x")', "jvm");
+  CMD_OR_OVER(`public record Base(string Id) { public string X() { Process.Start("/bin/sh", "-c " + Id); return ""; } }\npublic record R(string Id) : Base(Id);\n\n`
+    + `public class C\n{\n    [HttpGet("/x")]\n    public string Handler([FromQuery] string h)\n    {\n        var u = new R(h);\n        return "ok";\n    }\n}\n`, '[HttpGet("/x")]', "dotnet");
+});
