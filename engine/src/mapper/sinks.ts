@@ -189,7 +189,7 @@ function taintedNames(code: string, masked: string, R: Rules, lang: SinkLang): S
       const names = lhsM.startsWith("{") || lhsM.startsWith("[")
         ? lhsM.slice(1, -1).split(",").map((p) => p.split("=")[0].split(":").pop()!.replace(/\.\.\./, "").trim())
         : lhsM.split(",").map((p) => p.trim());
-      for (const n of names) if ((IDENT.test(n) || (lang === "php" && /^\$\w+$/.test(n))) && !NOT_INPUT.has(n) && n !== "err") taint.add(n);
+      for (const n of names) if (taint.size < 64 && ((IDENT.test(n) || (lang === "php" && /^\$\w+$/.test(n))) && !NOT_INPUT.has(n) && n !== "err")) taint.add(n);
     }
     if (taint.size === before) break;
   }
@@ -222,7 +222,8 @@ function joinsSql(a: { code: string; masked: string }, taint: Set<string>, R: Ru
  */
 export function handlerSinks(code: string, masked: string, lang: SinkLang): SinkKind[] {
   const R = RULES[lang];
-  if (!code || code.length !== masked.length) return [];
+  // a handler body over 256 KB (generated or hostile) is not read: the checks stay linear and say nothing
+  if (!code || code.length !== masked.length || code.length > 256 * 1024) return [];
   const taint = taintedNames(code, masked, R, lang);
   if (!R.source.test(masked) && taint.size === 0) return [];
   const out = new Set<SinkKind>();
