@@ -193,6 +193,9 @@ class Repo {
   private methodMemo = new Map<string, Wrap | null>();
   private convMemo = new Map<string, Wrap>();
   private sitesMemo = new Map<string, { f: CsFile; dot: number | null; arg: { start: number; end: number } | null }[] | null>();
+  /** parameter declarations named X in a file, scanned once per (file, X): every route on `app` asks for the same list,
+   *  and rescanning the whole file per route was quadratic (5k MapGet calls on one file). */
+  private paramMemo = new Map<string, RegExpMatchArray[]>();
   constructor(files: CsFile[]) {
     this.files = files;
     for (const f of files) {
@@ -316,8 +319,13 @@ class Repo {
     if (--this.budget < 0 || depth > MAX_DEPTH) return { ok: false, reason: "mount_unresolved" };
     const m = f.src.masked;
     // a parameter of the enclosing method: follow its single call site
-    const param = new RegExp(`\\(\\s*((?:[^()]{0,400},\\s*)?)(this\\s+)?([\\w.]+)\\s*\\??\\s+${name}\\s*[,)=]`, "g");
-    for (const p of m.matchAll(param)) {
+    const pk = `${f.path}\0${name}`;
+    let params = this.paramMemo.get(pk);
+    if (!params) {
+      params = [...m.matchAll(new RegExp(`\\(\\s*((?:[^()]{0,400},\\s*)?)(this\\s+)?([\\w.]+)\\s*\\??\\s+${name}\\s*[,)=]`, "g"))];
+      this.paramMemo.set(pk, params);
+    }
+    for (const p of params) {
       const open = p.index!;
       const close = f.pair[open];
       if (close < 0 || open > at) continue;
