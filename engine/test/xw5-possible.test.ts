@@ -74,6 +74,14 @@ test("3. a program name taken from the request is CWE-78 on argv calls (JS, Pyth
   assert.deepEqual(sinks(`public String f(@RequestParam String prog) throws Exception { new ProcessBuilder(prog, "-l").start(); return ""; }`, "jvm"), ["cmd_injection"]);
   assert.deepEqual(sinks(`(string cmd) => { Process.Start(cmd); return ""; }`, "dotnet"), ["cmd_injection"]);
 });
+test("3. an argv list held in a variable with a literal program is not CWE-78 (Python, .NET, Java, JS); a tainted head is", () => {
+  assert.deepEqual(sinks(`def f():\n    h = request.args.get("h")\n    cmd = ["ping", "-c", "1", h]\n    subprocess.run(cmd)\n`, "python"), []);
+  assert.deepEqual(sinks(`(string host) => { var psi = new ProcessStartInfo("ping", host); Process.Start(psi); return ""; }`, "dotnet"), []);
+  assert.deepEqual(sinks(`public String f(@RequestParam String host) throws Exception { var cmd = List.of("ping", host); new ProcessBuilder(cmd).start(); return ""; }`, "jvm"), []);
+  assert.deepEqual(sinks(`(req, res) => { const args = ["-c", "1", req.query.h]; execFile("ping", args); }`, "js"), []);
+  assert.deepEqual(sinks(`def f():\n    h = request.args.get("h")\n    cmd = [h, "-c", "1"]\n    subprocess.run(cmd)\n`, "python"), ["cmd_injection"]);
+  assert.deepEqual(sinks(`def f():\n    cmd = request.args.get("c")\n    subprocess.run(cmd)\n`, "python"), ["cmd_injection"]);
+});
 test("3. .NET ProcessStartInfo object initializer with a shell and request input is CWE-78; the safe twin form is not", () => {
   assert.deepEqual(sinks(`(string host) => { var psi = new ProcessStartInfo { FileName = "bash", Arguments = "-c \\"ping " + host + "\\"" }; Process.Start(psi); return ""; }`, "dotnet"), ["cmd_injection"]);
   assert.deepEqual(sinks(`(string host) => { var psi = new ProcessStartInfo() { FileName = host }; Process.Start(psi); return ""; }`, "dotnet"), ["cmd_injection"]);

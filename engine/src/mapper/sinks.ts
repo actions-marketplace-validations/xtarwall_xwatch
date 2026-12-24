@@ -361,6 +361,24 @@ class HandlerCtx {
     }
   }
 
+  /** An argv call given a variable (`subprocess.run(cmd)`, `Process.Start(psi)`, `new ProcessBuilder(cmd)`): when the
+   *  variable's last assignment is a list / array literal (or List.of, Arrays.asList, new ProcessStartInfo(..)), its
+   *  first element is the program. undefined when it is not such a container (the variable itself is then tested). */
+  programOf(a: { code: string; masked: string }, at: number): { code: string; masked: string } | undefined {
+    const v = a.masked.trim();
+    if (!IDENT.test(v) && !/^\$\w+$/.test(v)) return undefined;
+    this.readyPath();
+    const src = this.lastAssign(v, at);
+    if (!src) return undefined;
+    const lead = src.rhsMasked.length - src.rhsMasked.trimStart().length;
+    const m = /^(?:%w[\[(]|\[|(?:List\.of|Arrays\.asList|listOf|arrayOf|mutableListOf|new\s+ProcessStartInfo|new\s+String\s*\[\s*\]\s*)\s*[({])/.exec(src.rhsMasked.slice(lead));
+    if (!m) return undefined;
+    if (m[0].startsWith("%w")) return { code: '""', masked: '""' }; // every element of %w[...] is a literal word
+    const open = lead + m[0].length - 1;
+    const els = callArgs(src.rhsCode, src.rhsMasked, open);
+    return els?.[0];
+  }
+
   private lastAssign(v: string, before: number): Assign | null {
     const l = this.byName.get(v);
     if (!l) return null;
@@ -447,7 +465,7 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
     }
     // an argv call is certainly safe only with a literal program: a program name taken from the request runs anything
     const a0 = c.args[lang === "go" && c.name.endsWith("Context") ? 1 : 0];
-    const prog = a0 ? (elements(a0)?.[0] ?? a0) : undefined;
+    const prog = a0 ? (elements(a0)?.[0] ?? ctx.programOf(a0, c.at) ?? a0) : undefined;
     if (prog && has(prog)) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
   }
   if (unclosed(R.cmdCalls)) unread = true;
