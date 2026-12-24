@@ -233,7 +233,7 @@ export function mapGo(files: RepoFile[]): GoMapResult {
   const dmux = () => { if (defaultMux < 0) defaultMux = newNode("nethttp", true); return defaultMux; };
   /** declaration key -> the routers it returns */
   const returnedBy = new Map<string, number[]>();
-  interface RouteRec { node: number; gf: GoFile; pos: number; verb: string; methodArg: Span | null; path: Span | null; handlers: Span[]; mwArgs: Span[] }
+  interface RouteRec { node: number; gf: GoFile; pos: number; verb: string; methodArg: Span | null; mount?: boolean; path: Span | null; handlers: Span[]; mwArgs: Span[] }
   interface Link { decl: FuncDecl; child: number | null; parent: number | null; prefix: string | null; pos: number; file: string; line: number; mw: Pieces; fallback: RouteRec | null }
   const pendingLinks: Link[] = [];
   const callSites: { key: string; arg: number; node: number; pos: number; file: string }[] = [];
@@ -630,7 +630,7 @@ export function mapGo(files: RepoFile[]): GoMapResult {
           else {
             const st = args[1] ? m.slice(args[1].start, Math.min(args[1].end, args[1].start + 200)).trim() : "";
             if (st && !stdOrFramework(gf, st) && !(/^([A-Za-z_]\w*)\./.test(st) && resolveCall(gf, fn, vt, /^([\w.]+)/.exec(st)![1]).external)) opaqueMount = true;
-            routes.push({ node: cur, gf, pos: metAt, verb: "ANY", methodArg: null, path: args[0] ?? null, handlers: args[1] ? [args[1]] : [], mwArgs: [] });
+            routes.push({ node: cur, gf, pos: metAt, verb: "ANY", methodArg: null, path: args[0] ?? null, handlers: args[1] ? [args[1]] : [], mwArgs: [], mount: true });
           }
         }
         // continue the chain?
@@ -923,13 +923,16 @@ export function mapGo(files: RepoFile[]): GoMapResult {
     } else if (r.verb !== "ANY") methods = [r.verb];
 
     const h: Resolved = r.handlers.length ? resolveHandler(r.gf, r.handlers[0]) : { code: "", masked: "", bodyKnown: false, mw: EMPTY, imports: r.gf.importPaths };
+    let anyMethod = false;
     if (!methods.length) {
       // no method in the pattern (net/http) or every method (Any / All / chi Handle): a method check in the body may say which
       let bm: string[] | null = null;
       const ref: object = (h as Resolved).ref ?? h;
       if (h.bodyKnown) { if (methodsMemo.has(ref)) bm = methodsMemo.get(ref)!; else { bm = bodyMethods(h.masked, h.code); methodsMemo.set(ref, bm); } }
-      if (!bm || !bm.length) { cover(file, line, "any_method"); continue; }
-      methods = bm;
+      // none: the handler answers every method, POST included, so it is checked as a POST route (not dropped)
+      // (a sub-router handed to Mount is not a handler: it keeps its "any method" entry)
+      if ((!bm || !bm.length) && r.mount) { cover(file, line, "any_method"); continue; }
+      if (!bm || !bm.length) { methods = ["POST"]; anyMethod = true; } else methods = bm;
     }
     const routeMw = join2(mwOf(r.gf, r.mwArgs), h.mw);
     const routeKey = routeMw === EMPTY ? "" : routeMw.posMasked + "\u0001" + routeMw.weak + "\u0001" + routeMw.clear + "\u0001" + routeMw.posCode;
@@ -947,7 +950,7 @@ export function mapGo(files: RepoFile[]): GoMapResult {
         const segments = full.split("/").filter((x) => x !== "" && x !== "{$}").map((x) => (x === "+" ? "*" : x));
         const shape = shapeOf(segments);
         const facts = goHandlerFacts({ method: meth as Method, shape, segments, code: h.code, masked: h.masked, wrapMasked: "", wrapCode: "", wrapClear: "", weakMasked: "", imports: h.imports, bodyKnown: h.bodyKnown, bodyRef: (h as Resolved).ref ?? h }, sig, wrap);
-        found.push({ file, line, method: meth as Method, segments, code: h.code, masked: h.masked, wrappers: "", imports: h.imports, bodyKnown: h.bodyKnown, facts, lang: "go" });
+        found.push({ file, line, method: meth as Method, segments, code: h.code, masked: h.masked, wrappers: "", imports: h.imports, bodyKnown: h.bodyKnown, facts, lang: "go", ...(anyMethod ? { anyMethod } : {}) });
       }
     }
   }

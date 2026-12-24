@@ -475,7 +475,7 @@ function mapJvmUnsafe(files: RepoFile[]): JvmMapResult {
       }
       const segments = segmentsOf(path);
       const facts = finish({ rule: decide(rules, method, segments), segments, shape: shapeOf(segments), params: paramNames(segments) });
-      found.push({ file: jf.path, line, method, segments, code: h.code, masked: h.masked, wrappers: "", imports: jf.imports, bodyKnown, facts, lang: "jvm" });
+      found.push({ file: jf.path, line, method, segments, code: h.code, masked: h.masked, wrappers: "", imports: jf.imports, bodyKnown, facts, lang: "jvm", ...(meta.anyMethod ? { anyMethod: true } : {}) });
     }
   };
 
@@ -504,7 +504,7 @@ function mapJvmUnsafe(files: RepoFile[]): JvmMapResult {
   return { detected, found, uncovered, app, depTags };
 }
 
-interface Meta { annos: AnnoText[]; classAnnos: AnnoText[]; privateFn: boolean }
+interface Meta { annos: AnnoText[]; classAnnos: AnnoText[]; privateFn: boolean; anyMethod?: boolean }
 const KTOR_META: Meta = { annos: [], classAnnos: [], privateFn: false };
 type Cover = (file: string, line: number, reason: CoverageReason, method?: string) => void;
 type Emit = (jf: JFile, line: number, method: Method, paths: Iterable<string>, handler: Span, sigSpan: Span | null, bodyKnown: boolean, wrap: Wrap, meta: Meta) => void;
@@ -576,16 +576,19 @@ function mapSpringFile(jf: JFile, cover: Cover, emit: Emit, consumed: Set<string
         if (!mapping) continue;
         take(mapping.at);
         const at = line(mapping.at);
-        const methods = mappingMethods(jf, mapping);
+        const listed = mappingMethods(jf, mapping);
         const paths = mappingPaths(jf, mapping);
         if (!controller) { cover(jf.path, at, "mount_unresolved"); continue; }
-        if (!methods) { cover(jf.path, at, "any_method"); continue; }
+        // @RequestMapping with no method answers every method, POST included: checked as a POST route (not dropped)
+        const anyMethod = !listed;
+        const methods = listed ?? ["POST"];
         if (prefixes === null || paths === null) { for (const mm of methods) cover(jf.path, at, "dynamic_path", mm); continue; }
         const handler: Span = { start: d.start, end: d.body ? d.body.end : d.end };
         const sigSpan: Span = { start: d.header.start, end: d.body ? d.body.start : d.end };
         const meta: Meta = {
           annos: d.annos.map((a) => annoText(jf, a)), classAnnos,
           privateFn: /\bprivate\b/.test(jf.src.masked.slice(d.header.start, d.params ? d.params.start : d.header.end)),
+          ...(anyMethod ? { anyMethod } : {}),
         };
         for (const mm of methods) {
           if (!(METHODS as readonly string[]).includes(mm)) { cover(jf.path, at, "unsupported_method", mm === "?" ? undefined : mm); continue; }

@@ -36,6 +36,9 @@ export interface FoundRoute {
   facts?: HandlerFacts;
   /** the language pack that found it; absent = JavaScript / TypeScript. */
   lang?: "python" | "jvm" | "go" | "php" | "rust" | "dotnet" | "ruby";
+  /** LOCAL ONLY: the handler answers every method (no method in its pattern and none checked in its body). It is
+   *  checked as a POST route, since a route that answers POST is a POST route; the report says so in plain words. */
+  anyMethod?: boolean;
 }
 
 export interface CoverageEntry {

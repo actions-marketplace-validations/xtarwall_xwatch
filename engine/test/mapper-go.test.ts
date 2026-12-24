@@ -169,9 +169,9 @@ test("go mapper: planted weak spots and safe twins carry the right facts", async
 
 test("go mapper: coverage says why (no method, HEAD / OPTIONS, run-time path, unmounted router parameter)", async () => {
   const why = (r: MapResult) => r.coverage.map((c) => `${c.file}:${c.reason}${c.method ? ":" + c.method : ""}`).sort();
-  assert.deepEqual(why(await mapFixture("nethttp")), ["main.go:any_method", "main.go:dynamic_path", "main.go:unsupported_method:HEAD"]);
-  assert.deepEqual(why(await mapFixture("chi")), ["main.go:any_method", "main.go:mount_unresolved:GET"]);
-  assert.deepEqual(why(await mapFixture("gin")), ["main.go:any_method", "main.go:unsupported_method:OPTIONS"]);
+  assert.deepEqual(why(await mapFixture("nethttp")), ["main.go:dynamic_path", "main.go:unsupported_method:HEAD"]);
+  assert.deepEqual(why(await mapFixture("chi")), ["main.go:mount_unresolved:GET"]);
+  assert.deepEqual(why(await mapFixture("gin")), ["main.go:unsupported_method:OPTIONS"]);
 });
 
 test("go mapper: dependency tags only (never module paths or versions); app facts from go.mod", async () => {
