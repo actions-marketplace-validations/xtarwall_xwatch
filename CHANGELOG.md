@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **Last round on string templates, Ruby calls and defaults (never silent when unsure):** a sink written inside a
+  string template (`"${Runtime.getRuntime().exec(cmd)}"`, Ruby `"#{system(..)}"`, Python `f"{os.system(..)}"`) is
+  checked like any other code, with or without helpers; Kotlin raw `"""` and Python `f"""` templates are read across
+  lines, and a call on input inside a literal whose kind cannot be told (a Ruby heredoc or `%Q(..)`, a C# `$$"""` raw
+  string) lists the route as not fully checked; interpolations are read with each language's own lexer (a Python `//`
+  is division) and an unbalanced one carrying input is listed; a Ruby keyword argument to a method with no keyword
+  parameter goes to the options hash, never to a positional parameter that shares its name; Ruby calls without
+  brackets continue after a trailing operator or a next line starting with `.` / `&.`, `self.f x` is followed, and an
+  ambiguous first argument carrying input (`run_ping -h`) is listed; a Java / Kotlin arrow arm assigning a name declared
+  with no initializer (`String sql;`, `val sql: String`) or a handler parameter is read; parameter defaults run in
+  order, so a default carrying input (`cmd = "ping " + h`, or one reading the request) feeds later defaults and the body.
+- **Fix round on the last three misses (Ruby, Kotlin, all template strings):** a Ruby keyword argument that no keyword
+  parameter or `**opts` takes now goes to the implicit options hash, the last positional parameter
+  (`def run_ping(host, opts = {})`), instead of listing the route as not fully checked; a call inside a string template
+  (`val o: String = "${ping(h)}"` in a bodiless Kotlin class, Ruby `"#{ping(h)}"`, Python `f"{ping(h)}"`, C#
+  `$"{Ping(h)}"`) is read as code, in parameter defaults and in bodies alike (single-quoted Ruby and plain Python strings
+  never interpolate and stay quiet); a Ruby call without brackets at a statement start (`run_ping params[:h]`,
+  `f "x", target: h`, `out = run_ping h`) is followed when the file defines it, while `puts "x"` and `render json: x` are
+  never followed unless the file defines them.
+- **Three more silent misses closed (JVM, Ruby, JavaScript):** a Ruby keyword argument at a helper call
+  (`run_ping("x", target: params[:h])`) goes to its named keyword parameter or to `**opts` (before, it was handed to
+  `*rest` and the command in the helper was missed); a Java arrow switch arm (`case "one" -> sql = sql + id;`) and a
+  Kotlin `when` arm count as statements, so SQL joined there is found; a call in a parameter's default expression
+  (`class S(val h: String, val o: String = ping(h))`, JavaScript `function svc(h, o = ping(h))`, Ruby `o = ping(h)` and
+  `target: ping(h)`) is
+  followed with the input it is handed, while annotations in the parameter list (`@JsonProperty("id")`) are never read
+  as calls.
 - **Nine more stacks have their own stranger test app:** chi, Echo and Fiber (Go), Django, Symfony, Ktor, actix-web,
   Rails and ASP.NET Core controllers, each with the same four holes and a safe twin. All four holes are found on every
   one, and each safe twin gives 0 high findings (its allow-listed fetch is shown as Possible). Fixes they drove: a Rails

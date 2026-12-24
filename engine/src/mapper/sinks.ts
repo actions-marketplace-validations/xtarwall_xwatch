@@ -8,6 +8,11 @@
  * "looks like" and Suspected. Patterns run over comment-free code (`code`) and the same text with string bodies blanked
  * (`masked`, same offsets), so a word inside a string is never read as a variable. Nothing read here leaves the machine.
  */
+import { prepare } from "./source.ts";
+import { prepareRb } from "./lang/ruby/source.ts";
+import { preparePy } from "./lang/python/source.ts";
+import { prepareJvm } from "./lang/jvm/source.ts";
+import { prepareCs } from "./lang/dotnet/source.ts";
 
 export type SinkKind = "cmd_injection" | "ssrf" | "path_traversal" | "sql_concat";
 /** weak = a guard-like check was found in the handler (at offset `guardAt` of the handler text): it may or may not cover
@@ -553,6 +558,11 @@ const MULTI_LINES = 30, MULTI_CHARS = 4000;
  *  a brace-less control header's `)` (`if (x) sql = ..`), `else`, `do`, and a `case ..:` / `default:` label (XW10 item
  *  10); a bare `:` never counts (a Kotlin `val q: String = ..` is a declaration, not a set of `String`). */
 const BARE_SET = /(?:^|[;{})]|\b(?:else|do)\b|\bcase\b[^:;\n]{0,200}:|\bdefault[ \t]*:)[ \t]*([A-Za-z_]\w*)[ \t]*=(?![=>])/gm;
+/** JVM only (XW11 item 2): a Java arrow switch arm (`case "one" -> sql = sql + id;`, `default -> ..`) and a Kotlin `when`
+ *  arm (`"one" -> sql = ..`) start a statement after `->`; so does a lambda body (`{ i -> sql = sql + ", ?" }`), which
+ *  assigns just the same. Only for a name the handler declares (never a function type's result type). Never `->` on
+ *  .NET (pointer member access) or Rust (a return type). */
+const ARROW_SET = /->[ \t]*([A-Za-z_]\w*)[ \t]*=(?![=>])/g;
 
 /** What the multi-statement reading found, read by the query-call loop. `charge` spends the shared reading budget (each
  *  query call's text, before it is read: nested calls stay linear). partial = past the budget; unsure = a query call's
@@ -625,6 +635,14 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
     if (names.length === 1) add(a.index, names[0], "set", a.rhsAt);
   }
   if (lang === "jvm" || lang === "dotnet" || lang === "rust") for (const m of masked.matchAll(BARE_SET)) add(m.index!, m[1], "set", m.index! + m[0].length);
+  if (lang === "jvm") {
+    // only a name declared in this handler: an arm reassigns a local, a Kotlin function type
+    // (`val f: (String) -> String = ..`) never does (else `String` would read as input everywhere)
+    // XW13 item 6: a lower-case name is a variable too when declared with no initializer (`String sql;`, `val sql:
+    // String`) or a handler parameter; a function type's result type is always capitalised
+    const declared = new Set(ctx.assigns.flatMap((a) => a.lhs.split(",").map((t) => t.trim())));
+    for (const m of masked.matchAll(ARROW_SET)) if (declared.has(m[1]) || /^[a-z_]/.test(m[1])) add(m.index!, m[1], "set", m.index! + m[0].length);
+  }
   for (const m of masked.matchAll(AUG)) add(m.index!, m[1], "feed", m.index! + m[0].length);
   // from the call's "(" (chained appends ride along), past the receiver
   for (const m of masked.matchAll(BUILD)) add(m.index!, m[1] ?? m[2], "feed", m.index! + m[0].length - (m[2] ? 0 : 1));
@@ -685,11 +703,25 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang, file?
   return file ? followHelpers(own, code, masked, lang, file) : own.res;
 }
 
-function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly string[]): { res: SinkResult; ctx: HandlerCtx } {
+/** string templates read inside templates (`"${f("${g(h)}")}"`): past this depth a call carrying input is listed. */
+const MAX_TPL_DEPTH = 3;
+function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly string[], tplDepth = 0): { res: SinkResult; ctx: HandlerCtx } {
   const R = RULES[lang];
   const ctx = new HandlerCtx(code, masked, R, lang, seed);
   const taint = ctx.taint, table = ctx.table;
-  if (!R.source.test(masked) && taint.size === 0) return { res: { hits: [] }, ctx };
+  // XW13 item 1: a sink written inside a string template (`"${Runtime.getRuntime().exec(cmd)}"`) is blanked in the
+  // masked text: each interpolation is checked as code of its own with this text's input (before the early exit, as a
+  // request read only inside an interpolation is blanked too). One that cannot be lined up, with input: listed.
+  const tplHits: SinkHit[] = [];
+  let tplUnread = false;
+  for (const t of templates(code, masked, lang)) {
+    if (t.unsure || tplDepth >= MAX_TPL_DEPTH) { if (carries(t.code, t.masked, taint, R, lang)) tplUnread = true; continue; }
+    // seeded with only the names the interpolation uses: each one costs its own length, never the whole taint set
+    const r = sinksOnce(t.code, t.masked, lang, usedTaint(t.code, t.masked, taint, lang), tplDepth + 1);
+    tplHits.push(...r.res.hits);
+    if (r.res.skipped) tplUnread = true;
+  }
+  if (!R.source.test(masked) && taint.size === 0 && !tplHits.length && !tplUnread) return { res: { hits: [] }, ctx };
   const out = new Map<SinkKind, SinkHit>();
   const has = (a: { code: string; masked: string } | undefined) => !!a && ctx.carries(a);
   // a sink call whose argument list never closes cannot be judged: the route is listed as not fully checked
@@ -813,6 +845,14 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
     if (joinsSql(q, taint, R, lang) || sqlVars.has(q.masked.trim()) || (multi && multi.reaches(q))) { out.set("sql_concat", { kind: "sql_concat" }); break; }
   }
   if (unclosed(R.sqlCalls)) unread = true;
+  // the template hits (XW13 item 1): a guard-like check in this text makes an SSRF / path hit Possible, as elsewhere
+  for (const h of tplHits) {
+    const guardAt = h.kind === "ssrf" ? ctx.ssrfHintAt : h.kind === "path_traversal" ? ctx.pathHintAt : -1;
+    const hit: SinkHit = guardAt >= 0 ? { kind: h.kind, weak: true, guardAt } : h.weak ? { kind: h.kind, weak: true } : { kind: h.kind };
+    const cur = out.get(h.kind);
+    if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
+  }
+  if (tplUnread) unread = true;
   const res: SinkResult = { hits: [...out.values()], ...(unread ? { skipped: "calls_unread" as const } : {}) };
   // past the multi-statement reading budget, or a query built from a statement read only in part: listed as not fully
   // checked, with that reason (never passed as clean)
@@ -835,9 +875,11 @@ export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
  *  pattern was read only in part; rest = the parameter that takes any number of positional arguments (`*args`,
  *  `...xs`, `vararg`, `params`), kwrest = Python / Ruby `**kwargs` (-1 when none). reads: the body reads the request
  *  itself (cached per definition). decl: certainly no body (a `;` after the signature, `abstract`, an interface member,
- *  a type declared with no body). type: a class / record / struct header (`data class UserDto(..)`, `record R(..)`). */
-interface Params { names: string[][]; partial: boolean[]; rest: number; kwrest: number; variadic: boolean }
-interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean }
+ *  a type declared with no body). type: a class / record / struct header (`data class UserDto(..)`, `record R(..)`).
+ *  hash (Ruby only, XW12 item 1): the last positional parameter, which takes keyword arguments as an implicit options
+ *  hash (`def run_ping(host, opts = {})`) when the method declares no keyword parameter and no **opts (-1 otherwise). */
+interface Params { names: string[][]; partial: boolean[]; rest: number; kwrest: number; variadic: boolean; hash: number; dflt: ({ code: string; masked: string } | null)[] }
+interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean; defaults?: { code: string; masked: string; unsure?: boolean } | null }
 interface HelperIndex { byName: Map<string, HelperDef[]>; table: Int32Array }
 const NOT_NAME = new Set(["if", "for", "while", "switch", "catch", "synchronized", "using", "foreach", "lock", "fixed", "return", "new", "else", "throw", "case", "await", "yield", "when", "elif", "sizeof", "typeof", "function", "fn", "func", "def", "match", "loop", "unsafe", "do", "try", "in", "is", "as", "not", "and", "or"]);
 const DEFS: Record<SinkLang, RegExp> = {
@@ -926,18 +968,20 @@ function destructured(t: string, depth = 0): { names: string[]; ok: boolean } {
 function paramsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): Params {
   if (d.params) return d.params;
   const args = d.open >= 0 ? callArgs(file.code, file.masked, d.open, ix.table) : [];
-  const names: string[][] = [], partial: boolean[] = [];
-  let rest = -1, kwrest = -1;
+  const names: string[][] = [], partial: boolean[] = [], dflt: ({ code: string; masked: string } | null)[] = [];
+  let rest = -1, kwrest = -1, hash = -1, kwParam = false;
   for (const a of args ?? []) {
     const raw = a.masked.trim();
+    if (lang === "ruby" && /^[A-Za-z_]\w*:(?!:)/.test(raw)) kwParam = true;
     const kw = (lang === "python" || lang === "ruby") && /^\*\*/.test(raw);
     const pos = !kw && ((lang === "python" || lang === "ruby") ? /^\*/.test(raw) : /\.\.\.|^\*|\bvararg\b|^params\b/.test(raw));
     if ((lang === "js" && /^[{[]/.test(raw)) || (lang === "rust" && /^(?:mut\s+)?\(/.test(raw))) {
       const r = destructured(raw.replace(/^mut\s+/, ""));
-      names.push(r.names); partial.push(!r.ok);
+      const eq = defaultEq(a.masked, lang);
+      names.push(r.names); partial.push(!r.ok); dflt.push(eq === undefined ? null : { code: a.code.slice(eq + 1), masked: a.masked.slice(eq + 1) });
       continue;
     }
-    let t = raw.replace(/@[\w.]+(?:\s*\([^()]*\))?/g, " ").replace(/\[[^\]]*\]/g, " ").split("=")[0].trim();
+    let t = raw.replace(/@[\w.:]+(?:\s*\([^()]*\))?/g, " ").replace(/\[[^\]]*\]/g, " ").split("=")[0].trim();
     // modifiers, and Kotlin / C# primary-constructor properties (`private val host: String`)
     t = t.replace(/^(?:(?:final|ref|out|in|params|mut|vararg|readonly|this|val|var|private|public|protected|internal|override|open)\s+)+/, "").replace(/^[*&]+\s*/, "").replace(/^\.\.\./, "");
     let n: string | undefined;
@@ -948,9 +992,12 @@ function paramsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLan
     if (n && (n === "self" || n === "cls" || (lang === "js" && n === "this"))) continue;
     if (kw) kwrest = names.length;
     else if (pos) rest = names.length;
-    names.push(n ? [n] : []); partial.push(false);
+    else if (lang === "ruby" && !/^&/.test(raw)) hash = names.length; // a block parameter (`&blk`) never takes it
+    const eq = defaultEq(a.masked, lang);
+    names.push(n ? [n] : []); partial.push(false); dflt.push(eq === undefined ? null : { code: a.code.slice(eq + 1), masked: a.masked.slice(eq + 1) });
   }
-  d.params = { names, partial, rest, kwrest, variadic: rest >= 0 || kwrest >= 0 };
+  if (kwParam || kwrest >= 0) hash = -1;
+  d.params = { names, partial, rest, kwrest, variadic: rest >= 0 || kwrest >= 0, hash, dflt };
   return d.params;
 }
 
@@ -1041,6 +1088,138 @@ function headerCalls(file: HelperFile, ix: HelperIndex, d: HelperDef, body: { br
   return d.headerCall;
 }
 
+/** XW11 item 3: the default expressions of a definition's parameters that call something (`val o: String = ping(h)`,
+ *  JavaScript `o = ping(h)`, Ruby `o = ping(h)`), joined into one text (code and masked stay aligned), or null when none
+ *  does. Only the text after a parameter's own top-level `=` is read: an annotation before the name
+ *  (`@JsonProperty("id")`, `@field:Size(max = 10)`) is never a call here. Only the packs whose defaults run at call time
+ *  with the earlier parameters in scope (Kotlin, JavaScript / TypeScript, Ruby); read once per definition. */
+const DEFAULT_LANGS: ReadonlySet<SinkLang> = new Set<SinkLang>(["jvm", "js", "ruby"]);
+/** the offset of a parameter's own top-level default `=` (or a Ruby keyword parameter's `:`), undefined when none. */
+function defaultEq(m: string, lang: SinkLang): number | undefined {
+  if (!DEFAULT_LANGS.has(lang)) return undefined;
+  let eq = topLevel(m, "=").find((i) => !/[=>]/.test(m[i + 1] ?? "") && !/[=!<>:]/.test(m[i - 1] ?? ""));
+  // a Ruby keyword parameter's default: `target: lookup(host)`
+  if (eq === undefined && lang === "ruby") { const k = /^\s*[A-Za-z_]\w*:(?!:)/.exec(m); if (k) eq = k[0].length - 1; }
+  return eq;
+}
+function defaultsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): { code: string; masked: string; unsure?: boolean } | null {
+  if (d.defaults !== undefined) return d.defaults;
+  d.defaults = null;
+  if (!DEFAULT_LANGS.has(lang) || d.open < 0) return null;
+  const args = callArgs(file.code, file.masked, d.open, ix.table);
+  const code: string[] = [], masked: string[] = [];
+  let unsure = false;
+  for (const a of args ?? []) {
+    const eq = defaultEq(a.masked, lang);
+    if (eq === undefined) continue;
+    const m = a.masked.slice(eq + 1), c = a.code.slice(eq + 1);
+    // XW12 item 2: a call inside a string template (`val o: String = "${ping(h)}"`) is masked away: read it as code
+    const tpl = templates(c, m, lang);
+    if (!/[\w$>\]?)][ \t]*\(/.test(m) && !tpl.length) continue;
+    code.push(c); masked.push(m);
+    for (const t of tpl) { if (t.unsure) unsure = true; else { code.push(t.code); masked.push(t.masked); } }
+  }
+  if (code.length) d.defaults = { code: code.join(";\n"), masked: masked.join(";\n"), ...(unsure ? { unsure } : {}) };
+  return d.defaults;
+}
+
+/** XW12 item 2 / XW13 items 1, 2, 5: the expressions interpolated into string literals, each prepared as code of its own
+ *  with the pack's own lexer (the masked text blanks a literal's whole body, interpolations included): Kotlin
+ *  `"${ping(h)}"` and raw `"""..${ping(h)}.."""`, Ruby `"#{ping(h)}"` (double quotes / backticks), Python `f"{ping(h)}"`
+ *  and `f"""..{ping(h)}.."""`, C# `$"{Ping(h)}"` and `$"""..{Ping(h)}.."""`. JavaScript templates are code already. An
+ *  escaped opener (`\${`, `{{`) is literal text; a plain name (`#{h}`) is skipped (nothing in it can be a sink).
+ *  unsure (the caller lists it when its text carries input; never parsed further): an interpolation that never closes
+ *  within 2,000 characters; one whose brackets do not balance once lexed; one that calls something inside a literal
+ *  whose kind cannot be told (a Ruby heredoc or `%Q(..)`, a C# `$$"""` raw string). Linear: each literal run is walked
+ *  back once. */
+const TPL_OPEN: Partial<Record<SinkLang, RegExp>> = { jvm: /\$\{/g, ruby: /#\{/g, python: /\{/g, dotnet: /\{/g };
+const PACK_LEX: Partial<Record<SinkLang, (t: string) => { code: string; masked: string }>> = { ruby: prepareRb, python: preparePy, jvm: (t) => prepareJvm(t, true), dotnet: prepareCs };
+/** an interpolation that is just a name or member chain (`h`, `user.name`, `@x`): no call, nothing to read. */
+const PLAIN_TPL = /^\s*[A-Za-z_$@][\w$@.!?]*\s*$/;
+/** something that may call: `f(`, a backtick, or a Ruby call without brackets (`system "x", h`). */
+const CALLISH = /[\w$>\]?)][ \t]*\(|`|^\s*[A-Za-z_]\w*[!?]?[ \t]+[A-Za-z_@$"':\[]/;
+type Tpl = { code: string; masked: string; unsure?: boolean };
+function balanced(m: string): boolean {
+  const st: string[] = [];
+  for (const c of m) {
+    if (c === "(" || c === "[" || c === "{") st.push(c);
+    else if (c === ")" || c === "]" || c === "}") { const o = st.pop(); if (o !== (c === ")" ? "(" : c === "]" ? "[" : "{")) return false; }
+  }
+  return st.length === 0;
+}
+function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
+  const re = TPL_OPEN[lang], out: Tpl[] = [];
+  if (!re || code.length !== masked.length) return out;
+  let after = 0, known = -1, knownQ = -1;
+  for (const m of code.matchAll(re)) {
+    const i = m.index!;
+    if (i < after || masked[i] !== "x" || code[i - 1] === "\\") continue;
+    // the literal's opening quote (kept in the masked text): walk back over its blanked body (line breaks included: a
+    // multi-line literal), once per run
+    let j = i;
+    while (j > 0 && j > known && (masked[j - 1] === "x" || masked[j - 1] === "\n")) j--;
+    const q = j === known && known >= 0 ? knownQ : j - 1;
+    known = i; knownQ = q;
+    const quote = masked[q] ?? "";
+    const triple = (quote === '"' || quote === "'") && code[q - 1] === quote && code[q - 2] === quote;
+    const pfx = triple ? q - 2 : q, pre = code.slice(Math.max(0, pfx - 3), Math.max(0, pfx));
+    const kind: "read" | "plain" | "unknown" = lang === "jvm" ? (quote === '"' ? "read" : quote === "'" ? "plain" : "unknown")
+      : lang === "ruby" ? (quote === '"' || quote === "`" ? "read" : quote === "'" || /%[qwi]$/.test(code.slice(Math.max(0, q - 2), q)) ? "plain" : "unknown")
+      : lang === "python" ? (quote === '"' || quote === "'" ? (/(?:^|\W)(?:[fFtT][rR]?|[rR][fFtT])$/.test(pre) ? "read" : "plain") : "unknown")
+      : quote === "'" ? "plain"
+      : quote !== '"' ? "unknown"
+      : triple ? (/\$\$$/.test(pre) ? "unknown" : /\$$/.test(pre) ? "read" : "plain")
+      : /(?:\$@?|@\$)$/.test(pre) ? "read" : "plain";
+    if (kind === "plain") continue;
+    if (kind === "read" && (lang === "python" || lang === "dotnet") && code[i + 1] === "{") { after = i + 2; continue; }
+    const from = i + m[0].length, lim = Math.min(code.length, from + 2000);
+    let depth = 1, k = from;
+    for (; k < lim; k++) {
+      const c = code[k];
+      if (c === '"' || c === "'") { let e = k + 1; while (e < lim && code[e] !== c && code[e] !== "\n") e += code[e] === "\\" ? 2 : 1; k = e; continue; }
+      if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) break;
+    }
+    if (k >= lim) { out.push({ code: code.slice(i, lim), masked: code.slice(i, lim), unsure: true }); after = lim; continue; }
+    after = k + 1;
+    const inner = code.slice(from, k);
+    if (PLAIN_TPL.test(inner) || !CALLISH.test(inner)) continue;
+    if (kind === "unknown") { out.push({ code: inner, masked: inner, unsure: true }); continue; }
+    const p = (PACK_LEX[lang] ?? prepare)(inner);
+    if (p.code.length !== inner.length || !balanced(p.masked)) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
+    out.push({ code: p.code, masked: p.masked });
+  }
+  return out;
+}
+
+/** XW12 item 3: a Ruby call without brackets at the start of a statement (`run_ping params[:h]`, `f "x", target: h`,
+ *  `out = run_ping h`, after `then` / `else` / a block's `|x|`). Only a name defined in the same file is ever followed
+ *  (so `puts "x"` / `render json: x` are not, unless the file defines them). The first argument must start like a value
+ *  (a name, a literal, a symbol, an array, a splat), never an operator (`ping = 1`, `ping - 1`, `ping ? a : b`). */
+const RUBY_BARE = /(?:^|;|\b(?:then|else|do)\b|\|[^|\n]{0,200}\|)[ \t]*(?:[A-Za-z_@$]\w*[ \t]*=[ \t]*|return[ \t]+)?(?:self\.)?([A-Za-z_]\w*[!?]?)[ \t]+(?!(?:do|if|unless|while|until|and|or|then|rescue|in|end)\b)(?=[A-Za-z_@$"'`\[0-9]|:[A-Za-z_"]|\*\*?[A-Za-z_])/gm;
+/** XW13 item 4: the same statement start with an ambiguous first argument (`run_ping -h`, `f !x`, `f &b`, `f ::X`,
+ *  `f *x` with a space after): Ruby itself warns; a same-file name with input on the line is listed. */
+const RUBY_AMBIG = /(?:^|;|\b(?:then|else|do)\b|\|[^|\n]{0,200}\|)[ \t]*(?:[A-Za-z_@$]\w*[ \t]*=[ \t]*|return[ \t]+)?(?:self\.)?([A-Za-z_]\w*[!?]?)[ \t]+(?=[-+!~&](?![\s=&|])|::)/gm;
+/** where a bracket-less Ruby call's arguments end: a newline (unless the line ends with `,` or `\`), `;`, an unmatched
+ *  closing bracket, or a trailing modifier (` if ..`, ` unless ..`, ` do`); -1 when it cannot be lined up. */
+function rubyArgsEnd(m: string, table: Int32Array, from: number): number {
+  const lim = Math.min(m.length, from + MULTI_CHARS);
+  // last: the last non-blank character; spaced: a blank came right before it
+  let last = "", spaced = false, blank = false;
+  for (let i = from; i < lim; i++) {
+    const c = m[i];
+    if (c === "(" || c === "[" || c === "{") { const j = table[i]; if (j < 0 || j >= lim) return -1; i = j; last = m[j]; spaced = blank; blank = false; continue; }
+    if (c === ")" || c === "]" || c === "}" || c === ";") return i;
+    // XW13 item 4: the arguments go on after a trailing `,` / `\` / binary operator, or onto a next line that starts
+    // with `.` / `&.` (a chained call); a `?` / `/` right after a word or a literal ends a predicate name (`quiet?`) or
+    // a regex (`/re/`), so only a spaced one is an operator
+    if (c === "\n") { if (/[,\\+\-*%|&^<>=~:.]/.test(last) || (/[?\/]/.test(last) && spaced) || /^\n[ \t]*&?\.(?!\.)/.test(m.slice(i, i + 200))) continue; return i; }
+    if (c === " " || c === "\t" || c === "\r") { if (/^[ \t]+(?:if|unless|while|until|rescue|do|and|or)\b/.test(m.slice(i, i + 10))) return i; blank = true; continue; }
+    last = c; spaced = blank; blank = false;
+  }
+  return lim >= m.length ? m.length : -1;
+}
+
 const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer", "new"]);
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
 
@@ -1074,8 +1253,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
   };
   const reads = (d: HelperDef, hMasked: string) => (d.reads ??= R.source.test(hMasked));
-  const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number) => {
-    const table = ctx.table;
+  const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table) => {
     for (const m of bodyMasked.matchAll(CALL)) {
       if (work < 0) return;
       const defs = ix.byName.get(m[1]);
@@ -1096,9 +1274,59 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         if (ctx.carries({ code: bodyCode.slice(open, e), masked: bodyMasked.slice(open, e) })) over = true;
         continue;
       }
+      if (site(defs, args, ctx, depth)) return;
+    }
+    // XW12 item 3: a Ruby call without brackets at a statement start (`run_ping params[:h]`)
+    if (lang === "ruby") for (const m of bodyMasked.matchAll(RUBY_BARE)) {
+      if (work < 0) return;
+      const defs = ix.byName.get(m[1]);
+      if (!defs) continue;
+      const from = m.index! + m[0].length, to = rubyArgsEnd(bodyMasked, table, from);
+      work -= 1 + (to > from ? to - from : Math.min(MULTI_CHARS, bodyMasked.length - from));
+      if (work < 0) { over = true; return; }
+      if (to < 0) {
+        const e = Math.min(bodyMasked.length, from + MULTI_CHARS);
+        if (ctx.carries({ code: bodyCode.slice(from, e), masked: bodyMasked.slice(from, e) })) over = true;
+        continue;
+      }
+      const args: Call["args"] = [];
+      let s = from;
+      for (let i = from; i < to; i++) {
+        const c = bodyMasked[i];
+        if ((c === "(" || c === "[" || c === "{") && table[i] > i) i = table[i];
+        else if (c === ",") { args.push({ code: bodyCode.slice(s, i), masked: bodyMasked.slice(s, i) }); s = i + 1; }
+      }
+      if (bodyMasked.slice(s, to).trim()) args.push({ code: bodyCode.slice(s, to), masked: bodyMasked.slice(s, to) });
+      if (site(defs, args, ctx, depth)) return;
+    }
+    // XW13 item 4: an ambiguous first argument (`run_ping -h`) to a same-file name: listed when the rest of the line
+    // carries input (never parsed further)
+    if (lang === "ruby") for (const m of bodyMasked.matchAll(RUBY_AMBIG)) {
+      if (work < 0) return;
+      if (!ix.byName.has(m[1])) continue;
+      const from = m.index! + m[0].length, nl = bodyMasked.indexOf("\n", from), e = Math.min(nl < 0 ? bodyMasked.length : nl, from + MULTI_CHARS);
+      work -= 1 + (e - from);
+      if (work < 0) { over = true; return; }
+      if (ctx.carries({ code: bodyCode.slice(from, e), masked: bodyMasked.slice(from, e) })) over = true;
+    }
+    // XW12 item 2: a call inside a string template (`"${ping(h)}"`, `"#{ping(h)}"`, `f"{ping(h)}"`) is read as code
+    for (const t of templates(bodyCode, bodyMasked, lang)) {
+      if (work < 0) return;
+      work -= 1 + t.code.length;
+      if (work < 0) { over = true; return; }
+      if (t.unsure) { if (ctx.carries(t)) over = true; continue; }
+      visit(t.code, t.masked, ctx, depth, bracketTable(t.masked));
+      if (work < 0) return;
+    }
+  };
+  /** one call site: the same-file definitions of its name and its arguments; true = out of work (stop). */
+  const site = (defs: HelperDef[], args: Call["args"], ctx: HandlerCtx, depth: number): boolean => {
+    {
       const tainted = args.map((a) => ctx.carries(a));
       const anyTaint = tainted.some(Boolean);
-      const kws = args.map((a) => ((lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked)?.[1] : undefined));
+      // a keyword argument: Python / Kotlin `name=`, Ruby `name:` (never a scoped `Foo::Bar`; XW11 item 1)
+      const kws = args.map((a) => ((lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked)?.[1]
+        : lang === "ruby" ? /^\s*([A-Za-z_]\w*):(?!:)/.exec(a.masked)?.[1] : undefined));
       // an overloaded name: every candidate whose parameters can take these arguments, a bodiless declaration (an
       // interface or abstract method) only when nothing else is there
       // an argument unpacked at the call (`*xs`, `**kw`, `...xs`, Go `xs...`): which parameter takes it is unknown
@@ -1108,7 +1336,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       // XW10 item 12: drop only candidates that certainly have no body (an interface / abstract declaration), and only
       // when another one is left; a body that merely cannot be lined up stays, so a tainted call to it is listed
       if (cands.length > 1) { const real = cands.filter((d) => bodyOf(file, ix, d, lang) || !d.decl); if (real.length) cands = real; }
-      if (cands.length === 0) { if (anyTaint) over = true; continue; }
+      if (cands.length === 0) { if (anyTaint) over = true; return false; }
       for (const d of cands) {
         const params = paramsOf(file, ix, d, lang);
         const fed = new Set<string>();
@@ -1121,6 +1349,14 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
           if (spread[i]) { if (!seeded) { seeded = true; params.names.forEach((_, k) => take(k)); if (params.names.length === 0) lost = true; } return; }
           const kw = kws[i];
           if (kw) {
+            // XW13 item 3: Ruby never fills a positional parameter by keyword; with no keyword parameter and no
+            // **opts, keywords arrive as one hash in the parameter after the positional arguments, else unsure
+            if (params.hash >= 0) {
+              if (args.filter((_, j) => !kws[j]).length === params.hash) take(params.hash);
+              else if (params.rest >= 0) take(params.rest);
+              else lost = true;
+              return;
+            }
             const k = params.names.findIndex((n) => n.includes(kw));
             if (k >= 0 && k !== params.rest && k !== params.kwrest) { fed.add(kw); if (params.partial[k]) lost = true; }
             else if (params.kwrest >= 0) take(params.kwrest);
@@ -1132,7 +1368,35 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
           if (k === params.kwrest || k >= params.names.length) lost = true;
           else take(k);
         });
+        // XW13 item 7: defaults run in parameter order with the earlier ones in scope: a default carrying a fed name
+        // or reading the request (`cmd = "ping " + h`) seeds its parameter for later defaults and the body (whether the
+        // caller passed that argument is not checked: fail closed)
+        params.dflt.forEach((dv, k) => {
+          if (dv && k !== params.rest && k !== params.kwrest && carries(dv.code, dv.masked, fed, R, lang)) take(k);
+        });
         if (lost) over = true; // input handed to an argument no parameter name takes (`arguments[0]`, an unreadable one)
+        // XW11 item 3: a parameter's default expression runs with the fed parameters in scope (`o: String = ping(h)`):
+        // read it like a helper body (same budget), before the body checks below, which may skip a bodiless type
+        const dv = fed.size ? defaultsOf(file, ix, d, lang) : null;
+        if (dv?.unsure) over = true; // an interpolated default that cannot be lined up: listed
+        if (dv) {
+          const dkey = `${d.at}:=${[...fed].sort().join(",")}`;
+          if (!memo.has(dkey)) {
+            if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) over = true;
+            else {
+              memo.add(dkey); followed++;
+              // too large to read (the same cap as a body): listed, never passed
+              if (dv.masked.length > MAX_HANDLER_BYTES) over = true;
+              else {
+                const r = sinksOnce(dv.code, dv.masked, lang, [...fed]);
+                for (const h of r.res.hits) merge(h);
+                if (r.res.skipped && !skipped) skipped = r.res.skipped;
+                visit(dv.code, dv.masked, r.ctx, depth + 1);
+                if (work < 0) return true;
+              }
+            }
+          }
+        }
         const body = bodyOf(file, ix, d, lang);
         // decision 24 Dec: a data carrier (a record / data class / type header with no body) stores values; nothing in it
         // can reach a sink, so it is not followed and does not make the route Not assessed
@@ -1155,9 +1419,10 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         for (const h of r.res.hits) merge(h);
         if (r.res.skipped && !skipped) skipped = r.res.skipped;
         visit(hCode, hMasked, r.ctx, depth + 1);
-        if (work < 0) return;
+        if (work < 0) return true;
       }
     }
+    return false;
   };
   visit(code, masked, own.ctx, 0);
   if (over && !skipped) skipped = "over_budget";
