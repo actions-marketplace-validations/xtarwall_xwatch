@@ -151,3 +151,15 @@ test("fix 2b: a compound write nested in a multi-line callback on a compound rig
   const src = `function f(req){ let out = '';\n out += [1].map(function () {\n  let c = 'ping';\n  c += req.query.h;\n  require('child_process').exec(c);\n  return 1;\n }).join('');\n return out; }`;
   assert.equal(js(src).kinds.some((k) => k.includes("cmd")), true);
 });
+
+test("fix 2c: floods of compound writes stay linear (one long line of writes; open brackets on every line)", () => {
+  for (const body of [`${D}c = 'a'; ` + `${D}c .= 1; `.repeat(15000), `${D}c = 'a';\n` + `        ${D}c .= (\n`.repeat(8000)]) {
+    const t0 = performance.now(), r = run(body);
+    const ms = performance.now() - t0;
+    assert.notEqual(r.skipped, "too_large");
+    assert.ok(ms < 1000, `flood took ${ms.toFixed(0)} ms`);
+  }
+  const t0 = performance.now(), r = js(`function f(req){ let c = ''; ` + "c += 1; ".repeat(20000) + "}");
+  assert.notEqual(r.skipped, "too_large");
+  assert.ok(performance.now() - t0 < 1000);
+});

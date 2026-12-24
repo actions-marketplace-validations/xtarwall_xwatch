@@ -265,10 +265,8 @@ function compoundWrites(code: string, masked: string): { lhs: string; code: stri
   for (let m: RegExpExecArray | null; (m = COMPOUND.exec(masked)); ) {
     const at = m.index + m[0].length, end = stmtEnd(masked, at);
     if (end > at) out.push({ lhs: m[1], code: code.slice(at, end), masked: masked.slice(at, end) });
-    // the next write is looked for from the end of this write's first line (as the old one-line rule did), so a write
-    // nested in a multi-line right-hand side (a callback) is still recorded; at most one statement read per line
-    const eol = masked.indexOf("\n", at);
-    COMPOUND.lastIndex = Math.max(at, Math.min(end, eol < 0 ? end : eol));
+    // the next write is looked for after this right-hand side, so each character is read once (linear)
+    COMPOUND.lastIndex = Math.max(end, at);
   }
   return out;
 }
@@ -278,12 +276,12 @@ function compoundWrites(code: string, masked: string): { lhs: string; code: stri
  *  span: a trailing `+ . | \ , ( &`, a leading `+ . | ?`). Line breaks inside brackets never end it. Bounded by
  *  MULTI_CHARS / MULTI_LINES. */
 function stmtEnd(masked: string, from: number): number {
-  // the first line is always read whole (as the old single-line rule did); the cap applies only to continued lines
-  const nl = masked.indexOf("\n", from);
-  const lim = Math.min(masked.length, Math.max(from + MULTI_CHARS, nl < 0 ? masked.length : nl));
-  let depth = 0, lines = 0;
+  // no cap before the first line break (the old one-line rule read the whole line); MULTI_CHARS more after it. Found in
+  // the same pass (no look-ahead search), so a flood of one-line writes stays linear.
+  let lim = masked.length, capped = false, depth = 0, lines = 0;
   for (let i = from; i < lim; i++) {
     const ch = masked[i];
+    if (ch === "\n" && !capped) { capped = true; lim = Math.min(masked.length, i + MULTI_CHARS); }
     if (ch === "(" || ch === "[" || ch === "{") depth++;
     else if (ch === ")" || ch === "]" || ch === "}") { if (depth === 0) return i; depth--; }
     else if (ch === ";" && depth === 0) return i;
