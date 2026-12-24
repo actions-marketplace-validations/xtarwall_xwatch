@@ -36,7 +36,9 @@ test("XW14 fix 2: input past the read window of an unclosed interpolation is lis
   const r = run(`"out: {${D}this->runPing('${"x".repeat(2100)}' . ${D}h)}"`);
   assert.ok(listedOrHit(r), JSON.stringify(r));
   // quiet twin: no input anywhere in it
-  assert.deepEqual(run(`"out: {${D}this->runPing('${"x".repeat(2100)}')}"`), QUIET);
+  // XW21 item b SUPERSEDES the quiet twin here: unsure template text that names a same-file helper lists the route
+  // (the helper may read the request itself), even with no visible input: listed, never claimed
+  { const r = run(`"out: {${D}this->runPing('${"x".repeat(2100)}')}"`); assert.deepEqual(r, { kinds: [], skipped: "over_budget" }, JSON.stringify(r)); }
 });
 
 test("XW14 fix 2: a multi-line quoted string holding } inside an interpolation does not close it early (hit)", () => {

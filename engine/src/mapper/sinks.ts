@@ -1207,6 +1207,33 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
   return body;
 }
 
+/** 0.2.9 item 3: the parameter that takes a Ruby keyword hash after n positional arguments (a method with no keyword
+ *  parameter and no **opts), or -1 when it cannot be told: Ruby fills required slots before optional ones and the
+ *  splat, so a required parameter after an optional one or the splat moves the hash (not read here: listed); more
+ *  arguments than slots raise in Ruby (listed, never passed). */
+function rubyHashSlot(p: Params, n: number): number {
+  let loose = false;
+  for (let k = 0; k <= p.hash; k++) {
+    if (k === p.rest || p.dflt[k]) loose = true;
+    else if (loose) return -1;
+  }
+  if (p.rest >= 0 && n >= p.rest) return p.rest;
+  return n <= p.hash ? n : -1;
+}
+
+/** XW20 item 2: whether a Ruby call argument belongs to the keyword hash, and its key: `name:` and `:name => v` and a
+ *  quoted-symbol key `"name": v` give the name; any other `=>` pair (`"t" => v`, `:"a" => v`) or a quoted key that
+ *  interpolates (`"#{k}": v`) gives "" (cannot be told); undefined for a positional argument. */
+function rubyHashKey(a: { code: string; masked: string }): string | undefined {
+  const m = a.masked;
+  const plain = /^\s*([A-Za-z_]\w*):(?!:)/.exec(m);
+  if (plain) return plain[1];
+  if (/^\s*(["'])x*\1:(?!:)/.test(m)) return /^\s*(["'])([A-Za-z_]\w*)\1:/.exec(a.code)?.[2] ?? "";
+  // never the spaceship operator `a <=> b` (a positional argument)
+  if (topLevel(m, "=").some((i) => m[i + 1] === ">" && m[i - 1] !== "<")) return /^\s*:([A-Za-z_]\w*)\s*=>/.exec(m)?.[1] ?? "";
+  return undefined;
+}
+
 /** words that may stand right before a call on the JVM / .NET packs (any other word there makes it a declaration).
  *  `new` (decision 24 Dec): a same-file constructor is followed like a helper. */
 /** a call between a definition's parameter list and its body brace (or the end of a bodiless declaration): a supertype
@@ -1373,26 +1400,59 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
  *  `out = run_ping h`, after `then` / `else` / a block's `|x|`). Only a name defined in the same file is ever followed
  *  (so `puts "x"` / `render json: x` are not, unless the file defines them). The first argument must start like a value
  *  (a name, a literal, a symbol, an array, a splat), never an operator (`ping = 1`, `ping - 1`, `ping ? a : b`). */
-const RUBY_BARE = /(?:^|;|\b(?:then|else|do)\b|\|[^|\n]{0,200}\|)[ \t]*(?:[A-Za-z_@$]\w*[ \t]*=[ \t]*|return[ \t]+)?(?:self\.)?([A-Za-z_]\w*[!?]?)[ \t]+(?!(?:do|if|unless|while|until|and|or|then|rescue|in|end)\b)(?=[A-Za-z_@$"'`\[0-9]|:[A-Za-z_"]|\*\*?[A-Za-z_])/gm;
+const RUBY_BARE = /(?:^|;|\b(?:then|else|do|if|unless|elsif|while|until|and|or|not)\b|\|[^|\n]{0,200}\|)[ \t]*(?:[A-Za-z_@$]\w*[ \t]*=[ \t]*|return[ \t]+)?(?:self\.)?([A-Za-z_]\w*[!?]?)[ \t]+(?!(?:do|if|unless|while|until|and|or|then|rescue|in|end)\b)(?=[A-Za-z_@$"'`\[0-9]|:[A-Za-z_"]|\*\*?[A-Za-z_])/gm;
+/** 0.2.9 item 7: a bare call as the first argument of another one (`puts run_ping h`, `if run_ping h` read from the
+ *  `if`): the same name / first-argument shape, matched where the previous call's arguments start. */
+const RUBY_NEXT = /(?:self\.)?([A-Za-z_]\w*[!?]?)[ \t]+(?!(?:do|if|unless|while|until|and|or|then|rescue|in|end)\b)(?=[A-Za-z_@$"'`\[0-9]|:[A-Za-z_"]|\*\*?[A-Za-z_])/y;
 /** XW13 item 4: the same statement start with an ambiguous first argument (`run_ping -h`, `f !x`, `f &b`, `f ::X`,
  *  `f *x` with a space after): Ruby itself warns; a same-file name with input on the line is listed. */
 const RUBY_AMBIG = /(?:^|;|\b(?:then|else|do)\b|\|[^|\n]{0,200}\|)[ \t]*(?:[A-Za-z_@$]\w*[ \t]*=[ \t]*|return[ \t]+)?(?:self\.)?([A-Za-z_]\w*[!?]?)[ \t]+(?=[-+!~&](?![\s=&|])|::)/gm;
 /** where a bracket-less Ruby call's arguments end: a newline (unless the line ends with `,` or `\`), `;`, an unmatched
- *  closing bracket, or a trailing modifier (` if ..`, ` unless ..`, ` do`); -1 when it cannot be lined up. */
-function rubyArgsEnd(m: string, table: Int32Array, from: number): number {
+ *  closing bracket, or a trailing modifier (` if ..`, ` unless ..`, ` do`, ` then`); -1 when it cannot be lined up.
+ *  0.2.9 item 8: `amb` gets the next line when a line ends in a `/` that may close a regex or divide (the lexer's
+ *  literal cannot be told from a name made of `x`): the caller lists the route when that line carries input. */
+function rubyArgsEnd(m: string, table: Int32Array, from: number, code?: string, amb?: { from: number; to: number }): number {
   const lim = Math.min(m.length, from + MULTI_CHARS);
   // last: the last non-blank character; spaced: a blank came right before it
-  let last = "", spaced = false, blank = false;
+  let last = "", lastAt = -1, spaced = false, blank = false;
   for (let i = from; i < lim; i++) {
     const c = m[i];
-    if (c === "(" || c === "[" || c === "{") { const j = table[i]; if (j < 0 || j >= lim) return -1; i = j; last = m[j]; spaced = blank; blank = false; continue; }
+    if (c === "(" || c === "[" || c === "{") { const j = table[i]; if (j < 0 || j >= lim) return -1; i = j; last = m[j]; lastAt = j; spaced = blank; blank = false; continue; }
     if (c === ")" || c === "]" || c === "}" || c === ";") return i;
     // XW13 item 4: the arguments go on after a trailing `,` / `\` / binary operator, or onto a next line that starts
     // with `.` / `&.` (a chained call); a `?` / `/` right after a word or a literal ends a predicate name (`quiet?`) or
     // a regex (`/re/`), so only a spaced one is an operator
-    if (c === "\n") { if (/[,\\+\-*%|&^<>=~:.]/.test(last) || (/[?\/]/.test(last) && spaced) || /^\n[ \t]*&?\.(?!\.)/.test(m.slice(i, i + 200))) continue; return i; }
-    if (c === " " || c === "\t" || c === "\r") { if (/^[ \t]+(?:if|unless|while|until|rescue|do|and|or)\b/.test(m.slice(i, i + 10))) return i; blank = true; continue; }
-    last = c; spaced = blank; blank = false;
+    if (c === "\n") {
+      if (/[,\\+\-*%|&^<>=~:.]/.test(last) || (/[?\/]/.test(last) && spaced) || /^\n[ \t]*&?\.(?!\.)/.test(m.slice(i, i + 200))) continue;
+      // 0.2.9 item 8: an unspaced `?` / `/` is told by what stands before it, not by spacing: after `)` / `]` / `}` it is
+      // an operator (`f(1)?` a ternary, `g(x)/` a division); `?` after a word ends a predicate name (`quiet?`); `/` ends
+      // a regex only where the lexer blanked a literal body before it (code differs from masked), divides after any
+      // other code (`a/`), and cannot be told after a run of `x` that is the same in both (a name, or a regex body)
+      if (last === "?" || last === "/") {
+        const p = m[lastAt - 1] ?? "";
+        if (/[)\]}]/.test(p) || (last === "?" && /["'`]/.test(p))) continue;
+        if (last === "/" && code) {
+          let s = lastAt; while (s > from && m[s - 1] === "x") s--;
+          let unsure = false;
+          // a body the lexer blanked (code differs from masked) is a regex literal: it ends the arguments
+          if (s === lastAt || code.slice(s, lastAt) === m.slice(s, lastAt)) {
+            if (m[s - 1] !== "/") { if (s < lastAt || /[\w"'`]/.test(p)) continue; unsure = true; } // `a/`, `xx/`: divides
+            else {
+              // `/x/`: what stands before the opening `/` decides: a value is expected (`, /x/`) = a regex; right after a
+              // name or a bracket (`h/x/`) = two divisions; after a name and a blank (`foo /x/`) Ruby guesses: unsure
+              let b = s - 2; while (b >= from && (m[b] === " " || m[b] === "\t")) b--;
+              const bc = b >= from ? m[b] : "";
+              if (b === s - 2 && /[\w)\]}"'`]/.test(bc)) continue;
+              if (bc !== "" && !/[,(=\[{|&!?:;+\-*%<>~^]/.test(bc)) unsure = true;
+            }
+          }
+          if (unsure && amb) { const e = m.indexOf("\n", i + 1); amb.from = i; amb.to = e < 0 ? m.length : e; }
+        }
+      }
+      return i;
+    }
+    if (c === " " || c === "\t" || c === "\r") { if (/^[ \t]+(?:if|unless|while|until|rescue|do|and|or|then)\b/.test(m.slice(i, i + 10))) return i; blank = true; continue; }
+    last = c; lastAt = i; spaced = blank; blank = false;
   }
   return lim >= m.length ? m.length : -1;
 }
@@ -1432,6 +1492,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
   };
   const reads = (d: HelperDef, hCode: string, hMasked: string) => (d.reads ??= readsRequest(hCode, hMasked, R, lang));
+  const namesHelper = (t: string) => { for (const m of t.matchAll(/[A-Za-z_$][\w$]*([!?])?/g)) if (ix.byName.has(m[0]) || (m[1] && ix.byName.has(m[0].slice(0, -1)))) return true; return false; };
   const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table) => {
     for (const m of bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL)) {
       if (work < 0) return;
@@ -1456,27 +1517,48 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (site(defs, args, ctx, depth)) return;
     }
     // XW12 item 3: a Ruby call without brackets at a statement start (`run_ping params[:h]`)
+    // 0.2.9 item 7: then along a chain of bare calls (`puts run_ping h`, `if run_ping h`), each hop past the last
+    // XW20 item 1: every hop is charged before its name is looked up, and a chain start inside text an earlier chain
+    // already walked is skipped (the hops partition the walked text, so that start is one of them): each character is
+    // walked once (`a not a not ...` would otherwise start a chain at every `not`)
+    let walked = -1;
     if (lang === "ruby") for (const m of bodyMasked.matchAll(RUBY_BARE)) {
-      if (work < 0) return;
-      const defs = ix.byName.get(m[1]);
-      if (!defs) continue;
-      const from = m.index! + m[0].length, to = rubyArgsEnd(bodyMasked, table, from);
-      work -= 1 + (to > from ? to - from : Math.min(MULTI_CHARS, bodyMasked.length - from));
-      if (work < 0) { over = true; return; }
-      if (to < 0) {
-        const e = Math.min(bodyMasked.length, from + MULTI_CHARS);
-        if (ctx.carries({ code: bodyCode.slice(from, e), masked: bodyMasked.slice(from, e) })) over = true;
-        continue;
+      let name = m[1], from = m.index! + m[0].length, hop = from;
+      while (hop > 0 && (bodyMasked[hop - 1] === " " || bodyMasked[hop - 1] === "\t")) hop--;
+      hop -= name.length;
+      if (hop < walked) continue;
+      for (;;) {
+        if (work < 0) { over = true; return; }
+        work -= 1 + (from - hop);
+        if (work < 0) { over = true; return; }
+        if (from > walked) walked = from;
+        const defs = ix.byName.get(name);
+        if (defs) {
+          const amb = { from: -1, to: -1 };
+          const to = rubyArgsEnd(bodyMasked, table, from, bodyCode, amb);
+          work -= 1 + (to > from ? to - from : Math.min(MULTI_CHARS, bodyMasked.length - from));
+          if (work < 0) { over = true; return; }
+          if (to < 0) {
+            const e = Math.min(bodyMasked.length, from + MULTI_CHARS);
+            if (ctx.carries({ code: bodyCode.slice(from, e), masked: bodyMasked.slice(from, e) })) over = true;
+            break;
+          }
+          if (amb.from >= 0 && ctx.carries({ code: bodyCode.slice(amb.from, amb.to), masked: bodyMasked.slice(amb.from, amb.to) })) over = true;
+          const args: Call["args"] = [];
+          let s = from;
+          for (let i = from; i < to; i++) {
+            const c = bodyMasked[i];
+            if ((c === "(" || c === "[" || c === "{") && table[i] > i) i = table[i];
+            else if (c === ",") { args.push({ code: bodyCode.slice(s, i), masked: bodyMasked.slice(s, i) }); s = i + 1; }
+          }
+          if (bodyMasked.slice(s, to).trim()) args.push({ code: bodyCode.slice(s, to), masked: bodyMasked.slice(s, to) });
+          if (site(defs, args, ctx, depth)) return;
+        }
+        RUBY_NEXT.lastIndex = from;
+        const n = RUBY_NEXT.exec(bodyMasked);
+        if (!n) break;
+        name = n[1]; hop = n.index; from = n.index + n[0].length;
       }
-      const args: Call["args"] = [];
-      let s = from;
-      for (let i = from; i < to; i++) {
-        const c = bodyMasked[i];
-        if ((c === "(" || c === "[" || c === "{") && table[i] > i) i = table[i];
-        else if (c === ",") { args.push({ code: bodyCode.slice(s, i), masked: bodyMasked.slice(s, i) }); s = i + 1; }
-      }
-      if (bodyMasked.slice(s, to).trim()) args.push({ code: bodyCode.slice(s, to), masked: bodyMasked.slice(s, to) });
-      if (site(defs, args, ctx, depth)) return;
     }
     // XW13 item 4: an ambiguous first argument (`run_ping -h`) to a same-file name: listed when the rest of the line
     // carries input (never parsed further)
@@ -1493,7 +1575,9 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (work < 0) return;
       work -= 1 + t.code.length;
       if (work < 0) { over = true; return; }
-      if (t.unsure) { if (ctx.carries(t)) over = true; continue; }
+      // XW21 item b: unsure text fails closed even with no visible input: one that reads the request or names ANY
+      // same-file helper (`Svc.Ping()` may read Request.Query itself) lists the route (its masked text is its raw text)
+      if (t.unsure) { if (ctx.carries(t) || namesHelper(t.code)) over = true; continue; }
       visit(t.code, t.masked, ctx, depth, bracketTable(t.masked));
       if (work < 0) return;
     }
@@ -1504,13 +1588,17 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       const tainted = args.map((a) => ctx.carries(a));
       const anyTaint = tainted.some(Boolean);
       // a keyword argument: Python / Kotlin `name=`, Ruby `name:` (never a scoped `Foo::Bar`; XW11 item 1)
-      const kws = args.map((a) => ((lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked)?.[1]
-        : lang === "ruby" ? /^\s*([A-Za-z_]\w*):(?!:)/.exec(a.masked)?.[1] : undefined));
+      // XW20 item 2: a Ruby argument in the keyword hash: `name:`, a `=>` pair, a quoted-symbol key (`"a":`); its key's
+      // name, or "" when the key cannot be told (a string key, `"#{k}":`)
+      const rkey = lang === "ruby" ? args.map((a) => rubyHashKey(a)) : [];
+      const inHash = (j: number) => rkey[j] !== undefined;
+      const kws = args.map((a, j) => ((lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked)?.[1]
+        : lang === "ruby" ? rkey[j] || undefined : undefined));
       // an overloaded name: every candidate whose parameters can take these arguments, a bodiless declaration (an
       // interface or abstract method) only when nothing else is there
       // an argument unpacked at the call (`*xs`, `**kw`, `...xs`, Go `xs...`): which parameter takes it is unknown
       const spread = args.map((a) => (lang === "js" || lang === "php" ? /^\s*\.\.\./ : lang === "go" ? /\.\.\.\s*$/ : lang === "python" || lang === "ruby" || lang === "jvm" ? /^\s*\*/ : /$^/).test(a.masked));
-      const fits = (d: HelperDef) => { const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean) || spread.some(Boolean); };
+      const fits = (d: HelperDef) => { const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean) || rkey.some((k) => k !== undefined) || spread.some(Boolean); };
       let cands = defs.length === 1 ? defs : defs.filter(fits);
       // XW10 item 12: drop only candidates that certainly have no body (an interface / abstract declaration), and only
       // when another one is left; a body that merely cannot be lined up stays, so a tainted call to it is listed
@@ -1527,15 +1615,20 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
           // **kwargs (a Python / Ruby rest) or a trailing variadic; a positional one at / after the variadic goes to it
           if (spread[i]) { if (!seeded) { seeded = true; params.names.forEach((_, k) => take(k)); if (params.names.length === 0) lost = true; } return; }
           const kw = kws[i];
-          if (kw) {
+          if (kw || inHash(i)) {
             // XW13 item 3: Ruby never fills a positional parameter by keyword; with no keyword parameter and no
             // **opts, keywords arrive as one hash in the parameter after the positional arguments, else unsure
+            // (0.2.9 item 3: the hash takes the next free positional slot, `f(host: h)` to `def f(host, opts = {})`
+            // fills `host`; a splat or block argument at the call, or an out-of-order layout, leaves it unknown)
             if (params.hash >= 0) {
-              if (args.filter((_, j) => !kws[j]).length === params.hash) take(params.hash);
-              else if (params.rest >= 0) take(params.rest);
-              else lost = true;
+              const posArgs = args.filter((a, j) => !inHash(j) && !/^\s*&(?!&)/.test(a.masked));
+              const k = posArgs.some((a) => /^\s*\*/.test(a.masked)) ? -1 : rubyHashSlot(params, posArgs.length);
+              if (k >= 0) take(k); else lost = true;
               return;
             }
+            // XW20 item 2: a key that cannot be told goes to **opts, else it is listed (Ruby raises on it)
+            // a key that cannot be told may bind any named keyword: feed **opts AND list the route (fail closed)
+            if (!kw) { if (params.kwrest >= 0) take(params.kwrest); lost = true; return; }
             const k = params.names.findIndex((n) => n.includes(kw));
             if (k >= 0 && k !== params.rest && k !== params.kwrest) { fed.add(kw); if (params.partial[k]) lost = true; }
             else if (params.kwrest >= 0) take(params.kwrest);
