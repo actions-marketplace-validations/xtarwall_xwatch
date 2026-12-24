@@ -221,7 +221,9 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
 
   // local code checks (they read code, so they never enter the summary): a handler they could not read is listed
   const local = { checks: [] as LocalCheckHit[], skipped: [] as LocalSkip[] };
-  const byPathText = new Map(allFiles.map((f) => [f.path, f.text]));
+  // file text is read only when a Possible finding needs its check's line (a pack's own failures stay coverage)
+  const byPathFile = new Map(allFiles.map((f) => [f.path, f]));
+  const byPathText = (p: string): string | undefined => { try { return byPathFile.get(p)?.text; } catch { return undefined; } };
   for (const x of rows) {
     const at = { method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line };
     // a handler whose body was not read (in another file, over a pack's read cap, unresolved) is listed, never passed
@@ -262,11 +264,11 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
  * follows its route), then anywhere in that file. Never another file: a guard is never cited where it is not. null when
  * the line is not found (the report then says "in this handler").
  */
-export function guardLocation(code: string, at: number, bodyFile: string, routeFile: string, routeLine: number, files: ReadonlyMap<string, string>): string | null {
+export function guardLocation(code: string, at: number, bodyFile: string, routeFile: string, routeLine: number, textOf: (path: string) => string | undefined): string | null {
   const ls = code.lastIndexOf("\n", at - 1) + 1;
   let le = code.indexOf("\n", at); if (le < 0) le = code.length;
   const want = code.slice(ls, Math.min(le, ls + 400)).trim();
-  const text = files.get(bodyFile);
+  const text = textOf(bodyFile);
   if (!want || text === undefined) return null;
   let from = 0;
   if (bodyFile === routeFile) for (let n = 1; n < routeLine && from >= 0; n++) from = text.indexOf("\n", from) + 1 || -1;
