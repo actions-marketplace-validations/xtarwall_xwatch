@@ -17,6 +17,8 @@ import type { Literal, Source } from "../../source.ts";
 export interface PySource extends Source {
   /** 1-based line numbers whose first character is inside a string that began on an earlier line. */
   contLines: Set<number>;
+  /** the bracket table over `masked` (see closeTable). */
+  closeAt: BracketTable;
 }
 
 const PREFIX = /^[rRbBuUfF]{1,2}$/;

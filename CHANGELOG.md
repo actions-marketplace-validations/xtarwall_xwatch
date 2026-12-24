@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Last round on string templates, Ruby calls and defaults (never silent when unsure):** a sink written inside a
+  string template (`"${Runtime.getRuntime().exec(cmd)}"`, Ruby `"#{system(..)}"`, Python `f"{os.system(..)}"`) is
+  checked like any other code, with or without helpers; Kotlin raw `"""` and Python `f"""` templates are read across
+  lines, and a call on input inside a literal whose kind cannot be told (a Ruby heredoc or `%Q(..)`, a C# `$$"""` raw
+  string) lists the route as not fully checked; interpolations are read with each language's own lexer (a Python `//`
+  is division) and an unbalanced one carrying input is listed; a Ruby keyword argument to a method with no keyword
+  parameter goes to the options hash, never to a positional parameter that shares its name; Ruby calls without
+  brackets continue after a trailing operator or a next line starting with `.` / `&.`, `self.f x` is followed, and an
+  ambiguous first argument carrying input (`run_ping -h`) is listed; a Java / Kotlin arrow arm assigning a name declared
+  with no initializer (`String sql;`, `val sql: String`) or a handler parameter is read; parameter defaults run in
+  order, so a default carrying input (`cmd = "ping " + h`, or one reading the request) feeds later defaults and the body.
 - **Fix round on the last three misses (Ruby, Kotlin, all template strings):** a Ruby keyword argument that no keyword
   parameter or `**opts` takes now goes to the implicit options hash, the last positional parameter
   (`def run_ping(host, opts = {})`), instead of listing the route as not fully checked; a call inside a string template
