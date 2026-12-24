@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Fix round on the last three misses (Ruby, Kotlin, all template strings):** a Ruby keyword argument that no keyword
+  parameter or `**opts` takes now goes to the implicit options hash, the last positional parameter
+  (`def run_ping(host, opts = {})`), instead of listing the route as not fully checked; a call inside a string template
+  (`val o: String = "${ping(h)}"` in a bodiless Kotlin class, Ruby `"#{ping(h)}"`, Python `f"{ping(h)}"`, C#
+  `$"{Ping(h)}"`) is read as code, in parameter defaults and in bodies alike (single-quoted Ruby and plain Python strings
+  never interpolate and stay quiet); a Ruby call without brackets at a statement start (`run_ping params[:h]`,
+  `f "x", target: h`, `out = run_ping h`) is followed when the file defines it, while `puts "x"` and `render json: x` are
+  never followed unless the file defines them.
 - **Three more silent misses closed (JVM, Ruby, JavaScript):** a Ruby keyword argument at a helper call
   (`run_ping("x", target: params[:h])`) goes to its named keyword parameter or to `**opts` (before, it was handed to
   `*rest` and the command in the helper was missed); a Java arrow switch arm (`case "one" -> sql = sql + id;`) and a
