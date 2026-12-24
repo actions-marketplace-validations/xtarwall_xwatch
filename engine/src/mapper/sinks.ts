@@ -549,8 +549,10 @@ const BUILD = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\.|->)[ \t]*(?:append|Append
 const READ_BACK = /^&?\s*(\$?[A-Za-z_]\w*)(?:\s*(?:\.|->)\s*(?:toString|String|ToString|to_string|as_str|toSql|getSQL|join)\s*\(\s*\))?$/;
 const MULTI_LINES = 30, MULTI_CHARS = 4000;
 /** a bare reassignment at a statement start (`sql = sql + " WHERE id = " + id`) on the packs whose assignment table only
- *  reads declarations (JVM, .NET, Rust); never `==` or `=>`, never `this.x =` or `a.b =`. */
-const BARE_SET = /(?:^|[;{}])[ \t]*([A-Za-z_]\w*)[ \t]*=(?![=>])/gm;
+ *  reads declarations (JVM, .NET, Rust); never `==` or `=>`, never `this.x =` or `a.b =`. A statement also starts after
+ *  a brace-less control header's `)` (`if (x) sql = ..`), `else`, `do`, and a `case ..:` / `default:` label (XW10 item
+ *  10); a bare `:` never counts (a Kotlin `val q: String = ..` is a declaration, not a set of `String`). */
+const BARE_SET = /(?:^|[;{})]|\b(?:else|do)\b|\bcase\b[^:;\n]{0,200}:|\bdefault[ \t]*:)[ \t]*([A-Za-z_]\w*)[ \t]*=(?![=>])/gm;
 
 /** What the multi-statement reading found, read by the query-call loop. `charge` spends the shared reading budget (each
  *  query call's text, before it is read: nested calls stay linear). partial = past the budget; unsure = a query call's
@@ -599,8 +601,8 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
     return lim;
   };
   const piece = (s: number, e: number) => ({ code: code.slice(s, e), masked: masked.slice(s, e) });
-  const tokens = (m: string) => [...m.matchAll(lang === "php" ? PHP_VAR : TOKEN)].map((t) => t[0]);
-  /** every name an expression may use (the same reads as usedTaint), for Set lookups in each pass. */
+  /** every name an expression may use (the same reads as usedTaint), for Set lookups in each pass: a name used only
+   *  inside an interpolation (f"{q}", "#{q}", $"{q}", Kotlin "$q") counts too (XW10 item 9). */
   const namesIn = (p: { code: string; masked: string }): string[] => {
     const out = new Set<string>();
     for (const m of p.masked.matchAll(TOKEN)) out.add(m[0]);
@@ -611,12 +613,12 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
   };
   const joinOp = (p: { code: string; masked: string }) => JOIN_OP.test(p.masked) || /\bf["']|\$"|#\{|\$\{/.test(p.code)
     || (lang === "php" && (PHP_DOT.test(p.masked) || /"[^"\n]*\$\w+/.test(p.code))) || (lang === "jvm" && /"[^"\n]*\$[A-Za-z_]/.test(p.code));
-  type Ev = { at: number; name: string; kind: "set" | "feed"; cut: boolean; sql: boolean; src: boolean; join: boolean; names: string[]; toks: string[] };
+  type Ev = { at: number; name: string; kind: "set" | "feed"; cut: boolean; sql: boolean; src: boolean; join: boolean; names: string[] };
   const evs: Ev[] = [];
   const add = (at: number, name: string, kind: Ev["kind"], s: number) => {
     const e = span(s), text = piece(s, e);
     st.budget -= e - s;
-    evs.push({ at, name, kind, cut, sql: SQL_TEXT.test(text.code), src: R.source.test(text.masked), join: joinOp(text), names: namesIn(text), toks: tokens(text.masked) });
+    evs.push({ at, name, kind, cut, sql: SQL_TEXT.test(text.code), src: R.source.test(text.masked), join: joinOp(text), names: namesIn(text) });
   };
   for (const a of ctx.assigns) {
     const names = a.lhs.split(",").map((t) => t.trim()).filter((n) => IDENT.test(n) || /^\$\w+$/.test(n));
@@ -630,7 +632,7 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
   const lt = new Set<string>(ctx.taint), hold = new Set<string>(), fed = new Set<string>(), joined = new Set<string>(sqlVars), unsure = new Set<string>();
   const any = (l: string[], s: Set<string>) => s.size > 0 && l.some((t) => s.has(t));
   let cost = 0;
-  for (const e of evs) cost += 1 + e.names.length + e.toks.length;
+  for (const e of evs) cost += 1 + e.names.length;
   for (let pass = 0; pass < 4 && !st.partial; pass++) {
     st.budget -= cost;
     if (st.budget < 0) { st.partial = true; break; }
@@ -642,13 +644,13 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
       if (e.sql) hold.add(e.name);
       if (e.kind === "set") {
         // one assignment read to its real end (several lines), or `q = q + <input>` / `q = base + <input>`
-        if (input && e.join && (e.sql || any(e.toks, hold))) joined.add(e.name);
+        if (input && e.join && (e.sql || any(e.names, hold))) joined.add(e.name);
       } else {
         if (input) fed.add(e.name);
         if (hold.has(e.name) && fed.has(e.name)) joined.add(e.name);
       }
       // text taken from a joined name is joined: q = sb.toString(), q = " ".join(parts), q += cond
-      if (any(e.toks, joined)) joined.add(e.name);
+      if (any(e.names, joined)) joined.add(e.name);
     }
     if (lt.size + hold.size + fed.size + joined.size + unsure.size === before) break;
   }
@@ -660,10 +662,11 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
     reaches: (q) => {
       const rb = READ_BACK.exec(q.masked.trim());
       if (rb && joined.has(rb[1])) return true;
-      const ts = tokens(q.masked);
+      const ts = namesIn(q);
       if (any(ts, joined)) return true;
-      // a holder joined inline at the call: execute(sql % uid), query(sql + id), sql.format(id)
-      if (any(ts, hold) && joinOp(q) && carriesLt(q)) return true;
+      // SQL text (a literal, or a holder) joined inline at the call with input or a fragment fed input (XW10 item 8):
+      // execute(sql % uid), query(sql + id), sql.format(id), execute("SELECT .. WHERE " + cond) after cond += uid
+      if ((SQL_TEXT.test(q.code) || any(ts, hold)) && joinOp(q) && carriesLt(q)) return true;
       if (any(ts, unsure)) st.unsure = true;
       return false;
     },
@@ -828,10 +831,13 @@ export interface HelperFile { code: string; masked: string }
  *  call past either is listed under "Not assessed" (over_budget), never passed as clean. */
 export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
 
-/** params: per parameter the names it binds (one, several when destructured, none when unreadable), and whether the last
- *  one takes any number of arguments. reads: the body reads the request itself (cached per definition). */
-interface Params { names: string[][]; variadic: boolean }
-interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number } | null | undefined; reads?: boolean }
+/** params: per parameter the names it binds (one, several when destructured, none when unreadable) and whether that
+ *  pattern was read only in part; rest = the parameter that takes any number of positional arguments (`*args`,
+ *  `...xs`, `vararg`, `params`), kwrest = Python / Ruby `**kwargs` (-1 when none). reads: the body reads the request
+ *  itself (cached per definition). decl: certainly no body (a `;` after the signature, `abstract`, an interface member,
+ *  a type declared with no body). type: a class / record / struct header (`data class UserDto(..)`, `record R(..)`). */
+interface Params { names: string[][]; partial: boolean[]; rest: number; kwrest: number; variadic: boolean }
+interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean }
 interface HelperIndex { byName: Map<string, HelperDef[]>; table: Int32Array }
 const NOT_NAME = new Set(["if", "for", "while", "switch", "catch", "synchronized", "using", "foreach", "lock", "fixed", "return", "new", "else", "throw", "case", "await", "yield", "when", "elif", "sizeof", "typeof", "function", "fn", "func", "def", "match", "loop", "unsafe", "do", "try", "in", "is", "as", "not", "and", "or"]);
 const DEFS: Record<SinkLang, RegExp> = {
@@ -868,54 +874,106 @@ function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
     }
     const open = d.index! + d[0].length - 1;
     const def: HelperDef = { name, at: d.index!, open: m[open] === "(" ? open : -1, params: null, body: undefined };
+    // a primary constructor on a type header: Kotlin `class Svc(..)` / `data class D(..)`, Java `record R(..)`, C#
+    // `record R(..)` / `class C(..)` / `record struct S(..)`
+    if ((lang === "jvm" || lang === "dotnet") && /\b(?:class|record|struct)[ \t]+$/.test(m.slice(Math.max(0, d.index! - 16), d.index!))) def.type = true;
     let l = ix.byName.get(name); if (!l) ix.byName.set(name, (l = [])); l.push(def);
   }
   per.set(lang, ix);
   return ix;
 }
 
-/** the names a destructuring pattern binds: `{ host, port: p, ...rest }`, `[a, b]`, Rust `(a, b)`. */
-function destructured(t: string): string[] {
-  const inner = t.slice(1, Math.max(1, t.lastIndexOf(t[0] === "{" ? "}" : t[0] === "[" ? "]" : ")")));
-  return inner.split(",").map((p) => p.split("=")[0].split(":").pop()!.replace(/\.\.\./, "").replace(/^\s*(?:mut|ref)\s+/, "").trim()).filter((n) => IDENT.test(n));
+/** positions of `ch` outside brackets in `s` (masked text). */
+function topLevel(s: string, ch: string): number[] {
+  const out: number[] = [];
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (c === ch && depth === 0) out.push(i);
+  }
+  return out;
+}
+
+/** the names a destructuring pattern binds: `{ host, port: p, ...rest }`, `[a, b]`, Rust `(a, b)`, nested ones
+ *  (`{ opts: { host }, n }`, `[[a, b], c]`) read recursively. The pattern is the bracket opened at index 0 (a type
+ *  annotation after it, `{ a, b }: { a: string }`, is never read as names). ok = false when the bracket never closes, or
+ *  an element is neither a name nor a pattern (or nests too deep): the caller then treats the parameter as partly
+ *  unreadable, so a tainted argument for it lists the route as not fully checked (XW10 items 11, 14). */
+function destructured(t: string, depth = 0): { names: string[]; ok: boolean } {
+  const end = closeAt(t, 0, t.length + 1);
+  if (end < 0 || depth > 8) return { names: [], ok: false };
+  const obj = t[0] === "{", inner = t.slice(1, end - 1);
+  const names: string[] = [];
+  let ok = true, from = 0;
+  for (const cut of [...topLevel(inner, ","), inner.length]) {
+    let e = inner.slice(from, cut).trim();
+    from = cut + 1;
+    if (!e) continue;
+    e = e.replace(/^\.\.\./, "").replace(/^(?:mut|ref)\s+/, "").trim();
+    const eq = topLevel(e, "=").find((i) => e[i + 1] !== "=" && e[i + 1] !== ">" && e[i - 1] !== "=" && e[i - 1] !== "!");
+    if (eq !== undefined) e = e.slice(0, eq).trim();
+    if (obj) { const colon = topLevel(e, ":")[0]; if (colon !== undefined) e = e.slice(colon + 1).trim(); }
+    if (/^[{[(]/.test(e)) { const r = destructured(e, depth + 1); names.push(...r.names); ok &&= r.ok; }
+    else if (IDENT.test(e)) names.push(e);
+    else ok = false;
+  }
+  return { names, ok };
 }
 
 /** the parameters of a definition, in order (self / cls / this receivers left out). */
 function paramsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): Params {
   if (d.params) return d.params;
   const args = d.open >= 0 ? callArgs(file.code, file.masked, d.open, ix.table) : [];
-  const names: string[][] = [];
-  let variadic = false;
+  const names: string[][] = [], partial: boolean[] = [];
+  let rest = -1, kwrest = -1;
   for (const a of args ?? []) {
     const raw = a.masked.trim();
-    variadic = /\.\.\.|^\*|\bvararg\b|^params\b/.test(raw);
-    if ((lang === "js" && /^[{[]/.test(raw)) || (lang === "rust" && /^(?:mut\s+)?\(/.test(raw))) { names.push(destructured(raw.replace(/^mut\s+/, ""))); continue; }
+    const kw = (lang === "python" || lang === "ruby") && /^\*\*/.test(raw);
+    const pos = !kw && ((lang === "python" || lang === "ruby") ? /^\*/.test(raw) : /\.\.\.|^\*|\bvararg\b|^params\b/.test(raw));
+    if ((lang === "js" && /^[{[]/.test(raw)) || (lang === "rust" && /^(?:mut\s+)?\(/.test(raw))) {
+      const r = destructured(raw.replace(/^mut\s+/, ""));
+      names.push(r.names); partial.push(!r.ok);
+      continue;
+    }
     let t = raw.replace(/@[\w.]+(?:\s*\([^()]*\))?/g, " ").replace(/\[[^\]]*\]/g, " ").split("=")[0].trim();
-    t = t.replace(/^(?:final|ref|out|in|params|mut|vararg|readonly|this)\s+/, "").replace(/^[*&]+\s*/, "").replace(/^\.\.\./, "");
+    // modifiers, and Kotlin / C# primary-constructor properties (`private val host: String`)
+    t = t.replace(/^(?:(?:final|ref|out|in|params|mut|vararg|readonly|this|val|var|private|public|protected|internal|override|open)\s+)+/, "").replace(/^[*&]+\s*/, "").replace(/^\.\.\./, "");
     let n: string | undefined;
     if (lang === "php") n = /\$[A-Za-z_]\w*/.exec(t)?.[0];
     else if (lang === "jvm" || lang === "dotnet") n = t.includes(":") ? /^[A-Za-z_]\w*/.exec(t)?.[0] : /([A-Za-z_]\w*)\s*$/.exec(t)?.[1];
     else n = /^(?:mut\s+)?([A-Za-z_$][\w$]*)/.exec(t)?.[1];
     // a receiver is not an argument at the call (Python self / cls, Rust &self, a TypeScript `this:` parameter)
-    if (n && (n === "self" || n === "cls" || (lang === "js" && n === "this"))) { variadic = false; continue; }
-    names.push(n ? [n] : []);
+    if (n && (n === "self" || n === "cls" || (lang === "js" && n === "this"))) continue;
+    if (kw) kwrest = names.length;
+    else if (pos) rest = names.length;
+    names.push(n ? [n] : []); partial.push(false);
   }
-  d.params = { names, variadic };
+  d.params = { names, partial, rest, kwrest, variadic: rest >= 0 || kwrest >= 0 };
   return d.params;
 }
 
 /** The `{` that opens a definition's body, walking from just after its parameter list with the bracket table: result
  *  lists and array types are jumped (`(map[string]interface{}, error)`), a Go `interface{}` / `struct{..}` is a type,
  *  and in JavaScript / TypeScript a `{` right after `:`, `|`, `&`, `<` or `,` in a return-type annotation is a type.
- *  -1 when it cannot be lined up (a `;`, an expression body `=` / `=>`, nothing within 400 chars): ambiguous, so a
- *  tainted call to it is listed as not fully checked. */
+ *  -2 when there is certainly no body (XW10 item 12): a `;` after the signature (an interface / abstract method, a TS
+ *  overload signature, a C# positional record), the enclosing scope closing (`}`), or the next line starting another
+ *  declaration (a Kotlin interface member or a `data class` with no body). -1 when it cannot be lined up (an expression
+ *  body `=` / `=>`, nothing within 400 chars): ambiguous, so a tainted call to it is listed as not fully checked. */
+const NEXT_DECL = /^(?:@|(?:fun|val|var|public|private|protected|internal|override|abstract|open|sealed|class|interface|object|data|enum|record|struct|static|final|void|suspend|func|fn|pub|function|export|async|const|let|def|namespace|package|import)\b)/;
 function bodyBrace(m: string, table: Int32Array, from: number, lang: SinkLang): number {
   const lim = Math.min(m.length, from + 400);
   let typed = false, prev = ")";
   for (let i = from; i < lim; i++) {
     const ch = m[i];
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") continue;
-    if (ch === ";") return -1;
+    if (ch === "\n") {
+      let f = i + 1; while (f < lim && /\s/.test(m[f])) f++;
+      if (NEXT_DECL.test(m.slice(f, f + 12))) return -2;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") continue;
+    if (ch === ";" || ch === "}") return -2;
     if (ch === "=" && (lang === "js" || lang === "jvm" || lang === "dotnet")) return -1;
     if (ch === ":") typed = true;
     if (ch === "(" || ch === "[") { const j = table[i]; if (j < 0 || j >= lim) return -1; i = j; prev = m[j]; continue; }
@@ -932,11 +990,12 @@ function bodyBrace(m: string, table: Int32Array, from: number, lang: SinkLang): 
   return -1;
 }
 
-/** the body of a definition (offsets into the file), worked out on first use; null when it cannot be lined up. */
-function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): { start: number; end: number } | null {
+/** the body of a definition (offsets into the file), worked out on first use; null when it cannot be lined up, or when
+ *  there is certainly none (then d.decl is set). */
+function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): { start: number; end: number; brace: number } | null {
   if (d.body !== undefined) return d.body;
   const m = file.masked;
-  let body: { start: number; end: number } | null = null;
+  let body: { start: number; end: number; brace: number } | null = null;
   if (lang === "python" || lang === "ruby") {
     const indent = /^[ \t]*/.exec(m.slice(m.lastIndexOf("\n", d.at) + 1))![0].length;
     let i = m.indexOf("\n", d.open >= 0 && ix.table[d.open] > 0 ? ix.table[d.open] : d.at);
@@ -948,12 +1007,15 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
       i = le < m.length ? le : -1;
     }
     // past the line cap without the body's end: it cannot be lined up (never the rest of the file)
-    body = lines >= 4000 ? null : { start: d.at, end };
+    body = lines >= 4000 ? null : { start: d.at, end, brace: -1 };
+  } else if ((lang === "jvm" || lang === "dotnet" || lang === "php") && /\babstract\b/.test(m.slice(m.lastIndexOf("\n", d.at) + 1, d.at))) {
+    d.decl = true;
   } else {
     const close = d.open >= 0 ? ix.table[d.open] : -1;
     if (close > 0) {
       const o = bodyBrace(m, ix.table, close + 1, lang), e = o >= 0 ? ix.table[o] : -1;
-      if (e > o) body = { start: d.at, end: e + 1 };
+      if (o === -2) d.decl = true;
+      if (o >= 0 && e > o) body = { start: d.at, end: e + 1, brace: o };
     }
   }
   if (body && body.end - body.start > MAX_HANDLER_BYTES) body = null;
@@ -961,7 +1023,9 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
   return body;
 }
 
-const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer"]);
+/** words that may stand right before a call on the JVM / .NET packs (any other word there makes it a declaration).
+ *  `new` (decision 24 Dec): a same-file constructor is followed like a helper. */
+const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer", "new"]);
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
 
 /** work units one followHelpers call may spend on call sites (1 + the argument text of each), before reading their
@@ -1021,25 +1085,47 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       const kws = args.map((a) => ((lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked)?.[1] : undefined));
       // an overloaded name: every candidate whose parameters can take these arguments, a bodiless declaration (an
       // interface or abstract method) only when nothing else is there
-      const fits = (d: HelperDef) => { const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean); };
+      // an argument unpacked at the call (`*xs`, `**kw`, `...xs`, Go `xs...`): which parameter takes it is unknown
+      const spread = args.map((a) => (lang === "js" || lang === "php" ? /^\s*\.\.\./ : lang === "go" ? /\.\.\.\s*$/ : lang === "python" || lang === "ruby" || lang === "jvm" ? /^\s*\*/ : /$^/).test(a.masked));
+      const fits = (d: HelperDef) => { const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean) || spread.some(Boolean); };
       let cands = defs.length === 1 ? defs : defs.filter(fits);
-      if (cands.length > 1) { const bodied = cands.filter((d) => bodyOf(file, ix, d, lang)); if (bodied.length) cands = bodied; }
+      // XW10 item 12: drop only candidates that certainly have no body (an interface / abstract declaration), and only
+      // when another one is left; a body that merely cannot be lined up stays, so a tainted call to it is listed
+      if (cands.length > 1) { const real = cands.filter((d) => bodyOf(file, ix, d, lang) || !d.decl); if (real.length) cands = real; }
       if (cands.length === 0) { if (anyTaint) over = true; continue; }
       for (const d of cands) {
         const params = paramsOf(file, ix, d, lang);
         const fed = new Set<string>();
-        let lost = false;
+        let lost = false, seeded = false;
+        const take = (k: number) => { const p = params.names[k]; if (p && p.length) for (const n of p) fed.add(n); if (!p || !p.length || params.partial[k]) lost = true; };
         args.forEach((a, i) => {
           if (!tainted[i]) return;
+          // XW10 item 13: an unpacked argument seeds every parameter; a keyword goes to its parameter, else to
+          // **kwargs (a Python / Ruby rest) or a trailing variadic; a positional one at / after the variadic goes to it
+          if (spread[i]) { if (!seeded) { seeded = true; params.names.forEach((_, k) => take(k)); if (params.names.length === 0) lost = true; } return; }
           const kw = kws[i];
-          const p = kw ? (params.names.some((n) => n.includes(kw)) ? [kw] : params.variadic ? params.names[params.names.length - 1] : undefined)
-            : i < params.names.length ? params.names[i] : params.variadic ? params.names[params.names.length - 1] : undefined;
-          if (p && p.length) for (const n of p) fed.add(n);
-          else lost = true;
+          if (kw) {
+            const k = params.names.findIndex((n) => n.includes(kw));
+            if (k >= 0 && k !== params.rest && k !== params.kwrest) { fed.add(kw); if (params.partial[k]) lost = true; }
+            else if (params.kwrest >= 0) take(params.kwrest);
+            else if (lang !== "python" && params.rest >= 0) take(params.rest);
+            else lost = true;
+            return;
+          }
+          const k = params.rest >= 0 && i >= params.rest ? params.rest : i;
+          if (k === params.kwrest || k >= params.names.length) lost = true;
+          else take(k);
         });
         if (lost) over = true; // input handed to an argument no parameter name takes (`arguments[0]`, an unreadable one)
         const body = bodyOf(file, ix, d, lang);
+        // decision 24 Dec: a data carrier (a record / data class / type header with no body) stores values; nothing in it
+        // can reach a sink, so it is not followed and does not make the route Not assessed
+        if (!body && d.decl && d.type) continue;
         if (!body) { if (fed.size || lost) over = true; continue; }
+        // an empty type body (`record R(String id) {}`), or a constructor / method that only assigns fields: no call in
+        // it, so nothing can reach a sink (not followed, not counted against the helper budget). Read once per definition
+        // over `code`, so a call inside a string template counts.
+        if ((lang === "jvm" || lang === "dotnet") && body.brace >= 0 && (d.inert ??= !/[\w$>\]?)][ \t]*\(|`/.test(file.code.slice(body.brace + 1, body.end - 1)))) continue;
         const hCode = file.code.slice(body.start, body.end), hMasked = file.masked.slice(body.start, body.end);
         if (fed.size === 0 && !reads(d, hMasked)) continue;
         const key = `${d.at}:${[...fed].sort().join(",")}`;
