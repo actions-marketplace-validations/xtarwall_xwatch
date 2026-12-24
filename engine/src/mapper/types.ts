@@ -39,6 +39,10 @@ export interface FoundRoute {
   /** LOCAL ONLY: the handler answers every method (no method in its pattern and none checked in its body). It is
    *  checked as a POST route, since a route that answers POST is a POST route; the report says so in plain words. */
   anyMethod?: boolean;
+  /** LOCAL ONLY: a handler body read for the local code checks only (a JS handler exported by another repo file and
+   *  followed one hop); the route's facts still treat its body as unknown. */
+  sinkCode?: string;
+  sinkMasked?: string;
 }
 
 export interface CoverageEntry {

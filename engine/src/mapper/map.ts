@@ -48,7 +48,8 @@ export interface MapResult {
   rawDeps: string[];
   /** LOCAL ONLY: routes a local code check flagged (they read code, so they never enter the summary or the payload). */
   localChecks: LocalCheckHit[];
-  /** LOCAL ONLY: routes the local code checks did NOT read (body too large, or unreadable): listed under "Not assessed". */
+  /** LOCAL ONLY: routes the local code checks did NOT read (body too large, unreadable, or not read at all: in another
+   *  file or over a pack's read cap): listed under "Not assessed". */
   localSkipped: LocalSkip[];
   /** LOCAL ONLY: routes whose handler answers every method (checked as POST routes); the report says so. */
   anyMethod: { file: string; line: number }[];
@@ -59,7 +60,7 @@ export interface MapResult {
 
 /** weak = a guard was found in the handler but could not be tied to the call: lower confidence, still reported. */
 export interface LocalCheckHit { kind: SinkKind; method: string; path: string; file: string; line: number; anyMethod?: boolean; weak?: boolean }
-export interface LocalSkip { method: string; path: string; file: string; line: number; reason: "too_large" | "unreadable" }
+export interface LocalSkip { method: string; path: string; file: string; line: number; reason: "too_large" | "unreadable" | "body_not_read" }
 
 /** The language pack's framework, read from its manifests and imports (local only, never sent). Each file is tested on
  *  its own (first 64 KB, at most 400 files) with `[ \t]*` line starts, so a huge blank-line file stays linear. */
@@ -220,12 +221,14 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
   // local code checks (they read code, so they never enter the summary): a handler they could not read is listed
   const local = { checks: [] as LocalCheckHit[], skipped: [] as LocalSkip[] };
   for (const x of rows) {
-    if (!x.r.bodyKnown) continue;
     const at = { method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line };
-    const s = handlerSinks(x.r.code, x.r.masked, x.r.lang ?? "js");
+    // a handler whose body was not read (in another file, over a pack's read cap, unresolved) is listed, never passed
+    const code = x.r.bodyKnown ? x.r.code : x.r.sinkCode, masked = x.r.bodyKnown ? x.r.masked : x.r.sinkMasked;
+    if (code === undefined || masked === undefined || (!x.r.bodyKnown && !code)) { local.skipped.push({ ...at, reason: "body_not_read" }); continue; }
+    const s = handlerSinks(code, masked, x.r.lang ?? "js");
     if (s.skipped) local.skipped.push({ ...at, reason: s.skipped });
     const kinds = new Map<SinkKind, boolean>(s.hits.map((h) => [h.kind, h.weak === true]));
-    if (!x.r.lang && buildsSqlFromInput(x.r.code, x.r.masked)) kinds.set("sql_concat", false);
+    if (!x.r.lang && buildsSqlFromInput(code, masked)) kinds.set("sql_concat", false);
     for (const [kind, weak] of kinds) local.checks.push({ kind, ...at, ...(x.r.anyMethod ? { anyMethod: true } : {}), ...(weak ? { weak: true } : {}) });
   }
 

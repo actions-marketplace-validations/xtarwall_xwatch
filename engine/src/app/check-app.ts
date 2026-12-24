@@ -80,6 +80,7 @@ const REASONS: Record<string, string> = {
   symlink: "a linked file (never followed)", unreadable: "the file could not be read",
   local_too_large: "the local code checks (command injection, SSRF, path traversal, SQL) did not read this handler: it is over 256 KB",
   local_unreadable: "the local code checks (command injection, SSRF, path traversal, SQL) could not read this handler's text",
+  local_body_not_read: "the local code checks (command injection, SSRF, path traversal, SQL) did not read this handler: its body is in another file or over the read cap",
 };
 
 const FRAMEWORK_NAMES: Record<string, string> = {
