@@ -173,7 +173,7 @@ test("python mapper: coverage says why (websocket, HEAD, run-time path / methods
   const why = (r: MapResult) => r.coverage.map((c) => `${c.file}:${c.reason}${c.method ? ":" + c.method : ""}`).sort();
   assert.deepEqual(why(await mapFixture("fastapi")), ["app/main.py:unsupported_method:WEBSOCKET", "app/routers/billing.py:unsupported_method:HEAD", "app/routers/customers.py:dynamic_path"]);
   assert.deepEqual(why(await mapFixture("flask")), ["shop/app.py:dynamic_method", "shop/app.py:unparsed_export"]);
-  assert.deepEqual(why(await mapFixture("django")), ["proj/urls.py:any_method", "proj/urls.py:framework_owned"]);
+  assert.deepEqual(why(await mapFixture("django")), ["proj/urls.py:framework_owned"]);
 });
 
 test("python mapper: dependency tags only (never package names or versions); app facts from manifests", async () => {

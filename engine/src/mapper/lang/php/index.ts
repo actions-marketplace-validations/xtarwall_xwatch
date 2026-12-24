@@ -311,6 +311,8 @@ export function mapPhp(files: RepoFile[]): PhpMapResult {
   };
 
   const found: FoundRoute[] = [];
+  /** `Route::any(...)` statements (file:line): their one POST route is marked as answering every method */
+  const anyAt = new Set<string>();
   const uncovered: CoverageEntry[] = [];
   const cover: Cover = (file, line, reason, method) => uncovered.push(method ? { file, line, reason, method } : { file, line, reason });
   const rateAnywhere = files.some((f) => (f.path.endsWith(".php") || /\.ya?ml$/.test(f.path)) && PHP_RATE_ANYWHERE.test(f.path.endsWith(".php") ? pfs.get(f.path)!.src.code : f.text));
@@ -375,7 +377,7 @@ export function mapPhp(files: RepoFile[]): PhpMapResult {
       rate: gg.rate, rateUnknown: gg.rateUnknown, policy: gg.policy, ownerExtra: info?.ownerExtra ?? "", bound, validated: info?.validated ?? false,
       identities: info?.identities ?? [], imports: h?.pf.useList ?? [], bodyKnown, scan: info?.scan, ownerYes: info?.ownerYes, paramRead,
     }, sig);
-    found.push({ file, line, method, segments, code: h?.code ?? "", masked: h?.masked ?? "", wrappers: "", imports: h?.pf.useList ?? [], bodyKnown, facts, lang: "php" });
+    found.push({ file, line, method, segments, code: h?.code ?? "", masked: h?.masked ?? "", wrappers: "", imports: h?.pf.useList ?? [], bodyKnown, facts, lang: "php", ...(method === "POST" && anyAt.has(`${file}:${line}`) ? { anyMethod: true } : {}) });
   };
   const methodHandler = (cls: ClassInfo, name: string): Handler | null => {
     const fm = findMethod(cls, name);
@@ -760,7 +762,15 @@ export function mapPhp(files: RepoFile[]): PhpMapResult {
           return;
         }
         case "options": cover(pf.path, line, "unsupported_method", "OPTIONS"); return;
-        case "any": case "redirect": case "permanentRedirect": cover(pf.path, line, "any_method"); return;
+        case "any": {
+          // answers every method: assessed as the state-changing one (POST)
+          const p = lit(0);
+          if (p === null) { cover(pf.path, line, "dynamic_path", "POST"); return; }
+          anyAt.add(`${pf.path}:${line}`);
+          route(pf, line, "POST", p, action(pf, a[1], rctx), rctx);
+          return;
+        }
+        case "redirect": case "permanentRedirect": cover(pf.path, line, "any_method"); return;
         case "fallback": cover(pf.path, line, "dynamic_path"); return;
         case "livewire": cover(pf.path, line, "unparsed_export", "GET"); return;
         case "view": case "inertia": {

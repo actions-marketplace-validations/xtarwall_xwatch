@@ -383,7 +383,7 @@
       },
       {
         "h": "r23",
-        "method": "GET",
+        "method": "POST",
         "shape": [
           "lit:other"
         ],
@@ -397,6 +397,20 @@
       },
       {
         "h": "r24",
+        "method": "GET",
+        "shape": [
+          "lit:other"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r25",
         "method": "POST",
         "shape": [
           "lit:webhook",
@@ -414,7 +428,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r25",
+        "h": "r26",
         "method": "POST",
         "shape": [
           "lit:webhook",
@@ -572,17 +586,23 @@
     },
     "r23": {
       "file": "routes/web.php",
+      "line": 28,
+      "method": "POST",
+      "path": "/legacy"
+    },
+    "r24": {
+      "file": "routes/web.php",
       "line": 29,
       "method": "GET",
       "path": "/ping"
     },
-    "r24": {
+    "r25": {
       "file": "routes/webhooks.php",
       "line": 6,
       "method": "POST",
       "path": "/webhooks/stripe"
     },
-    "r25": {
+    "r26": {
       "file": "routes/webhooks.php",
       "line": 7,
       "method": "POST",
@@ -607,11 +627,6 @@
       "line": 20,
       "reason": "no_handler",
       "method": "DELETE"
-    },
-    {
-      "file": "routes/web.php",
-      "line": 28,
-      "reason": "any_method"
     },
     {
       "file": "routes/web.php",

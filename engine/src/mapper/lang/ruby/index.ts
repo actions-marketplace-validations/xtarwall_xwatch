@@ -250,6 +250,8 @@ interface Ctx {
   count: number;
   steps: number;
   cut: Set<string>;
+  /** `match ..., via: :all` statements (file:line): their one POST route is marked as answering every method */
+  anyAt?: Set<string>;
   /** per controller and action: the callback chain, the action body and its helper calls, worked out once. */
   memo: Map<ClassInfo, Map<string, Memo>>;
   sinHelpers: Map<string, Def[]>;
@@ -353,7 +355,7 @@ function emit(ctx: Ctx, at: { file: string; line: number }, method: Method, segs
   const shape = shapeOf(segs);
   const params = segs.filter((s) => s.startsWith(":") || s.startsWith("*")).map((s) => s.slice(1)).filter((s) => /^\w{1,64}$/.test(s));
   const facts = rbHandlerFacts({ method, shape, segments: segs, params, ...h, guards: [...h.guards, ...ctx.globals] }, ctx.sig);
-  ctx.found.push({ file: at.file, line: at.line, method, segments: segs, code: h.code, masked: h.masked, wrappers: "", imports: [], bodyKnown: h.bodyKnown, facts, lang: "ruby" });
+  ctx.found.push({ file: at.file, line: at.line, method, segments: segs, code: h.code, masked: h.masked, wrappers: "", imports: [], bodyKnown: h.bodyKnown, facts, lang: "ruby", ...(method === "POST" && ctx.anyAt?.has(`${at.file}:${at.line}`) ? { anyMethod: true } : {}) });
 }
 
 const DEF_KIND = new WeakMap<Def, GuardKind>();
@@ -731,8 +733,9 @@ function verbRoute(ctx: Ctx, rc: RailsCtx, s: Stmt, at: { file: string; line: nu
     const via = opt(args, "via");
     const l = list(via);
     if (!via || !l) { cover(ctx, at.file, at.line, via ? "dynamic_method" : "any_method"); return; }
-    if (l.includes("all")) { cover(ctx, at.file, at.line, "any_method"); return; }
-    for (const v of l) { const m = VERB[v.toLowerCase()]; if (m) methods.push(m); else bad.push(v.toUpperCase()); }
+    // `via: :all` answers every method: assessed as the state-changing one (POST)
+    if (l.includes("all")) { methods = ["POST"]; (ctx.anyAt ??= new Set()).add(`${at.file}:${at.line}`); }
+    else for (const v of l) { const m = VERB[v.toLowerCase()]; if (m) methods.push(m); else bad.push(v.toUpperCase()); }
   } else if (h === "head" || h === "options") bad.push(h.toUpperCase());
   else methods = [VERB[h]];
   for (const b of bad) cover(ctx, at.file, at.line, "unsupported_method", b.slice(0, 16));

@@ -1,0 +1,661 @@
+/**
+ * Local code checks for injection-class weak spots in ONE handler body: command injection (CWE-78), server-side request
+ * forgery (CWE-918), path traversal (CWE-22) and SQL built by joining text (CWE-89) on the language packs.
+ *
+ * Public, well-known sink patterns only. The taint model is deliberately small and honest: "same handler, simple flow"
+ * (a request field, or a handler parameter the framework fills from the request, assigned to a variable, then passed
+ * to the sink). Anything else says nothing, so these checks miss flows across functions; the report calls every hit
+ * "looks like" and Suspected. Patterns run over comment-free code (`code`) and the same text with string bodies blanked
+ * (`masked`, same offsets), so a word inside a string is never read as a variable. Nothing read here leaves the machine.
+ */
+
+export type SinkKind = "cmd_injection" | "ssrf" | "path_traversal" | "sql_concat";
+/** weak = a guard-like check was found in the handler (at offset `guardAt` of the handler text): it may or may not cover
+ *  this call, so the hit is reported at lower confidence ("Possible"), never dropped (a security checker fails closed). */
+export interface SinkHit { kind: SinkKind; weak?: true; guardAt?: number }
+/** skipped = the handler was NOT read by these checks (too large, or its text could not be lined up); the report lists
+ *  the route under "Not assessed" with why, so a skip is never silent. */
+export interface SinkResult { hits: SinkHit[]; skipped?: "too_large" | "unreadable" | "calls_unread" }
+/** handler bodies over this size are not read (generated or hostile code): the checks stay linear. */
+export const MAX_HANDLER_BYTES = 256 * 1024;
+export type SinkLang = "js" | "python" | "go" | "php" | "ruby" | "jvm" | "dotnet" | "rust";
+
+interface Rules {
+  /** an expression that reads the request. */
+  source: RegExp;
+  /** handler parameters are request input (FastAPI / Spring / ASP.NET / axum extractors). */
+  paramsAreInput: boolean;
+  cmd: (call: Call) => boolean;
+  cmdCalls: RegExp;
+  ssrfCalls: RegExp;
+  pathCalls: RegExp;
+  sqlCalls: RegExp;
+}
+
+interface Call { name: string; at: number; args: { code: string; masked: string }[]; all: { code: string; masked: string } }
+
+const SHELL_LIT = /^\s*["'`](?:\/bin\/|\/usr\/bin\/)?(?:sh|bash|zsh|dash|cmd|cmd\.exe|powershell|pwsh)["'`]\s*$/;
+const SHELL_FLAG = /^\s*["'`](?:-c|\/c|\/C|-Command)["'`]\s*$/;
+const SQL_TEXT = /\b(select\b[\s\S]{0,400}?\bfrom|insert\s+into|update\s+[\w"`.\[\]]+\s+set|delete\s+from|where\s+[\w"`.]+\s*(=|like|in)\b)/i;
+/** a collection name that reads as an allow-list (ALLOWED_HOSTS, allowedHosts, safe_hosts, TRUSTED, whitelist...).
+ *  Bounded on both sides (no backtracking blow-up on one long token), and a deny-list name (DISALLOWED_HOSTS,
+ *  unsafeHosts, NOT_ALLOWED, blockedSafe...) never counts: a deny list is the classic SSRF bypass. */
+const ALLOW_WORD = "(?:allow|Allow|ALLOW|whitelist|Whitelist|WHITELIST|safe|Safe|SAFE|trusted|Trusted|TRUSTED|permitted|Permitted|PERMITTED)";
+const ALLOWY = `(?![\\w$.:]{0,64}?(?:[dD]is|DIS|[nN]ot|NOT|[uU]n|UN|[bB]lock|BLOCK|[dD]eny|DENY|[bB]lack|BLACK|[bB]an|BAN|[fF]orbid|FORBID)_?${ALLOW_WORD})[\\w$.:]{0,64}?${ALLOW_WORD}[\\w$]{0,64}(?![\\w$])`;
+/** SSRF guard words anywhere in the handler: only lowers the confidence of a hit, never suppresses it. */
+const SSRF_HINT = new RegExp(`(?<![\\w$.:])${ALLOWY}`);
+/** a call that keeps only the file name: its argument can no longer climb out of the folder. */
+const PATH_CLEAN = /\b(?:basename|secure_filename|filepath\.Base|GetFileName|getFileName|file_name)\s*\(/g;
+/** path guard words anywhere in the handler: only lowers the confidence of a hit, never suppresses it. */
+const PATH_HINT = /\b(basename|secure_filename|file_name|filepath\.Base|filepath\.Clean|GetFileName|getFileName|GetFullPath|normalize|realpath|canonicalize|getCanonicalPath|is_relative_to|relative_to|startsWith|HasPrefix|startswith|StartsWith|starts_with|start_with\?|str_starts_with)\b/;
+
+const firstArgShell = (c: Call) => c.args.length > 0;
+
+const RULES: Record<SinkLang, Rules> = {
+  js: {
+    source: /\b(req|request|ctx\.request)\.(query|body|params|headers|cookies)\b|\bc\.req\.(query|param|json|header|parseBody|formData)\s*\(|\bsearchParams\.get\s*\(|\b(req|request)\.(json|formData|text)\s*\(|\bctx\.(query|params)\b/,
+    paramsAreInput: false,
+    cmdCalls: /(?<![\w$.])(exec|execSync|execAsync|execPromise|execP|execPromisified)\s*\(|\brequire\s*\([^()]{0,120}\)\s*\.\s*(?:exec|execSync)\s*\(|\b(child_process|cp|childProcess|proc)\.(exec|execSync)\s*\(|(?<![\w$.])(spawn|spawnSync|execFile|execFileSync)\s*\(|\b(child_process|cp|childProcess)\.(spawn|spawnSync|execFile|execFileSync)\s*\(/g,
+    cmd: (c) => (JS_EXEC.test(c.name) && !/execFile/.test(c.name) ? true : /\bshell\s*:\s*true\b/.test(c.all.masked)),
+    ssrfCalls: /(?<![\w$.])fetch\s*\(|\baxios(?:\.(?:get|post|put|delete|patch|head|request))?\s*\(|(?<![\w$.])got(?:\.(?:get|post|put|stream))?\s*\(|\bhttps?\.(?:get|request)\s*\(|\bneedle\s*\(|\bsuperagent\.(?:get|post)\s*\(|\bundici\.request\s*\(|\bky(?:\.(?:get|post))?\s*\(/g,
+    pathCalls: /\b(?:fs\.|fsp\.|fs\.promises\.)?(?:readFile|readFileSync|createReadStream|createWriteStream|writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|rm|rmSync)\s*\(|\bres\.(?:sendFile|download)\s*\(/g,
+    sqlCalls: /$^/g, // JavaScript SQL text joining has its own, older check (facts.ts buildsSqlFromInput)
+  },
+  python: {
+    source: /\brequest\.(args|form|values|json|data|files|GET|POST|query_params|path_params|headers|cookies|get_json|match_info|body)\b/,
+    paramsAreInput: true,
+    cmdCalls: /\bos\.(?:system|popen)\s*\(|\bsubprocess\.(?:run|call|check_call|check_output|Popen|getoutput|getstatusoutput)\s*\(|\bcommands\.getoutput\s*\(/g,
+    cmd: (c) => (/^(os\.|commands\.|subprocess\.get)/.test(c.name) ? true : /\bshell\s*=\s*True\b/.test(c.all.masked)),
+    ssrfCalls: /(?<![\w.])(?:requests|httpx|session|client|http_client|http|aiohttp_session)\.(?:get|post|put|delete|patch|head|request|stream)\s*\(|\burllib\.request\.urlopen\s*\(|(?<![\w.])urlopen\s*\(/g,
+    pathCalls: /(?<![\w.])open\s*\(|(?<![\w.])(?:send_file|FileResponse)\s*\(|\bos\.(?:remove|unlink)\s*\(|\bshutil\.(?:copy|copyfile|rmtree|move)\s*\(/g,
+    sqlCalls: /\.(?:execute|executemany|raw|exec_driver_sql)\s*\(|(?<![\w.])text\s*\(/g,
+  },
+  go: {
+    source: /\b\w+\.URL\.Query\(\)|\b\w+\.(FormValue|PostFormValue|PathValue)\s*\(|\b\w+\.(Form|PostForm|URL\.Path|URL\.RawQuery)\b|\b\w+\.Header\.Get\s*\(|\b(c|ctx)\.(Query|DefaultQuery|Param|Params|PostForm|DefaultPostForm|GetHeader|FormValue|QueryParam|Params\.Get)\s*\(|\bchi\.URLParam\s*\(|\bmux\.Vars\s*\(/,
+    paramsAreInput: false,
+    cmdCalls: /\bexec\.Command(?:Context)?\s*\(/g,
+    cmd: (c) => {
+      const a = c.name.endsWith("Context") ? c.args.slice(1) : c.args;
+      return a.length >= 3 && SHELL_LIT.test(a[0].code) && SHELL_FLAG.test(a[1].code);
+    },
+    ssrfCalls: /\bhttp\.(?:Get|Post|Head|PostForm)\s*\(|\bhttp\.NewRequest(?:WithContext)?\s*\(|(?<![\w.])(?:client|httpClient|hc)\.(?:Get|Post|Head)\s*\(/g,
+    pathCalls: /\bos\.(?:Open|ReadFile|WriteFile|Create|Remove|RemoveAll|OpenFile)\s*\(|\bioutil\.ReadFile\s*\(|\bhttp\.ServeFile\s*\(|\bc\.(?:File|FileAttachment)\s*\(/g,
+    sqlCalls: /\.(?:Query|QueryRow|Exec|QueryContext|QueryRowContext|ExecContext|Raw|Select|Get)\s*\(/g,
+  },
+  php: {
+    source: /\$_(GET|POST|REQUEST|COOKIE)\b|\$request->(input|get|query|post|all|route|string|integer)\s*\(|\brequest\(\)\s*->\s*(input|get|query)\s*\(|\$request->\w+\b/,
+    paramsAreInput: false,
+    cmdCalls: /(?<![\w>$:])(?:shell_exec|exec|system|passthru|popen|proc_open)\s*\(/g,
+    cmd: firstArgShell,
+    ssrfCalls: /(?<![\w>$])curl_init\s*\(|\bHttp::(?:get|post|put|delete)\s*\(|\$(?:client|http|guzzle)->(?:get|post|request)\s*\(/g,
+    pathCalls: /(?<![\w>$:])(?:file_get_contents|fopen|readfile|file|unlink|file_put_contents)\s*\(|\bresponse\(\)\s*->\s*(?:download|file)\s*\(/g,
+    sqlCalls: /(?:->|::)(?:query|exec|prepare|raw|select|statement|unprepared|whereRaw|selectRaw)\s*\(|(?<![\w>$])mysqli_query\s*\(/g,
+  },
+  ruby: {
+    source: /\bparams\b|\brequest\.(params|body|headers|query_string)\b/,
+    paramsAreInput: false,
+    cmdCalls: /(?<![\w.])(?:system|exec|spawn)\s*\(|\bOpen3\.(?:capture2|capture2e|capture3|popen3|popen2)\s*\(|\bIO\.popen\s*\(|(?<![\w.])%x\(/g,
+    cmd: (c) => (c.args.length === 1 && !wholeArray(c.args[0].masked)) || c.name === "%x", // one whole array literal = argv, no shell
+    ssrfCalls: /\bNet::HTTP\.(?:get|get_response|post_form)\s*\(|\bURI\.open\s*\(|\bHTTParty\.(?:get|post)\s*\(|\bFaraday\.(?:get|post)\s*\(|\bRestClient\.(?:get|post)\s*\(/g,
+    pathCalls: /\bFile\.(?:read|open|write|delete|binread)\s*\(|(?<![\w.])send_file\s*\(|\bIO\.read\s*\(/g,
+    sqlCalls: /\.(?:where|find_by_sql|execute|exec_query|select_all|order|joins|group|having)\s*\(/g,
+  },
+  jvm: {
+    source: /\brequest\.getParameter\s*\(|\brequest\.getHeader\s*\(|\bcall\.(parameters|receive\w*|request\.queryParameters)\b/,
+    paramsAreInput: true,
+    cmdCalls: /\bRuntime\.getRuntime\(\)\.exec\s*\(|(?:\bnew\s+|(?<![\w.$]))ProcessBuilder\s*\(/g,
+    // exec(String) is split and run; exec(<one whole array>) is argv (the program check reads element 0)
+    cmd: (c) => (/ProcessBuilder/.test(c.name) ? c.args.length >= 3 && SHELL_LIT.test(c.args[0].code) && SHELL_FLAG.test(c.args[1].code) : c.args.length === 1 && !wholeArray(c.args[0].masked)),
+    ssrfCalls: /(?:\bnew\s+|(?<![\w.$]))URL\s*\(|\bURI\.create\s*\(|\bnew\s+URI\s*\(|\bnew\s+Http(?:Get|Post|Put|Delete|Head|Patch)\s*\(|\bHttpRequest\.newBuilder\s*\(|\bJsoup\.connect\s*\(|\brestTemplate\.(?:getForObject|getForEntity|exchange|postForObject|postForEntity)\s*\(|\.uri\s*\(/g,
+    pathCalls: /(?:\bnew\s+|(?<![\w.$]))File(?:InputStream|OutputStream|Reader)?\s*\(|\bFiles\.(?:readAllBytes|readString|readAllLines|newInputStream|write|delete|copy)\s*\(|\bPaths\.get\s*\(|\bPath\.of\s*\(/g,
+    sqlCalls: /\.(?:executeQuery|executeUpdate|execute|createQuery|createNativeQuery|queryForObject|queryForList|query|update)\s*\(/g,
+  },
+  dotnet: {
+    source: /\bRequest\.(Query|Form|Headers|RouteValues|Cookies)\b|\bcontext\.Request\.(Query|Form|Headers)\b/,
+    paramsAreInput: true,
+    cmdCalls: /\bProcess\.Start\s*\(|\bnew\s+ProcessStartInfo\s*\(/g,
+    cmd: (c) => c.args.length >= 2 && /^\s*"(?:cmd(?:\.exe)?|\/bin\/(?:ba)?sh|(?:ba)?sh|powershell(?:\.exe)?|pwsh)"\s*$/.test(c.args[0].code),
+    ssrfCalls: /(?<![\w.])(?:\w*[cC]lient|http)\.(?:GetAsync|PostAsync|GetStringAsync|GetStreamAsync|GetByteArrayAsync|GetFromJsonAsync|SendAsync)\s*\(|\bnew\s+HttpRequestMessage\s*\(|\bWebRequest\.Create\s*\(/g,
+    pathCalls: /\b(?:System\.IO\.)?File\.(?:ReadAllText|ReadAllBytes|ReadAllLines|OpenRead|OpenWrite|WriteAllText|WriteAllBytes|Delete|Open)\s*\(|(?<![\w.])PhysicalFile\s*\(|\bnew\s+FileStream\s*\(/g,
+    sqlCalls: /\.(?:FromSqlRaw|ExecuteSqlRaw|ExecuteSqlRawAsync|ExecuteReader|ExecuteNonQuery|ExecuteScalar|Query|QueryAsync|Execute|ExecuteAsync)\s*(?:<[^>]{0,80}>)?\s*\(|\bnew\s+(?:Sql|Npgsql|MySql|Sqlite)Command\s*\(/g,
+  },
+  rust: {
+    source: /\breq\.(match_info|query_string|uri)\s*\(/,
+    paramsAreInput: true,
+    cmdCalls: /\bCommand::new\s*\(/g,
+    cmd: (c) => c.args.length >= 1 && SHELL_LIT.test(c.args[0].code),
+    ssrfCalls: /\breqwest::(?:get|blocking::get)\s*\(|(?<![\w.])(?:client|http_client)\.(?:get|post|put|delete)\s*\(/g,
+    pathCalls: /\b(?:std::)?(?:tokio::)?fs::(?:read|read_to_string|write|remove_file|File::open|File::create)\s*\(|\bFile::(?:open|create)\s*\(|\bNamedFile::open(?:_async)?\s*\(/g,
+    sqlCalls: /\bsqlx::(?:query|query_as|query_scalar)\s*(?:::<[^>]{0,80}>)?\s*\(|\.(?:execute|query|query_one|query_opt|batch_execute)\s*\(/g,
+  },
+};
+
+/** For every bracket in the handler, where its partner closes (-1 when it never does): one pass with a stack, so the
+ *  argument lists of any number of calls, nested or unclosed (`exec(exec(exec(`), are read in linear time overall. */
+function bracketTable(masked: string): Int32Array {
+  const close = new Int32Array(masked.length).fill(-1);
+  const stack: number[] = [];
+  for (let i = 0; i < masked.length; i++) {
+    const c = masked[i];
+    if (c === "(" || c === "[" || c === "{") stack.push(i);
+    else if ((c === ")" || c === "]" || c === "}") && stack.length) close[stack.pop()!] = i;
+  }
+  return close;
+}
+
+/** The argument list of the call whose `(` is at `open`: split at top-level commas (masked text keeps offsets). With
+ *  the handler's bracket table, nested brackets are jumped over, so each character is looked at once per handler. */
+function callArgs(code: string, masked: string, open: number, table?: Int32Array): Call["args"] | null {
+  if (table) {
+    const end = table[open];
+    if (end < 0) return null;
+    const args: Call["args"] = [];
+    let start = open + 1;
+    for (let i = open + 1; i < end; i++) {
+      const c = masked[i];
+      if (c === "(" || c === "[" || c === "{") { const j = table[i]; if (j < 0 || j > end) return null; i = j; }
+      else if (c === ",") { args.push({ code: code.slice(start, i), masked: masked.slice(start, i) }); start = i + 1; }
+    }
+    if (masked.slice(start, end).trim()) args.push({ code: code.slice(start, end), masked: masked.slice(start, end) });
+    return args;
+  }
+  const args: Call["args"] = [];
+  let depth = 0, start = open + 1;
+  for (let i = open; i < masked.length && i < open + 4000; i++) {
+    const c = masked[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") {
+      depth--;
+      if (depth === 0) { if (masked.slice(start, i).trim()) args.push({ code: code.slice(start, i), masked: masked.slice(start, i) }); return args; }
+    } else if (c === "," && depth === 1) { args.push({ code: code.slice(start, i), masked: masked.slice(start, i) }); start = i + 1; }
+  }
+  return null;
+}
+
+const IDENT = /^[A-Za-z_$][\w$]*$/;
+const NOT_INPUT = new Set(["self", "cls", "request", "req", "res", "response", "db", "session", "w", "r", "c", "ctx", "context", "next", "app", "this", "background_tasks", "state", "conn", "pool", "client", "_"]);
+
+/** Handler parameters a framework fills from the request: FastAPI / Flask path params, Spring @RequestParam etc. */
+function inputParams(code: string, masked: string, lang: SinkLang): string[] {
+  // the signature's "(", after any leading annotations (@GetMapping("/x")) or attributes ([HttpGet("x")])
+  const lead = /^(?:\s*(?:@[\w.]+(?:\s*\([^()]{0,2000}\))?|\[[^\]]{0,2000}\]))*/.exec(masked)![0].length;
+  const open = masked.indexOf("(", lead);
+  if (open < 0 || open > lead + 2000) return [];
+  const args = callArgs(code, masked, open) ?? [];
+  const out: string[] = [];
+  for (const a of args) {
+    const m = a.masked.trim();
+    if (/\b(Depends|Security|Inject|Autowired|FromServices)\b|:\s*(Session|AsyncSession|Request|HttpRequest|WebSocket|BackgroundTasks|Response)\b/.test(m)) continue;
+    let name: string | undefined;
+    if (lang === "python") name = /^\*{0,2}([A-Za-z_]\w*)/.exec(m)?.[1];
+    else if (lang === "rust") name = /^(?:mut\s+)?(?:Query|Path|Json|Form)\s*\(\s*(?:mut\s+)?([A-Za-z_]\w*)\s*\)/.exec(m)?.[1] ?? (/^(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*(?:web::)?(?:Query|Path|Json|Form)\b/.exec(m)?.[1]);
+    else if (lang === "jvm") name = /@(?:RequestParam|PathVariable|RequestBody|RequestHeader|QueryParam|PathParam|FormParam)\b[\s\S]*?\b([A-Za-z_]\w*)\s*(?::[^,]*)?$/.exec(m)?.[1] ?? (/^(?:final\s+)?String\s+([A-Za-z_]\w*)$/.exec(m)?.[1]);
+    else if (lang === "dotnet") name = /^(?:\[From(?:Query|Body|Route|Form|Header)[^\]]*\]\s*)?(?:string|int|long|Guid|[A-Z]\w*Dto|[A-Z]\w*Request)\??\s+([A-Za-z_]\w*)\s*(?:=.*)?$/.exec(m)?.[1];
+    if (name && !NOT_INPUT.has(name)) out.push(name);
+  }
+  return out;
+}
+
+const ASSIGN: Record<SinkLang, RegExp> = {
+  js: /\b(?:const|let|var)\s+(\{[^}]{0,400}\}|\[[^\]]{0,200}\]|[A-Za-z_$][\w$]*)\s*=(?![=>])\s*([^;\n]+)|(?:^|[;{}])[ \t]*([A-Za-z_$][\w$]*)[ \t]*=(?![=>])[ \t]*([^;\n]+)/gm,
+  python: /^[ \t]*([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*){0,8})[ \t]*(?::[^=\n]{1,80})?=(?!=)[ \t]*([^\n]+)/gm,
+  // anchored at a statement start (line, `;`, `{`, `(`, or after if / for / switch) with at most 9 names: linear
+  go: /(?:^|[;{(]|\b(?:if|for|switch)\b)[ \t]*([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*){0,8})[ \t]*:?=(?!=)[ \t]*([^\n;]+)/gm,
+  php: /(\$[A-Za-z_]\w*)\s*=(?![=>])\s*([^;\n]+)/g,
+  ruby: /^[ \t]*([a-z_]\w*)[ \t]*=(?![=~>])[ \t]*([^\n]+)/gm,
+  jvm: /\b(?:final\s+)?(?:String|var|val|Object|URL|URI|File|Path|[A-Z]\w*)(?:<[^;=(){}\n]{0,80}>)?(?:\[\s*\])*\s+([A-Za-z_]\w*)\s*=(?!=)\s*([^;\n]+)|\b(?:val|var)\s+([A-Za-z_]\w*)\s*(?::[^=\n]{1,60})?=(?!=)\s*([^;\n]+)/g,
+  dotnet: /\b(?:var|string|String|Uri|object)(?:\[\s*\])?\s+([A-Za-z_]\w*)\s*=(?!=)\s*([^;\n]+)/g,
+  rust: /\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=\n]{1,60})?=(?!=)\s*([^;\n]+)/g,
+};
+
+const esc = (s: string) => s.replace(/[$]/g, "\\$");
+const TOKEN = /(?<![\w$.])[A-Za-z_$][\w$]*/g;
+const INTERP = /(?:\$\{|#\{|\{)\s*([A-Za-z_$][\w$]*)/g;
+const PHP_VAR = /\$[A-Za-z_]\w*/g;
+
+/** The tainted names an expression uses: one pass over its identifiers (masked: outside strings) and its
+ *  interpolations (code: a template, f-string, "#{}", PHP "$x" or C# $"{x}"); Set lookups, so it stays linear. */
+function usedTaint(code: string, masked: string, taint: ReadonlySet<string>, lang: SinkLang): string[] {
+  const out: string[] = [];
+  if (taint.size === 0) return out;
+  for (const m of masked.matchAll(TOKEN)) if (taint.has(m[0])) out.push(m[0]);
+  for (const m of code.matchAll(INTERP)) if (taint.has(m[1])) out.push(m[1]);
+  if (lang === "php") for (const m of code.matchAll(PHP_VAR)) if (taint.has(m[0])) out.push(m[0]);
+  return out;
+}
+
+/** Does this expression carry request input? (a request read, or a tainted name). */
+function carries(code: string, masked: string, taint: ReadonlySet<string>, R: Rules, lang: SinkLang): boolean {
+  return R.source.test(masked) || usedTaint(code, masked, taint, lang).length > 0;
+}
+
+/** One assignment `lhs = rhs` of the handler, read once (offsets into the handler text). */
+interface Assign { index: number; lhs: string; rhsAt: number; rhsCode: string; rhsMasked: string }
+
+/** A list / array container literal at the start of a right-hand side (argv held in a variable). A bare `{` is an
+ *  array initializer only on the JVM and .NET packs. */
+const CONTAINER = /^(?:%w[\[(]|\[|\{|(?:List\.of|Arrays\.asList|listOf|arrayOf|mutableListOf|new\s+ProcessStartInfo|new\s+String\s*\[\s*\]\s*)\s*[({])/;
+function containerAt(rhs: string, lang: SinkLang): RegExpExecArray | null {
+  const m = CONTAINER.exec(rhs);
+  return m && m[0] === "{" && lang !== "jvm" && lang !== "dotnet" ? null : m;
+}
+
+function assignsOf(code: string, masked: string, lang: SinkLang, table: Int32Array): Assign[] {
+  const out: Assign[] = [];
+  for (const m of masked.matchAll(ASSIGN[lang])) {
+    let rhsMasked = m[2] ?? m[4] ?? "";
+    const rhsAt = m.index! + m[0].length - rhsMasked.length;
+    // a list literal spread over several lines (`cmd = [\n  "sh",\n  h,\n]`): the right-hand side runs to its close
+    const lead = rhsMasked.length - rhsMasked.trimStart().length;
+    const c = containerAt(rhsMasked.slice(lead), lang);
+    if (c) {
+      const open = rhsAt + lead + c[0].length - 1, close = table[open];
+      if (close >= rhsAt + rhsMasked.length && close - rhsAt < 4000) {
+        let end = close + 1;
+        while (end < masked.length && masked[end] !== "\n" && masked[end] !== ";" && end - rhsAt < 4000) end++;
+        rhsMasked = masked.slice(rhsAt, end);
+      }
+    }
+    out.push({ index: m.index!, lhs: (m[1] ?? m[3] ?? "").trim(), rhsAt, rhsCode: code.slice(rhsAt, rhsAt + rhsMasked.length), rhsMasked });
+  }
+  return out;
+}
+
+function taintedNames(code: string, masked: string, assigns: Assign[], R: Rules, lang: SinkLang): Set<string> {
+  const taint = new Set<string>(R.paramsAreInput ? inputParams(code, masked, lang) : []);
+  for (let pass = 0; pass < 3; pass++) {
+    const before = taint.size;
+    for (const a of assigns) {
+      if (!a.lhs || !carries(a.rhsCode, a.rhsMasked, taint, R, lang)) continue;
+      const names = a.lhs.startsWith("{") || a.lhs.startsWith("[")
+        ? a.lhs.slice(1, -1).split(",").map((p) => p.split("=")[0].split(":").pop()!.replace(/\.\.\./, "").trim())
+        : a.lhs.split(",").map((p) => p.trim());
+      // NOT_INPUT names only handler PARAMETERS (req, ctx, session...): a variable assigned from input is input, whatever
+      // its name (`const { state } = req.query`)
+      for (const n of names) if (((IDENT.test(n) || (lang === "php" && /^\$\w+$/.test(n))) && n !== "err")) taint.add(n);
+    }
+    if (taint.size === before) break;
+  }
+  return taint;
+}
+
+function* calls(code: string, masked: string, re: RegExp, table: Int32Array): Generator<Call> {
+  re.lastIndex = 0;
+  for (const m of masked.matchAll(re)) {
+    const open = m.index! + m[0].length - 1;
+    if (masked[open] !== "(") continue;
+    const args = callArgs(code, masked, open, table);
+    if (!args) continue;
+    yield { name: m[0].replace(/\s*\($/, "").trim(), at: m.index!, args, all: { code: args.map((a) => a.code).join(","), masked: args.map((a) => a.masked).join(",") } };
+  }
+}
+
+/** SQL text joined with request input: a literal holding SQL next to a +, %, .format, Sprintf, String.format, or an
+ *  interpolation of a tainted name. Parameter placeholders ($1, ?, :name, %s with a separate tuple) are never a hit. */
+function joinsSql(a: { code: string; masked: string }, taint: Set<string>, R: Rules, lang: SinkLang): boolean {
+  if (!SQL_TEXT.test(a.code)) return false;
+  const joined = /\+|\.format\s*\(|\bSprintf\s*\(|\bString\.format\s*\(|\bformat!\s*\(|\.concat\s*\(|(?<![%\w])%\s*[(\w]/.test(a.masked)
+    || /\bf["']|\$"|#\{|\$\{/.test(a.code) || (lang === "php" && /"[^"]*\$\w+/.test(a.code));
+  return joined && carries(a.code, a.masked, taint, R, lang);
+}
+
+/** Blank (same length) the arguments of every file-name-only call (basename, secure_filename, filepath.Base...). */
+function stripClean(a: { code: string; masked: string }): { code: string; masked: string } {
+  let code = a.code, masked = a.masked;
+  for (const m of a.masked.matchAll(PATH_CLEAN)) {
+    const open = m.index! + m[0].length - 1;
+    let depth = 0, end = -1;
+    for (let i = open; i < masked.length; i++) {
+      if (masked[i] === "(") depth++;
+      else if (masked[i] === ")" && --depth === 0) { end = i; break; }
+    }
+    if (end < 0) continue;
+    const blank = " ".repeat(end - open + 1);
+    code = code.slice(0, open) + blank + code.slice(end + 1);
+    masked = masked.slice(0, open) + blank + masked.slice(end + 1);
+  }
+  return { code, masked };
+}
+
+/** first index in the sorted list whose value is >= x */
+function lowerBound(l: number[], x: number): number {
+  let lo = 0, hi = l.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (l[mid] < x) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
+/** End (exclusive) of the bracket opened at `open`, or -1 past `limit` chars: bounded, so per-site work stays small. */
+function closeAt(masked: string, open: number, limit = 4000): number {
+  let depth = 0;
+  for (let i = open; i < masked.length && i < open + limit; i++) {
+    const c = masked[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if ((c === ")" || c === "]" || c === "}") && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
+/** Everything a handler's sink checks need, worked out ONCE per handler: the bracket table, the assignment table, names
+ *  whose last assignment kept only a file name, and where the first guard-like check sits. Each call is then answered
+ *  from these tables, so a handler with many sink calls stays linear.
+ *
+ *  Design (24 Dec 14:01): a guard or sanitiser this file recognises NEVER clears a finding. It only lowers it to weak
+ *  ("Possible: a check was seen at <file:line>; confirm it covers this call"). Every attempt to tell a real guard from
+ *  a look-alike opened a new way to stay silent; a free detector fails closed. Only structurally certain safe forms say
+ *  nothing: an argv array with a literal program and no shell, parameterised SQL, a URL or path with no request input. */
+class HandlerCtx {
+  readonly assigns: Assign[];
+  readonly taint: Set<string>;
+  readonly table: Int32Array;
+  /** offset of the first path / SSRF guard-like check in the handler, or -1. */
+  readonly pathHintAt: number;
+  readonly ssrfHintAt: number;
+  private byName = new Map<string, Assign[]>();
+  private cleanAssign = new WeakSet<Assign>();
+  private firstClean = -1;
+
+  readonly code: string;
+  readonly masked: string;
+  readonly R: Rules;
+  readonly lang: SinkLang;
+  constructor(code: string, masked: string, R: Rules, lang: SinkLang) {
+    this.code = code; this.masked = masked; this.R = R; this.lang = lang;
+    this.table = bracketTable(masked);
+    this.assigns = assignsOf(code, masked, lang, this.table);
+    this.taint = taintedNames(code, masked, this.assigns, R, lang);
+    this.pathHintAt = PATH_HINT.exec(masked)?.index ?? -1;
+    this.ssrfHintAt = SSRF_HINT.exec(masked)?.index ?? -1;
+  }
+
+  carries(a: { code: string; masked: string }): boolean { return carries(a.code, a.masked, this.taint, this.R, this.lang); }
+
+  /** built on first use: per-name assignment lists and the file-name-only assignments. */
+  private pathReady = false;
+  private readyPath() {
+    if (this.pathReady) return;
+    this.pathReady = true;
+    for (const a of this.assigns) {
+      for (const n of a.lhs.split(",").map((x) => x.trim())) {
+        if (!IDENT.test(n) && !/^\$\w+$/.test(n)) continue;
+        let l = this.byName.get(n); if (!l) this.byName.set(n, (l = []));
+        l.push(a);
+      }
+      const rest = stripClean({ code: a.rhsMasked, masked: a.rhsMasked });
+      if (rest.masked !== a.rhsMasked && !carries(rest.masked, rest.masked, this.taint, this.R, this.lang)) {
+        this.cleanAssign.add(a);
+        if (this.firstClean < 0) this.firstClean = a.index;
+      }
+    }
+  }
+
+  /** positions of bare-name arguments of command calls (`subprocess.run(cmd)`): a use there is not a write. */
+  readonly sinkArgs = new Set<number>();
+  private occ: Map<string, number[]> | null = null;
+  private occurrences(v: string): number[] {
+    if (!this.occ) {
+      this.occ = new Map();
+      for (const m of this.masked.matchAll(TOKEN)) { let l = this.occ.get(m[0]); if (!l) this.occ.set(m[0], (l = [])); l.push(m.index!); }
+    }
+    return this.occ.get(v) ?? [];
+  }
+  private uses = new Map<string, { pos: number[]; n: number[]; c: number[]; wn: number[]; wc: number[] }>();
+  /** the name's appearances that are not bare command-call arguments, with prefix sums: n = count, c = carries
+   *  request input (to the end of its statement), wn / wc = the same for write-looking ones only. A ProcessStartInfo
+   *  `.ArgumentList.Add(..)` is argv and never changes the program, so it is not counted. */
+  private otherUses(v: string) {
+    let u = this.uses.get(v);
+    if (u) return u;
+    const pos = this.occurrences(v).filter((p) => !this.sinkArgs.has(p)
+      && !/^\s*\.\s*ArgumentList\s*\.\s*Add\s*\(/.test(this.masked.slice(p + v.length, p + v.length + 40)));
+    u = { pos, n: [0], c: [0], wn: [0], wc: [0] };
+    for (let k = 0; k < pos.length; k++) {
+      const p = pos[k], e = this.stmtEnd(p);
+      const carry = this.carries({ code: this.code.slice(p, e), masked: this.masked.slice(p, e) }) ? 1 : 0;
+      const write = /^\s*(?:[.[]|[-+*/%|&^]?=(?!=)|<<)/.test(this.masked.slice(p + v.length, p + v.length + 4)) ? 1 : 0;
+      u.n.push(k + 1); u.c.push(u.c[k] + carry); u.wn.push(u.wn[k] + write); u.wc.push(u.wc[k] + (write & carry));
+    }
+    this.uses.set(v, u);
+    return u;
+  }
+  /** end of the statement holding offset p: the next `;` or line break outside brackets (bounded). */
+  private stmtEnd(p: number): number {
+    const lim = Math.min(this.masked.length, p + 4000);
+    for (let i = p; i < lim; i++) {
+      const ch = this.masked[i];
+      if ((ch === "(" || ch === "[" || ch === "{") && this.table[i] > i) { i = this.table[i]; continue; }
+      if (ch === ";" || ch === "\n") return i;
+    }
+    return lim;
+  }
+  /** nothing follows the literal closed at `i - 1` but whitespace, `;` or a new statement (no `[1:]`, `.pop()`, `+ [h]`,
+   *  `\` line continuation, or a `.subList(..)` chained on the next line). */
+  private wholeAfter(i: number): boolean {
+    const t = this.masked;
+    while (i < t.length && (t[i] === " " || t[i] === "\t")) i++;
+    if (i >= t.length || t[i] === ";") return true;
+    if (t[i] !== "\n" && t[i] !== "\r") return false;
+    while (i < t.length && /\s/.test(t[i])) i++;
+    return i >= t.length || !/[.+\-*/%[?|&<>,:=^\\]/.test(t[i]);
+  }
+
+  /** An argv call given a variable (`subprocess.run(cmd)`, `new ProcessBuilder(cmd)`, `execFile("sh", args)`,
+   *  `Process.Start(psi)`). Design (XW6, 24 Dec): the list literal is read only when it is structurally CERTAIN:
+   *  exactly one assignment, to the plain name (no tuple unpacking / destructuring), the literal is the ENTIRE
+   *  right-hand side, and the name appears nowhere else before the sink (no index write, mutating call, reassignment
+   *  or hand-off to another function) apart from bare arguments of command calls. Then `els` holds EVERY element and
+   *  the caller runs the same shell checks as on a literal call. Not certain = the variable itself is tested:
+   *  `tainted` when it, or any statement touching it, carries request input.
+   *  undefined when the argument is not a bare name. `shaped` = its last assignment is a container literal. */
+  argvOf(a: { code: string; masked: string }, at: number):
+    { shaped: boolean; certain: boolean; tainted: boolean; touched: boolean; els?: Call["args"]; spread?: boolean } | undefined {
+    const v = a.masked.trim();
+    if (!IDENT.test(v) && !/^\$\w+$/.test(v)) return undefined;
+    this.readyPath();
+    const src = this.lastAssign(v, at);
+    // every other appearance of the name: before the sink any use (a write, a mutating call, a hand-off), after it only a
+    // write-looking one (a loop may come back round). Read once per name; each call then answers with prefix sums.
+    const o = this.otherUses(v);
+    const lo = lowerBound(o.pos, src ? src.index : 0), hi = lowerBound(o.pos, src ? src.rhsAt : 0), cut = lowerBound(o.pos, at);
+    const inLhs = (n: number[]) => (src && cut > lo ? n[Math.min(hi, cut)] - n[lo] : 0); // the assignment's own name
+    const extraCount = o.n[cut] - inLhs(o.n) + (o.wn[o.pos.length] - o.wn[cut]);
+    const touched = o.c[cut] - inLhs(o.c) + (o.wc[o.pos.length] - o.wc[cut]) > 0;
+    const tainted = this.carries(a) || touched;
+    const lead = src ? src.rhsMasked.length - src.rhsMasked.trimStart().length : 0;
+    const m = src ? containerAt(src.rhsMasked.slice(lead), this.lang) : null;
+    if (!src || !m) return { shaped: false, certain: false, tainted, touched };
+    const open = src.rhsAt + lead + m[0].length - 1, close = this.table[open];
+    const plain = src.lhs === v && close > open && this.wholeAfter(close + 1);
+    let els: Call["args"] | undefined, spread = false;
+    if (plain && m[0].startsWith("%w")) els = [{ code: this.code.slice(src.rhsAt + lead, close + 1), masked: this.masked.slice(src.rhsAt + lead, close + 1) }];
+    else if (plain && /ProcessStartInfo/.test(m[0])) { els = callArgs(this.code, this.masked, open, this.table) ?? undefined; spread = true; }
+    else if (plain) {
+      // the list as one array-literal argument, so shellForm / R.cmd / the program check read it like a literal call
+      const inner = { code: this.code.slice(open + 1, close), masked: this.masked.slice(open + 1, close) };
+      els = [{ code: `[${inner.code}]`, masked: `[${inner.masked}]` }];
+    }
+    return { shaped: true, certain: !!els && extraCount === 0, tainted, touched, els, spread };
+  }
+
+  private lastAssign(v: string, before: number): Assign | null {
+    const l = this.byName.get(v);
+    if (!l) return null;
+    let lo = 0, hi = l.length - 1, best: Assign | null = null;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (l[mid].index < before) { best = l[mid]; lo = mid + 1; } else hi = mid - 1; }
+    return best;
+  }
+
+  /** Path traversal for one call argument: null only when the argument carries no request input at all. A file-name
+   *  call (basename...) or a base-folder check makes the hit weak, never silent. */
+  pathHit(a: { code: string; masked: string }, at: number): SinkHit | null {
+    if (!this.carries(a)) return null;
+    this.readyPath();
+    const stripped = stripClean(a);
+    const direct = this.R.source.test(stripped.masked);
+    const used = usedTaint(stripped.code, stripped.masked, this.taint, this.lang).filter((v) => { const s = this.lastAssign(v, at); return !(s && this.cleanAssign.has(s)); });
+    const guardAt = this.pathHintAt >= 0 ? this.pathHintAt : this.firstClean;
+    if (!direct && used.length === 0) return { kind: "path_traversal", weak: true, ...(guardAt >= 0 ? { guardAt } : {}) };
+    return guardAt >= 0 ? { kind: "path_traversal", weak: true, guardAt } : { kind: "path_traversal" };
+  }
+
+  /** SSRF for one outbound call: null only when its URL carries no request input. An allow-list check anywhere in the
+   *  handler makes the hit weak, never silent; a deny-list name never counts (see ALLOWY). */
+  ssrfHit(urlArgs: Call["args"]): SinkHit | null {
+    if (!urlArgs.some((a) => this.carries(a))) return null;
+    return this.ssrfHintAt >= 0 ? { kind: "ssrf", weak: true, guardAt: this.ssrfHintAt } : { kind: "ssrf" };
+  }
+}
+
+const JS_EXEC = /exec(?:Sync|Async|Promise|P|Promisified)?$/;
+/** the text is one array literal and nothing after it (`["ping", x]`, not `["ping", x].join(" ")`). */
+function wholeArray(m: string): boolean {
+  const t = m.trim();
+  if (/^%w[\[(]/.test(t)) return closeAt(t, 2, t.length + 1) === t.length; // `%w[ls -l]`, not `%w[...].push(h).join(" ")`
+  if (!t.startsWith("[")) return false;
+  const end = closeAt(t, 0, t.length + 1);
+  return end === t.length;
+}
+/** elements of a whole array literal argument, or null. */
+function elements(a: { code: string; masked: string }): Call["args"] | null {
+  if (!wholeArray(a.masked) || /^\s*%w/.test(a.masked)) return null;
+  const at = a.masked.indexOf("[");
+  return callArgs(a.code, a.masked, at);
+}
+/** An explicit shell with -c, on any pack: returns the arguments the shell runs, or null. Forms: ("sh", "-c", x),
+ *  (["sh", "-c", x]) and ("sh", ["-c", x]). */
+function shellForm(c: Call): Call["args"] | null {
+  const a = c.args;
+  if (a.length >= 3 && SHELL_LIT.test(a[0].code) && SHELL_FLAG.test(a[1].code)) return a.slice(2);
+  const e0 = a[0] ? elements(a[0]) : null;
+  if (e0 && e0.length >= 3 && SHELL_LIT.test(e0[0].code) && SHELL_FLAG.test(e0[1].code)) return e0.slice(2);
+  const e1 = a.length >= 2 && SHELL_LIT.test(a[0].code) ? elements(a[1]) : null;
+  if (e1 && e1.length >= 2 && SHELL_FLAG.test(e1[0].code)) return e1.slice(1);
+  return null;
+}
+
+/**
+ * The injection-class sinks one handler reaches with request input. `lang` is the language pack ("js" for JavaScript /
+ * TypeScript). Returns each kind at most once; a handler it could not read comes back with `skipped`, never silent.
+ */
+export function handlerSinks(code: string, masked: string, lang: SinkLang): SinkResult {
+  const R = RULES[lang];
+  if (!code) return { hits: [] };
+  if (code.length !== masked.length) return { hits: [], skipped: "unreadable" };
+  if (code.length > MAX_HANDLER_BYTES) return { hits: [], skipped: "too_large" };
+  const ctx = new HandlerCtx(code, masked, R, lang);
+  const taint = ctx.taint, table = ctx.table;
+  if (!R.source.test(masked) && taint.size === 0) return { hits: [] };
+  const out = new Map<SinkKind, SinkHit>();
+  const has = (a: { code: string; masked: string } | undefined) => !!a && ctx.carries(a);
+  // a sink call whose argument list never closes cannot be judged: the route is listed as not fully checked
+  let unread = false;
+  const unclosed = (re: RegExp) => { re.lastIndex = 0; for (const m of masked.matchAll(re)) { const o = m.index! + m[0].length - 1; if (masked[o] === "(" && table[o] < 0) return true; } return false; };
+
+  const progAt = (c: Call) => (lang === "go" && c.name.endsWith("Context") ? 1 : 0);
+  /** the checks on one command call whose arguments are as written (or with argv variables read into literals) */
+  const cmdHit = (c: Call): boolean => {
+    const sf = shellForm(c);
+    if (sf || R.cmd(c)) {
+      const shellArgs = sf ? sf : lang === "go" ? (c.name.endsWith("Context") ? c.args.slice(3) : c.args.slice(2))
+        : lang === "jvm" && /ProcessBuilder/.test(c.name) ? c.args.slice(2)
+        : lang === "dotnet" || lang === "rust" ? c.args.slice(1)
+        : lang === "js" && !JS_EXEC.test(c.name) ? c.args
+        : c.args.slice(0, 1);
+      if (shellArgs.some(has)) return true;
+    }
+    // an argv call is certainly safe only with a literal program: a program name taken from the request runs anything
+    const a0 = c.args[progAt(c)];
+    const prog = a0 ? (elements(a0)?.[0] ?? a0) : undefined;
+    return !!prog && has(prog);
+  };
+  const highCmd = () => { const h = out.get("cmd_injection"); return !!h && !h.weak; };
+  const cmdList = [...calls(code, masked, R.cmdCalls, table)];
+  for (const c of cmdList) {
+    let p = masked.indexOf("(", c.at + c.name.length) + 1;
+    for (const a of c.args) { if (IDENT.test(a.masked.trim()) || /^\$\w+$/.test(a.masked.trim())) ctx.sinkArgs.add(p + a.masked.length - a.masked.trimStart().length); p += a.masked.length + 1; }
+  }
+  for (const c of cmdList) {
+    const pi = progAt(c);
+    const shellProg = !!c.args[pi] && SHELL_LIT.test(c.args[pi].code);
+    let args = c.args, weak = false, shellVar = false;
+    // the program slot and the one after it (execFile("sh", args)); right to left, so a spread keeps the indices
+    if (lang !== "ruby") for (const i of [pi + 1, pi]) {
+      const a = c.args[i];
+      const r = a ? ctx.argvOf(a, c.at) : undefined;
+      if (!r) continue;
+      if (r.shaped) {
+        args = [...args.slice(0, i), ...(r.els ?? [{ code: '""', masked: '""' }]), ...args.slice(i + 1)];
+        if (!r.certain && r.tainted) { if (i > pi) shellVar ||= shellProg; else weak = true; }
+      } else if (i > pi) shellVar ||= shellProg && r.tainted; // a literal shell given an argument list we cannot read
+      else if (r.touched && !ctx.carries(a)) weak = true; // the value reached it only by a write: not certain, Possible
+    }
+    if (shellVar || cmdHit(args === c.args ? c : { ...c, args })) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
+    if (weak && !out.has("cmd_injection")) out.set("cmd_injection", { kind: "cmd_injection", weak: true });
+  }
+  if (unclosed(R.cmdCalls)) unread = true;
+  // .NET: new ProcessStartInfo { FileName = "bash", Arguments = "-c ..." + input } (the object-initializer form)
+  if (lang === "dotnet" && !highCmd()) {
+    for (const m of masked.matchAll(/\bnew\s+ProcessStartInfo\s*(\()?/g)) {
+      let i = m.index! + m[0].length, ctor: Call["args"] = [];
+      if (m[1]) { ctor = callArgs(code, masked, i - 1, table) ?? []; i = table[i - 1] + 1; if (i <= 0) continue; }
+      while (i < masked.length && /\s/.test(masked[i])) i++;
+      if (masked[i] !== "{") continue;
+      const members = callArgs(code, masked, i, table) ?? [];
+      const get = (k: string) => { const x = members.find((y) => new RegExp(`^\\s*${k}\\s*=`).test(y.masked)); if (!x) return undefined; const eq = x.masked.indexOf("=") + 1; return { code: x.code.slice(eq), masked: x.masked.slice(eq) }; };
+      const file = get("FileName") ?? ctor[0], args = get("Arguments") ?? ctor[1];
+      const shell = !!file && /^\s*"(?:cmd(?:\.exe)?|\/bin\/(?:ba)?sh|(?:ba)?sh|powershell(?:\.exe)?|pwsh)"\s*$/.test(file.code);
+      if ((shell && has(args)) || has(file)) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
+    }
+  }
+  // Rust: Command::new("sh").arg("-c").arg(<input>)
+  if (lang === "rust" && !highCmd()) {
+    for (const m of masked.matchAll(/\bCommand::new\s*\(/g)) {
+      const end = masked.indexOf(";", m.index!);
+      const chainCode = code.slice(m.index!, end < 0 ? m.index! + 600 : end);
+      const chainMasked = masked.slice(m.index!, end < 0 ? m.index! + 600 : end);
+      if (/Command::new\s*\(\s*"(?:\/bin\/)?(?:sh|bash)"\s*\)\s*\.arg\s*\(\s*"-c"\s*\)/.test(chainCode) && carries(chainCode, chainMasked, taint, R, lang)) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
+    }
+  }
+  const jvmOpens = lang === "jvm" && /\.\s*(?:openStream|openConnection|getContent|readText|readBytes)\s*\(/.test(masked);
+  // weak / strong depends only on guard words anywhere in the handler, so the first hit of a kind is final: stop there
+  for (const c of calls(code, masked, R.ssrfCalls, table)) {
+    if (lang === "jvm") {
+      const after = masked.slice(c.at + c.name.length, c.at + c.name.length + 2100);
+      // Java: `new URL(x)` alone sends nothing; `new URL(x).openStream()` / `.openConnection()` does
+      // (Kotlin: `URL(x).readText()`); a two-statement form counts while the handler opens any URL at all (FIX-LIST 10)
+      if (/^(?:new\s+)?URL$/.test(c.name) && !jvmOpens && !/^\s*\([^;{}]{0,2000}?\)\s*\.\s*(?:openStream|openConnection|getContent|readText|readBytes)\s*\(/.test(after)) continue;
+      // URI.create(x) / new URI(x) only parsed for its parts (`.getHost()`) sends nothing (FIX-LIST 12)
+      if (/^(?:URI\.create|new\s+URI)$/.test(c.name) && /^\s*\([^;{}]{0,2000}?\)\s*\.\s*(?:getHost|getScheme|getPort|getPath|getQuery|getAuthority|getUserInfo)\s*\(/.test(after)) continue;
+    }
+    const urlArgs = /NewRequest|\.request$|HttpRequestMessage/.test(c.name) ? c.args.slice(0, 3) : c.args.slice(0, 1);
+    const hit = ctx.ssrfHit(urlArgs);
+    if (hit) { out.set("ssrf", hit); break; }
+  }
+  // Java: u.toURL().openStream() where u holds request input (the receiver is the URL)
+  if (lang === "jvm" && !out.has("ssrf")) {
+    for (const m of masked.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*toURL\s*\(\s*\)\s*\.\s*(?:openStream|openConnection|getContent)\s*\(/g)) {
+      const hit = ctx.ssrfHit([{ code: m[1], masked: m[1] }]);
+      if (hit) { out.set("ssrf", hit); break; }
+    }
+  }
+  if (unclosed(R.ssrfCalls)) unread = true;
+  path: for (const c of calls(code, masked, R.pathCalls, table)) {
+    const pathArgs = /ServeFile/.test(c.name) ? c.args.slice(2, 3) : c.args.slice(0, 1);
+    for (const a of pathArgs) {
+      const hit = ctx.pathHit(a, c.at);
+      if (hit) { out.set("path_traversal", hit); break path; }
+    }
+  }
+  if (unclosed(R.pathCalls)) unread = true;
+  // SQL: the query text joined inline, or a variable assigned SQL joined with input and then passed to the call
+  const sqlVars = new Set<string>();
+  for (const a of ctx.assigns) {
+    if (IDENT.test(a.lhs) || /^\$\w+$/.test(a.lhs)) if (joinsSql({ code: a.rhsCode, masked: a.rhsMasked }, taint, R, lang)) sqlVars.add(a.lhs);
+  }
+  for (const c of calls(code, masked, R.sqlCalls, table)) {
+    const q = c.args.find((a) => !/^\s*(ctx|context|r\.Context\(\))\s*$/.test(a.masked));
+    if (!q) continue;
+    if (joinsSql(q, taint, R, lang) || sqlVars.has(q.masked.trim())) { out.set("sql_concat", { kind: "sql_concat" }); break; }
+  }
+  if (unclosed(R.sqlCalls)) unread = true;
+  return { hits: [...out.values()], ...(unread ? { skipped: "calls_unread" as const } : {}) };
+}

@@ -261,6 +261,21 @@
         "method": "POST",
         "shape": [
           "lit:other",
+          "param"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r16",
+        "method": "POST",
+        "shape": [
+          "lit:other",
           "lit:other",
           "lit:other"
         ],
@@ -275,7 +290,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r16",
+        "h": "r17",
         "method": "POST",
         "shape": [
           "lit:other",
@@ -294,7 +309,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r17",
+        "h": "r18",
         "method": "GET",
         "shape": [
           "lit:other",
@@ -312,7 +327,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r18",
+        "h": "r19",
         "method": "GET",
         "shape": [
           "lit:other",
@@ -329,7 +344,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r19",
+        "h": "r20",
         "method": "POST",
         "shape": [
           "lit:other",
@@ -346,7 +361,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r20",
+        "h": "r21",
         "method": "POST",
         "shape": [
           "lit:other",
@@ -365,7 +380,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r21",
+        "h": "r22",
         "method": "GET",
         "shape": [
           "lit:other",
@@ -471,42 +486,48 @@
       "path": "/api/profiles/:pk"
     },
     "r15": {
+      "file": "proj/urls.py",
+      "line": 16,
+      "method": "POST",
+      "path": "/legacy/:pk"
+    },
+    "r16": {
       "file": "shop/api.py",
       "line": 28,
       "method": "POST",
       "path": "/api/profiles/export"
     },
-    "r16": {
+    "r17": {
       "file": "shop/urls.py",
       "line": 5,
       "method": "POST",
       "path": "/shop/orders/:pk/pay"
     },
-    "r17": {
+    "r18": {
       "file": "shop/urls.py",
       "line": 6,
       "method": "GET",
       "path": "/shop/orders/:pk"
     },
-    "r18": {
+    "r19": {
       "file": "shop/urls.py",
       "line": 7,
       "method": "GET",
       "path": "/shop/account"
     },
-    "r19": {
+    "r20": {
       "file": "shop/urls.py",
       "line": 7,
       "method": "POST",
       "path": "/shop/account"
     },
-    "r20": {
+    "r21": {
       "file": "shop/urls.py",
       "line": 8,
       "method": "POST",
       "path": "/shop/webhooks/stripe"
     },
-    "r21": {
+    "r22": {
       "file": "shop/urls.py",
       "line": 9,
       "method": "GET",
@@ -518,11 +539,6 @@
       "file": "proj/urls.py",
       "line": 13,
       "reason": "framework_owned"
-    },
-    {
-      "file": "proj/urls.py",
-      "line": 16,
-      "reason": "any_method"
     }
   ]
 }

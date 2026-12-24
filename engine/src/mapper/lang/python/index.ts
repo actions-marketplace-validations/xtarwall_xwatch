@@ -440,7 +440,7 @@ export function mapPython(files: RepoFile[]): PyMapResult {
   const uncovered: CoverageEntry[] = [];
   const cover = (file: string, line: number, reason: CoverageReason, method?: string) => uncovered.push(method ? { file, line, reason, method } : { file, line, reason });
 
-  const emit = (pf: PyFile, at: { file: string; line: number }, method: Method, path: string, handler: Wrap, wrap: Wrap, bodyKnown: boolean, drfView: boolean, adjust?: (f: ReturnType<typeof pyHandlerFacts>) => void, ownerExtra = "") => {
+  const emit = (pf: PyFile, at: { file: string; line: number }, method: Method, path: string, handler: Wrap, wrap: Wrap, bodyKnown: boolean, drfView: boolean, adjust?: (f: ReturnType<typeof pyHandlerFacts>) => void, ownerExtra = "", anyMethod = false) => {
     const segments = segmentsOf(path);
     const shape = shapeOf(segments);
     const facts = pyHandlerFacts({
@@ -449,7 +449,7 @@ export function mapPython(files: RepoFile[]): PyMapResult {
       imports: pf.imports.all, bodyKnown, params: paramNames(segments), models,
     }, sig, drfView);
     adjust?.(facts);
-    found.push({ file: at.file, line: at.line, method, segments, code: handler.code, masked: handler.masked, wrappers: "", imports: pf.imports.all, bodyKnown, facts, lang: "python" });
+    found.push({ file: at.file, line: at.line, method, segments, code: handler.code, masked: handler.masked, wrappers: "", imports: pf.imports.all, bodyKnown, facts, lang: "python", ...(anyMethod ? { anyMethod } : {}) });
   };
   const defText = (pf: PyFile, d: PyDef): Wrap => plainWrap(text(pf, { start: d.at, end: d.body.end }));
   const decText = (pf: PyFile, d: PyDef): Wrap => d.decorators.reduce((w, s) => addWrap(w, depWrap(repo, pf, s)), EMPTY);
@@ -461,7 +461,7 @@ export function mapPython(files: RepoFile[]): PyMapResult {
 }
 
 type Cover = (file: string, line: number, reason: CoverageReason, method?: string) => void;
-type Emit = (pf: PyFile, at: { file: string; line: number }, method: Method, path: string, handler: Wrap, wrap: Wrap, bodyKnown: boolean, drfView: boolean, adjust?: (f: { ownerCheck: string; guard: string }) => void, ownerExtra?: string) => void;
+type Emit = (pf: PyFile, at: { file: string; line: number }, method: Method, path: string, handler: Wrap, wrap: Wrap, bodyKnown: boolean, drfView: boolean, adjust?: (f: { ownerCheck: string; guard: string }) => void, ownerExtra?: string, anyMethod?: boolean) => void;
 
 /** A global sign-in middleware MAY guard every route: an auth-like `add_middleware(...)` (FastAPI / Starlette), a
  *  non-Django auth-like MIDDLEWARE entry, or a Flask `before_request(fn)` call. It only blocks a "none" (Django's own
@@ -729,7 +729,8 @@ function mapDjango(repo: Repo, settings: string, cover: Cover, emit: Emit, defTe
       const cmp = new Set<string>();
       for (const m of body.matchAll(/\brequest\.method\s*==\s*["'](\w+)["']/g)) cmp.add(m[1].toUpperCase());
       for (const m of body.matchAll(/\brequest\.method\s+in\s*[[(]([^\])]*)[\])]/g)) for (const x of m[1].matchAll(/["'](\w+)["']/g)) cmp.add(x[1].toUpperCase());
-      if (cmp.size === 0) { cover(urlFile.path, line, "any_method"); return; }
+      // none: the view answers every method, POST included, so it is checked as a POST route (not dropped)
+      if (cmp.size === 0) { emit(vf, { file: urlFile.path, line }, "POST", path, defText(vf, d), decs, true, drf, undefined, "", true); return; }
       methods = [...cmp];
     }
     for (const meth of new Set(methods)) {

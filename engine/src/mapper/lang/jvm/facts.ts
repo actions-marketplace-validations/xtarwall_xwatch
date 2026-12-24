@@ -267,12 +267,19 @@ export function jvmFactsFor(h: JvmHandler, sig: JvmSignals): (r: JvmRoute) => Ha
   const ann = annotationDecision(h.annos, sig.methodSecurity, h.privateFn) ?? annotationDecision(h.classAnnos, sig.methodSecurity);
   const ids = identities(h.sigMasked, h.masked);
   const ID_NULL = new RegExp(`(?<![\\w.])(${ids.join("|")})\\s*==\\s*null\\b|\\bnull\\s*==\\s*(${ids.join("|")})\\b`);
-  const sigHit = SIG.test(scanM);
-  const adminHit = ADMIN_NAMED.test(scanM) || inCheck(h.masked, h.code, (m, c) => ADMIN_ATTR.test(m) || ADMIN_ROLE.test(c));
-  const apiHit = APIKEY_NAMED.test(scanM) || inCheck(h.masked, h.code, (m, c) => /x-api-key/i.test(c) || /\bapi_?key\b/i.test(m));
-  const sessionHit = h.ktorAuth || inCheck(h.masked, h.code, (m) => SESSION_FIXED.test(m) || ID_NULL.test(m), DENY_AUTH) || PRINCIPAL_OR_DENY.test(h.masked);
+  // the handler's own name is not a call it makes (`setRole(`, `verifyWebhook(`): blanked (same length) before EVERY
+  // guard test. The name is the identifier right before the parameter list, after any annotations (`@PostMapping(...)`).
+  const sigBare = h.sigMasked ? h.sigMasked.replace(/@[\w.]+(?:\s*\((?:[^()]|\([^()]{0,400}\)){0,2000}\))?/g, (a) => " ".repeat(a.length)) : "";
+  const own = sigBare ? /\b(\w+)\s*\(/.exec(sigBare) : null;
+  const sigAt = own ? h.masked.indexOf(h.sigMasked) : -1;
+  const unnamed = own && sigAt >= 0 ? h.masked.slice(0, sigAt + own.index) + "_".repeat(own[1].length) + h.masked.slice(sigAt + own.index + own[1].length) : h.masked;
+  const scanU = unnamed + "\n" + h.wrapMasked;
+  const sigHit = SIG.test(scanU);
+  const adminHit = ADMIN_NAMED.test(scanU) || inCheck(unnamed, h.code, (m, c) => ADMIN_ATTR.test(m) || ADMIN_ROLE.test(c));
+  const apiHit = APIKEY_NAMED.test(scanU) || inCheck(unnamed, h.code, (m, c) => /x-api-key/i.test(c) || /\bapi_?key\b/i.test(m));
+  const sessionHit = h.ktorAuth || inCheck(unnamed, h.code, (m) => SESSION_FIXED.test(m) || ID_NULL.test(m), DENY_AUTH) || PRINCIPAL_OR_DENY.test(unnamed);
   const noneOk = h.bodyKnown && !sig.globalWeak && (ann === null || ann === "none") && !weakBlocks
-    && !authishBody(h.masked) && !authishWrap(h.wrapMasked) && !ADMIN_ATTR.test(h.masked);
+    && !authishBody(unnamed) && !authishWrap(h.wrapMasked) && !ADMIN_ATTR.test(h.masked);
 
   const money = MONEY.test(scanM), credits = CREDITS.test(h.masked), ai = AI.test(scanC);
   const dbAccess = DB_BY_ID.test(h.masked);

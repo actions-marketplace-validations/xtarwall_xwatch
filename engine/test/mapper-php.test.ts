@@ -173,7 +173,6 @@ test("php mapper: coverage says why", async () => {
   assert.deepEqual(why(await mapFixture("laravel")), [
     "routes/api.php:dynamic_path:GET",
     "routes/reports.php:mount_unresolved:GET",
-    "routes/web.php:any_method",
     "routes/web.php:no_handler:DELETE",
     "routes/web.php:unsupported_method:HEAD",
   ]);

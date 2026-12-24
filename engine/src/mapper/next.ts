@@ -99,8 +99,12 @@ export function findNextPages(files: RepoFile[], cache: (f: RepoFile) => Source)
       const names = mm[3] ? [...mm[3].matchAll(/["']([A-Z]+)["']/g)].map((x) => x[1]) : [mm[1] ?? mm[2]];
       for (const n of names) if (ALL_METHODS.test(n)) methods.add(n);
     }
-    if (methods.size === 0) { uncovered.push({ file: f.path, line, reason: "any_method" }); continue; }
     const imports = importsOf(src).map((i) => i.spec);
+    // no method check: the handler answers every method, so it is assessed as the state-changing one (POST)
+    if (methods.size === 0) {
+      found.push({ file: f.path, line, method: "POST", segments: segs, code: src.code, masked: src.masked, wrappers: "", imports, bodyKnown: true, anyMethod: true });
+      continue;
+    }
     for (const name of [...methods].sort()) {
       if (!SUPPORTED.has(name)) { uncovered.push({ file: f.path, line, reason: "unsupported_method", method: name }); continue; }
       found.push({ file: f.path, line, method: name as Method, segments: segs, code: src.code, masked: src.masked, wrappers: "", imports, bodyKnown: true });

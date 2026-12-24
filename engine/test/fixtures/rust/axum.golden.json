@@ -25,6 +25,20 @@
       },
       {
         "h": "r2",
+        "method": "POST",
+        "shape": [
+          "lit:other"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [],
+        "validatesInput": "unknown",
+        "rateLimited": "unknown",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r3",
         "method": "DELETE",
         "shape": [
           "lit:admin",
@@ -42,7 +56,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r3",
+        "h": "r4",
         "method": "DELETE",
         "shape": [
           "lit:admin",
@@ -60,7 +74,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r4",
+        "h": "r5",
         "method": "GET",
         "shape": [
           "lit:admin",
@@ -77,7 +91,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r5",
+        "h": "r6",
         "method": "POST",
         "shape": [
           "lit:other",
@@ -95,7 +109,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r6",
+        "h": "r7",
         "method": "POST",
         "shape": [
           "lit:other",
@@ -113,7 +127,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r7",
+        "h": "r8",
         "method": "POST",
         "shape": [
           "lit:other",
@@ -133,7 +147,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r8",
+        "h": "r9",
         "method": "POST",
         "shape": [
           "lit:other",
@@ -153,7 +167,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r9",
+        "h": "r10",
         "method": "GET",
         "shape": [
           "lit:other",
@@ -171,7 +185,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r10",
+        "h": "r11",
         "method": "GET",
         "shape": [
           "lit:other",
@@ -190,7 +204,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r11",
+        "h": "r12",
         "method": "POST",
         "shape": [
           "lit:other",
@@ -208,7 +222,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r12",
+        "h": "r13",
         "method": "POST",
         "shape": [
           "lit:other",
@@ -226,7 +240,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r13",
+        "h": "r14",
         "method": "GET",
         "shape": [
           "lit:other",
@@ -258,71 +272,77 @@
     },
     "r2": {
       "file": "src/main.rs",
+      "line": 21,
+      "method": "POST",
+      "path": "/anything"
+    },
+    "r3": {
+      "file": "src/main.rs",
       "line": 34,
       "method": "DELETE",
       "path": "/admin/users/:id"
     },
-    "r3": {
+    "r4": {
       "file": "src/main.rs",
       "line": 35,
       "method": "DELETE",
       "path": "/admin/sessions/:id"
     },
-    "r4": {
+    "r5": {
       "file": "src/main.rs",
       "line": 38,
       "method": "GET",
       "path": "/admin/reports"
     },
-    "r5": {
+    "r6": {
       "file": "src/routes/billing.rs",
       "line": 11,
       "method": "POST",
       "path": "/api/billing/charge"
     },
-    "r6": {
+    "r7": {
       "file": "src/routes/billing.rs",
       "line": 12,
       "method": "POST",
       "path": "/api/billing/topup"
     },
-    "r7": {
+    "r8": {
       "file": "src/routes/billing.rs",
       "line": 13,
       "method": "POST",
       "path": "/api/billing/webhooks/stripe-unsigned"
     },
-    "r8": {
+    "r9": {
       "file": "src/routes/billing.rs",
       "line": 14,
       "method": "POST",
       "path": "/api/billing/webhooks/stripe"
     },
-    "r9": {
+    "r10": {
       "file": "src/routes/customers.rs",
       "line": 8,
       "method": "GET",
       "path": "/api/customers/:id"
     },
-    "r10": {
+    "r11": {
       "file": "src/routes/customers.rs",
       "line": 9,
       "method": "GET",
       "path": "/api/customers/:id/profile"
     },
-    "r11": {
+    "r12": {
       "file": "src/routes/customers.rs",
       "line": 10,
       "method": "POST",
       "path": "/api/customers/assist"
     },
-    "r12": {
+    "r13": {
       "file": "src/routes/customers.rs",
       "line": 12,
       "method": "POST",
       "path": "/api/customers/assist-public"
     },
-    "r13": {
+    "r14": {
       "file": "src/routes/customers.rs",
       "line": 13,
       "method": "GET",
@@ -335,11 +355,6 @@
       "line": 20,
       "reason": "unsupported_method",
       "method": "HEAD"
-    },
-    {
-      "file": "src/main.rs",
-      "line": 21,
-      "reason": "any_method"
     },
     {
       "file": "src/main.rs",

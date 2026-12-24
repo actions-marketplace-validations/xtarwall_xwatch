@@ -169,7 +169,7 @@ test("ruby mapper: planted weak spots and safe twins carry the right facts", asy
 
 test("ruby mapper: coverage says why (Devise, HEAD, via: :all, mount, interpolated path, route loop, regex route)", async () => {
   const why = (r: MapResult) => r.coverage.map((c) => `${c.file.split("/").pop()}:${c.line}:${c.reason}${c.method ? ":" + c.method : ""}`).sort();
-  assert.deepEqual(why(await mapFixture("rails")), ["routes.rb:2:framework_owned", "routes.rb:41:any_method", "routes.rb:42:mount_unresolved",
+  assert.deepEqual(why(await mapFixture("rails")), ["routes.rb:2:framework_owned", "routes.rb:42:mount_unresolved",
     "routes.rb:43:dynamic_path:GET", "routes.rb:45:dynamic_path:GET", "routes.rb:9:unsupported_method:HEAD"]);
   assert.deepEqual(why(await mapFixture("sinatra")), ["app.rb:71:dynamic_path:GET", "app.rb:75:unsupported_method:HEAD"]);
 });

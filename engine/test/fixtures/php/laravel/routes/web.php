@@ -25,7 +25,7 @@ Route::prefix('admin')->group(function () {
     Route::delete('/sessions/{id}', [UserAdminController::class, 'revoke'])->middleware('admin'); // @route  safe twin: admin middleware
 });
 
-Route::any('/legacy', fn () => 'x'); // @route  any method: listed
+Route::any('/legacy', fn () => 'x'); // @route  any method: assessed as POST
 Route::match(['GET', 'HEAD'], '/ping', fn () => 'pong'); // @route  GET summarised, HEAD listed
 
 // Route::post('/commented-out', fn () => 'never');
