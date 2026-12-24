@@ -167,7 +167,7 @@ test("rust mapper: planted weak spots and safe twins carry the right facts", asy
 test("rust mapper: coverage says why (HEAD, any(), const path, static files, unregistered macro handler)", async () => {
   const why = (r: MapResult) => r.coverage.map((c) => `${c.file}:${c.reason}${c.method ? ":" + c.method : ""}`).sort();
   assert.deepEqual(why(await mapFixture("axum")), ["src/main.rs:dynamic_path:GET", "src/main.rs:framework_owned", "src/main.rs:unsupported_method:HEAD"]);
-  assert.deepEqual(why(await mapFixture("actix")), ["src/main.rs:any_method", "src/main.rs:framework_owned", "src/main.rs:mount_unresolved", "src/main.rs:unsupported_method:HEAD"]);
+  assert.deepEqual(why(await mapFixture("actix")), ["src/main.rs:framework_owned", "src/main.rs:mount_unresolved", "src/main.rs:unsupported_method:HEAD"]);
   const paths = [...(await mapFixture("actix")).handles.values()].map((h) => h.path);
   assert.ok(!paths.includes("/orphan"), "an unregistered macro handler is never guessed as a bare path");
 });

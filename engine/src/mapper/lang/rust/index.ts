@@ -448,6 +448,8 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
           }
         } else if (op.name === "route" && a.length >= 2) add(actixRoute(rf, a[1], literalPath(src, a[0]), lineOf(a[0]), handlerRef), site(a[0]));
         else if (op.name === "route" && a.length === 1) add(actixRoute(rf, a[0], "", lineOf(a[0]), handlerRef), site(a[0]));
+        // `web::resource("/x").to(h)` answers every method, POST included: checked as a POST route
+        else if (op.name === "to" && c.fw === "resource" && a[0]) add([{ method: "POST", any: true, path: "", file: rf.path, line: lineOf(a[0]), h: handlerRef(rf, a[0]), wraps: [] }], site(a[0]));
         else if (op.name === "to" && c.fw === "resource") cover(rf.path, lineOf(opSp), "any_method");
         else if (METHOD_FNS[op.name] && c.fw === "resource" && a[0]) add([{ method: METHOD_FNS[op.name], path: "", file: rf.path, line: lineOf(a[0]), h: handlerRef(rf, a[0]), wraps: [] }], site(a[0]));
         else if (op.name === "configure" && a[0]) {
@@ -509,7 +511,9 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
         else if (g) { cov = "unsupported_method"; covMethod = g[1].toUpperCase(); }
       } else if (k.name === "method" && first === "route") cov = "dynamic_method";
     }
-    if (!cov && !method) cov = sawTo ? "any_method" : "unparsed_export";
+    // `web::route().to(h)` with no method guard answers every method, POST included: checked as a POST route
+    if (!cov && !method && sawTo) return [{ ...base, method: "POST", any: true, h }];
+    if (!cov && !method) cov = "unparsed_export";
     if (cov) return [{ ...base, method: null, cov, covMethod, h: null }];
     return [{ ...base, method, h }];
   }

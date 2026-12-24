@@ -29,6 +29,21 @@
       },
       {
         "h": "r2",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:other"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r3",
         "method": "GET",
         "shape": [
           "lit:other",
@@ -46,7 +61,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r3",
+        "h": "r4",
         "method": "DELETE",
         "shape": [
           "lit:other",
@@ -78,23 +93,23 @@
       "path": "/api/billing/checkout"
     },
     "r2": {
+      "file": "pages/api/hello.ts",
+      "line": 1,
+      "method": "POST",
+      "path": "/api/hello"
+    },
+    "r3": {
       "file": "pages/api/users/[id].ts",
       "line": 4,
       "method": "GET",
       "path": "/api/users/[id]"
     },
-    "r3": {
+    "r4": {
       "file": "pages/api/users/[id].ts",
       "line": 4,
       "method": "DELETE",
       "path": "/api/users/[id]"
     }
   },
-  "coverage": [
-    {
-      "file": "pages/api/hello.ts",
-      "line": 1,
-      "reason": "any_method"
-    }
-  ]
+  "coverage": []
 }

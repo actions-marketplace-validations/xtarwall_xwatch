@@ -576,7 +576,7 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
   const sig: NetSignals = { globalRateLimit: globalRate, rateLimitAnywhere, minimalValidation: /\bAddValidation\s*\(/.test(allCode), supabaseData: app.dataStore === "supabase" };
 
   const emit = (f: CsFile, line: number, method: Method, path: string, handler: Wrap, wrap: Wrap, bodyKnown: boolean,
-    o: { globalGuard: boolean; globalWeak: string; baseUnknown: boolean; apiController: boolean }) => {
+    o: { globalGuard: boolean; globalWeak: string; baseUnknown: boolean; apiController: boolean }, anyMethod = false) => {
     const segments = segmentsOf(path);
     const shape = shapeOf(segments);
     const facts = netHandlerFacts({
@@ -584,7 +584,7 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
       weakMasked: weak + o.globalWeak + (wrap.weak ?? "") + (handler.weak ?? ""), cond: !!(wrap.cond || handler.cond),
       globalGuard: o.globalGuard, baseUnknown: o.baseUnknown, apiController: o.apiController, bodyKnown, params: paramNames(segments), validated, adminPolicies,
     }, sig);
-    found.push({ file: f.path, line, method, segments, code: handler.code, masked: handler.masked, wrappers: "", imports: f.usings, bodyKnown, facts, lang: "dotnet" });
+    found.push({ file: f.path, line, method, segments, code: handler.code, masked: handler.masked, wrappers: "", imports: f.usings, bodyKnown, facts, lang: "dotnet", ...(anyMethod ? { anyMethod } : {}) });
   };
 
   /* ---------------- minimal APIs ---------------- */
@@ -595,23 +595,27 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
       const open = x.index! + x[0].length - 1;
       const line = lineAt(f.src, x.index!);
       const args = splitTop(m, f.pair, open);
-      if (name === "Map") {
-        // `Map(pattern, handler)`: any method. Only with a string pattern (AutoMapper's mapper.Map<T>(x) is not a route).
-        if (x[2] || !args || args.length < 2 || !literalAt(f.src, args[0].start)) continue;
-        cover(f.path, line, "any_method");
-        continue;
-      }
-      if (FRAMEWORK_OWNED.test(name)) { cover(f.path, line, "framework_owned"); continue; }
-      if (name === "MapFallback") { cover(f.path, line, "any_method"); continue; }
-      if (!args || args.length < 2) { cover(f.path, line, "unparsed_export"); continue; }
       let methods: string[] = [];
-      if (name === "MapMethods") {
+      let any = false;
+      if (name === "Map") {
+        // `Map(pattern, handler)`: any method, assessed as the state-changing one (POST). Only with a string pattern
+        // (AutoMapper's mapper.Map<T>(x) is not a route).
+        if (x[2] || !args || args.length < 2 || !literalAt(f.src, args[0].start)) continue;
+        // `app.Map("/x", b => b.Run(...))` is a middleware branch (IApplicationBuilder.Map), not one endpoint: listed
+        const last = m.slice(args[args.length - 1].start, args[args.length - 1].end);
+        if (/\.\s*(?:Run|Use\w*|Map(?:Get|Post|Put|Patch|Delete|Methods|When|Group)?)\s*(?:<[^<>()]{0,200}>)?\s*\(/.test(last)) { cover(f.path, line, "any_method"); continue; }
+        methods = ["POST"]; any = true;
+      } else if (FRAMEWORK_OWNED.test(name)) { cover(f.path, line, "framework_owned"); continue; }
+      else if (name === "MapFallback") { cover(f.path, line, "any_method"); continue; }
+      else if (!args || args.length < 2) { cover(f.path, line, "unparsed_export"); continue; }
+      else if (name === "MapMethods") {
         if (args.length < 3) { cover(f.path, line, "unparsed_export"); continue; }
         const lits = f.src.literals.filter((l) => l.start >= args[1].start && l.end <= args[1].end);
         const rest = m.slice(args[1].start, args[1].end).replace(/"x*"/g, "").replace(/\bnew\b|\bstring\b|[\s[\]{},]/g, "");
         if (!lits.length || lits.some((l) => l.hasExpr) || rest !== "") { cover(f.path, line, "dynamic_method"); continue; }
         methods = [...new Set(lits.map((l) => l.value.toUpperCase()))];
       } else methods = [VERBS[name]];
+      if (!args) continue;
       const path = argLiteral(f, args[0]);
       const mount = repo.resolveEnd(f, x.index!, 0);
       for (const meth of methods) {
@@ -631,7 +635,7 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
         }
         const chain = chainAfter(f, f.pair[open]);
         emit(f, line, meth as Method, joinPath(mount.prefix, path), handler, addWrap(mount.wrap, chain.wrap), bodyKnown,
-          { ...appGuard(f.project, false), baseUnknown: false, apiController: false });
+          { ...appGuard(f.project, false), baseUnknown: false, apiController: false }, any);
       }
     }
   }

@@ -304,9 +304,11 @@ test("dotnet mapper: app-wide guards, [AllowAnonymous] precedence, middleware, u
   const ft = map(base + `var app = builder.Build();\napp.MapPost("/k/{id}", (int id, HttpRequest r, AppDb db) => { if (!CryptographicOperations.FixedTimeEquals(a, b)) return Results.Unauthorized(); return db.Orders.Find(id); });\napp.MapGet("/o/{id}", (int id, AppDb db) => db.Orders.FirstOrDefault(o => o.Id == id && o.Owner == _currentUser.Id));\n`);
   assert.notEqual(guardOf(ft, "/k/:id"), "signature");
   { const [h] = [...ft.handles].find(([, t]) => t.path === "/o/:id")!; assert.equal(ft.summary.routes.find((x) => x.h === h)!.ownerCheck, "unknown"); }
-  // AutoMapper's mapper.Map<T>(x) is not a route; Map("/x", h) answers any method
-  const am = map(base + `var app = builder.Build();\nvar dto = mapper.Map<OrderDto>(order);\nvar y = mapper.Map(order, dto);\napp.Map("/any", () => 1);\n`);
+  // AutoMapper's mapper.Map<T>(x) is not a route; Map("/x", h) answers any method: assessed as POST, not dropped;
+  // a middleware branch app.Map("/b", b => b.Run(..)) is not one endpoint: listed
+  const am = map(base + `var app = builder.Build();\nvar dto = mapper.Map<OrderDto>(order);\nvar y = mapper.Map(order, dto);\napp.Map("/any", () => 1);\napp.Map("/branch", b => b.Run(async ctx => await ctx.Response.WriteAsync("x")));\n`);
   assert.deepEqual(am.coverage.map((c) => c.reason), ["any_method"]);
+  assert.deepEqual([...am.handles.values()].map((t) => `${t.method} ${t.path}`), ["POST /any"]);
 });
 
 test("dotnet mapper: a wide repo (1,500 handler files, method-group endpoints) stays fast", { timeout: 30_000 }, () => {
