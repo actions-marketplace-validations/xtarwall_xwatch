@@ -63,7 +63,9 @@ test("item 10 (XW14 fix 5): an interpolation unsure once lexed lists input writt
     assert.ok(listedOrHit(r), `${body} -> ${JSON.stringify(r)}`);
   }
   // quiet twin: nothing carries input
-  assert.deepEqual(run(`return "out: {${D}this->runPing(/* } */ 'example.com')}";`), QUIET);
+  // XW21 item b SUPERSEDES the quiet twin here: unsure template text that names a same-file helper lists the route
+  // (the helper may read the request itself), even with no visible input: listed, never claimed
+  { const r = run(`return "out: {${D}this->runPing(/* } */ 'example.com')}";`); assert.deepEqual(r, { kinds: [], skipped: "over_budget" }, JSON.stringify(r)); }
 });
 
 test("item 11: a compound write ($c .= $h) carries input into $c (closure, interpolation, bare argument)", () => {

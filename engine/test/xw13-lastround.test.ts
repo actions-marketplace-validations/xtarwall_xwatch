@@ -83,7 +83,9 @@ test("2: a literal of unknown kind with a call on input is listed (heredoc, %Q, 
 });
 test("2: unknown literals with no call, or no input, stay quiet", () => {
   NONE(rping + `def show\n  h = params[:h]\n  render plain: <<~TXT\n    out: #{h}\n  TXT\nend\n`, "def show", "ruby");
-  NONE(rping + `def show\n  h = params[:h]\n  render plain: %Q(out: #{ping("8.8.8.8")} #{h})\nend\n`, "def show", "ruby");
+  // XW21 item b SUPERSEDES the quiet twin here: unsure template text that names a same-file helper lists the route
+  // (the helper may read the request itself), even with no visible input: listed, never claimed
+  LISTED(rping + `def show\n  h = params[:h]\n  render plain: %Q(out: #{ping("8.8.8.8")} #{h})\nend\n`, "def show", "ruby");
 });
 
 /* 3. Ruby options hash */

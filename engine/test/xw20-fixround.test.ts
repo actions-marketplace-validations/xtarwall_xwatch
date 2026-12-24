@@ -92,7 +92,8 @@ test("3: a `}}` inside a comment in a $$ hole never hides the call after it (hit
   HIT_OR_LISTED(cs(`$$"""\n            out: {{ /* }} */ RunPing(h) }}\n            """`));
   HIT_OR_LISTED(cs(`$$"""\n            out: {{ // }}\n              RunPing(h) }}\n            """`));
   HIT_OR_LISTED(cs(`$"""\n            out: { /* } */ RunPing(h) }\n            """`));
-  // a comment in a hole (even one that closes, or a format specifier like {d:yyyy//MM}) lists the rest: never silent
+  // a closed block comment with no brace is jumped (hit, XW21); a line comment or a format specifier like
+  // {d:yyyy//MM} lists the rest: never silent
   HIT_OR_LISTED(cs(`$$"""\n            out: {{RunPing(h) /* note */}}\n            """`));
   HIT_OR_LISTED(cs(`$"{DateTime.Now:yyyy//MM} {Svc.RunPing(h)}"`));
 });

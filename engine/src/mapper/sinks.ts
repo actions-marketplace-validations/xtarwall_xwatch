@@ -1367,12 +1367,16 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
       // a quoted string inside the interpolation is jumped (PHP: across line breaks, as preparePhp reads it: XW14 fix 2)
       // (0.2.8 item 10 / XW14 fix 5: a PHP backtick string too)
       if (c === '"' || c === "'" || (c === "`" && lang === "php")) { let e = k + 1; while (e < lim && code[e] !== c && (lang === "php" || code[e] !== "\n")) e += code[e] === "\\" ? 2 : 1; k = e; continue; }
-      // XW20 item 3: a C# comment inside a hole is jumped, so a brace in it (`{{ /* }} */ RunPing(h) }}`) never closes
-      // the hole; one that does not end within the read window runs k to lim (the rest of the literal is listed)
+      // XW21 item a: a C# block comment that closes within the read window and holds no brace is jumped (the call after
+      // it is read). A line comment, a block comment that does not close, or one holding a brace cannot be told from a
+      // format specifier (`{d:yyyy//MM}`, `$"{x:/*}" + $"{f(h)}" + $"{y:*/}"`): the hole is treated as unclosed, so the
+      // rest of the literal is listed as unsure (never silent)
       if (lang === "dotnet" && c === "/" && (code[k + 1] === "*" || code[k + 1] === "/")) {
-        // a comment opener in a hole (or a format specifier such as {d:yyyy//MM}) cannot be told apart safely here:
-        // treat the hole as unclosed, so the rest of the literal is listed as unsure (never silent)
-        k = lim; break;
+        let e = k + 2;
+        if (code[k + 1] === "*") while (e + 1 < lim && !(code[e] === "*" && code[e + 1] === "/") && code[e] !== "{" && code[e] !== "}") e++;
+        if (code[k + 1] === "/" || e + 1 >= lim || code[e] !== "*") { k = lim; break; }
+        k = e + 1;
+        continue;
       }
       if (c === "{") depth++;
       else if (c === "}" && --depth === 0) break;
@@ -1394,7 +1398,10 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
       after = k + multi;
     }
     // never decided from the truncated slice (XW14 fix 2): input written past the read window still lists the route
-    if (k >= lim) { toLiteralEnd(lim); continue; }
+    // XW21 item c: the literal is walked from the opener (a short literal ends before lim: what follows it is code, read
+    // as such), and reading resumes at the end of the text emitted for it, never at lim + 1 (a later literal in the
+    // window would be skipped); when it was emitted already (the early return), at the end of that text too
+    if (k >= lim) { toLiteralEnd(i); after = Math.max(i + 1, litEnd); continue; }
     const inner = code.slice(from, k);
     // PHP: lexed before the filters (XW14 fix 3): a comment or `?>` the lexer blanked (inline HTML) would hide text, so
     // the interpolation is not read further and is listed when it carries input (`$this->f /* c */ ($h)`). The walker
@@ -1510,6 +1517,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
   };
   const reads = (d: HelperDef, hCode: string, hMasked: string) => (d.reads ??= readsRequest(hCode, hMasked, R, lang));
+  const namesHelper = (t: string) => { for (const m of t.matchAll(/[A-Za-z_$][\w$]*([!?])?/g)) if (ix.byName.has(m[0]) || (m[1] && ix.byName.has(m[0].slice(0, -1)))) return true; return false; };
   const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table) => {
     for (const m of bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL)) {
       if (work < 0) return;
@@ -1592,7 +1600,9 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (work < 0) return;
       work -= 1 + t.code.length;
       if (work < 0) { over = true; return; }
-      if (t.unsure) { if (ctx.carries(t)) over = true; continue; }
+      // XW21 item b: unsure text fails closed even with no visible input: one that reads the request or names ANY
+      // same-file helper (`Svc.Ping()` may read Request.Query itself) lists the route (its masked text is its raw text)
+      if (t.unsure) { if (ctx.carries(t) || namesHelper(t.code)) over = true; continue; }
       visit(t.code, t.masked, ctx, depth, bracketTable(t.masked));
       if (work < 0) return;
     }
