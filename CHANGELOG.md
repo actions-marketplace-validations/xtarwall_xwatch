@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Mapper: compound writes and the multi-statement SQL reading now share one rule for when a statement goes on past a
+  line break. A ternary split over lines (`x ?\n a :\n b`, `x\n ? a\n : b`), `??`, and more trailing operators
+  (`-`, `*`, `%`, `^`, `=`, `<`, `=>`) or a leading `&&` / `->` now keep reading; before, input on a later line was
+  silently never read. On Ruby and Java a ternary `?` counts when it stands apart (`x ?`); a `?` attached to a name
+  (Ruby `empty?`, Rust `f()?`, Kotlin `String?`) and a Python block header's `:` still end the statement.
+- Mapper (PHP): a statement ends only at a top-level `;` or a `?>` close tag, never at a line break, so any multi-line
+  right-hand side is read to its end (bounded by 4000 characters after the first line break; no line limit, so a long
+  heredoc query with placeholders stays quiet). A close tag now counts as a statement end, so the HTML after it and
+  the next `<?php` block are never read as part of the statement.
+- Mapper: a compound write so long that it is cut at the reading limit (30 continued lines, or 4000 characters after
+  the first line break) no longer passes silently. When the name it writes reaches a sink (directly, through a
+  same-file helper or in a string template), the route is listed as not fully checked instead of clean.
+
 ## 0.2.8 (24 December 2026)
 
 - Mapper (PHP): a call inside PHP string interpolation (`"{$this->runPing($h)}"`, `"${system($h)}"`,
