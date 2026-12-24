@@ -387,6 +387,15 @@ function decide(rules: UrlRule[] | null | "unknown", method: Method, segments: s
   return "unknown";
 }
 
+/** A route that answers every method (`@RequestMapping` with no method) is decided for EVERY method and keeps the
+ *  weakest answer: one open method (anyRequest().permitAll() after a POST-only matcher) leaves the route open. */
+const WEAKEST: Decision[] = ["none", "unknown", "absent", "session", "admin"];
+function decideAny(rules: UrlRule[] | null | "unknown", segments: string[]): Decision {
+  let worst = WEAKEST.length - 1;
+  for (const m of METHODS) { const i = WEAKEST.indexOf(decide(rules, m, segments)); worst = Math.min(worst, i < 0 ? 1 : i); }
+  return WEAKEST[worst];
+}
+
 /* ------------------------------------------------------------------ the pack ------------------------------------------------------------------ */
 
 interface Wrap { code: string; masked: string; weak: string; ktorAuth: boolean }
@@ -474,7 +483,7 @@ function mapJvmUnsafe(files: RepoFile[]): JvmMapResult {
         }, sig);
       }
       const segments = segmentsOf(path);
-      const facts = finish({ rule: decide(rules, method, segments), segments, shape: shapeOf(segments), params: paramNames(segments) });
+      const facts = finish({ rule: meta.anyMethod ? decideAny(rules, segments) : decide(rules, method, segments), segments, shape: shapeOf(segments), params: paramNames(segments) });
       found.push({ file: jf.path, line, method, segments, code: h.code, masked: h.masked, wrappers: "", imports: jf.imports, bodyKnown, facts, lang: "jvm", ...(meta.anyMethod ? { anyMethod: true } : {}) });
     }
   };

@@ -10,6 +10,14 @@
  */
 
 export type SinkKind = "cmd_injection" | "ssrf" | "path_traversal" | "sql_concat";
+/** weak = a guard-like check was found in the handler but could not be tied to this call: reported at lower
+ *  confidence, never dropped (a security checker fails closed). */
+export interface SinkHit { kind: SinkKind; weak?: true }
+/** skipped = the handler was NOT read by these checks (too large, or its text could not be lined up); the report lists
+ *  the route under "Not assessed" with why, so a skip is never silent. */
+export interface SinkResult { hits: SinkHit[]; skipped?: "too_large" | "unreadable" }
+/** handler bodies over this size are not read (generated or hostile code): the checks stay linear. */
+export const MAX_HANDLER_BYTES = 256 * 1024;
 export type SinkLang = "js" | "python" | "go" | "php" | "ruby" | "jvm" | "dotnet" | "rust";
 
 interface Rules {
@@ -24,13 +32,23 @@ interface Rules {
   sqlCalls: RegExp;
 }
 
-interface Call { name: string; args: { code: string; masked: string }[]; all: { code: string; masked: string } }
+interface Call { name: string; at: number; args: { code: string; masked: string }[]; all: { code: string; masked: string } }
 
 const SHELL_LIT = /^\s*["'`](?:\/bin\/|\/usr\/bin\/)?(?:sh|bash|zsh|dash|cmd|cmd\.exe|powershell|pwsh)["'`]\s*$/;
 const SHELL_FLAG = /^\s*["'`](?:-c|\/c|\/C|-Command)["'`]\s*$/;
 const SQL_TEXT = /\b(select\b[\s\S]{0,400}?\bfrom|insert\s+into|update\s+[\w"`.\[\]]+\s+set|delete\s+from|where\s+[\w"`.]+\s*(=|like|in)\b)/i;
-const SSRF_SAFE = /\b(allow(?:ed)?_?(?:list|hosts?|domains?|origins?|urls?)|ALLOWED_\w+|allowed(?:Hosts?|Domains?|Origins?|Urls?)|allowlist|whitelist|safe_?hosts?|trusted_?hosts?|TRUSTED_\w+)\b/i;
-const PATH_SAFE = /\b(basename|secure_filename|filepath\.Base|GetFileName|getFileName|normalize|realpath|is_relative_to|relative_to)\b|\b(startsWith|HasPrefix|startswith|StartsWith|starts_with|start_with\?)\s*\(/;
+/** a collection name that reads as an allow-list (ALLOWED_HOSTS, allowedHosts, safe_hosts, TRUSTED, whitelist...). */
+const ALLOWY = "[\\w$.:]*(?:allow|Allow|ALLOW|whitelist|Whitelist|WHITELIST|safe|Safe|SAFE|trusted|Trusted|TRUSTED|permitted|Permitted|PERMITTED)[\\w$]*";
+/** SSRF guard words anywhere in the handler: only lowers the confidence of a hit, never suppresses it. */
+const SSRF_HINT = new RegExp(`(?<![\\w$.:])${ALLOWY}`);
+const MEMBER_METHOD = new RegExp(`(?<![\\w$.:])(${ALLOWY})\\s*\\.\\s*(?:includes|has|contains|Contains|include\\?|containsKey|ContainsKey|contains_key|indexOf|member\\?)\\s*\\(`, "g");
+const MEMBER_INDEX = new RegExp(`(?<![\\w$.:])${ALLOWY}\\s*\\[`, "g");
+const MEMBER_IN = new RegExp(`\\s(?:not\\s+)?in\\s+${ALLOWY}(?![\\w$])`, "g");
+const MEMBER_FN = /\b(?:in_array|slices\.Contains|array_key_exists|Contains)\s*\(/g;
+/** a call that keeps only the file name: its argument can no longer climb out of the folder. */
+const PATH_CLEAN = /\b(?:basename|secure_filename|filepath\.Base|GetFileName|getFileName|file_name)\s*\(/g;
+/** path guard words anywhere in the handler: only lowers the confidence of a hit, never suppresses it. */
+const PATH_HINT = /\b(basename|secure_filename|filepath\.Base|filepath\.Clean|GetFileName|getFileName|GetFullPath|normalize|realpath|canonicalize|getCanonicalPath|is_relative_to|relative_to|startsWith|HasPrefix|startswith|StartsWith|starts_with|start_with\?|str_starts_with)\b/;
 
 const firstArgShell = (c: Call) => c.args.length > 0;
 
@@ -151,8 +169,9 @@ function inputParams(code: string, masked: string, lang: SinkLang): string[] {
 
 const ASSIGN: Record<SinkLang, RegExp> = {
   js: /\b(?:const|let|var)\s+(\{[^}]{0,400}\}|\[[^\]]{0,200}\]|[A-Za-z_$][\w$]*)\s*=(?![=>])\s*([^;\n]+)/g,
-  python: /^[ \t]*([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*)[ \t]*(?::[^=\n]{1,80})?=(?!=)[ \t]*([^\n]+)/gm,
-  go: /\b([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:?=(?!=)\s*([^\n;]+)/g,
+  python: /^[ \t]*([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*){0,8})[ \t]*(?::[^=\n]{1,80})?=(?!=)[ \t]*([^\n]+)/gm,
+  // anchored at a statement start (line, `;`, `{`, `(`, or after if / for / switch) with at most 9 names: linear
+  go: /(?:^|[;{(]|\b(?:if|for|switch)\b)[ \t]*([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*){0,8})[ \t]*:?=(?!=)[ \t]*([^\n;]+)/gm,
   php: /(\$[A-Za-z_]\w*)\s*=(?![=>])\s*([^;\n]+)/g,
   ruby: /^[ \t]*([a-z_]\w*)[ \t]*=(?![=~>])[ \t]*([^\n]+)/gm,
   jvm: /\b(?:final\s+)?(?:String|var|val|Object|URL|URI|File|Path|[A-Z]\w*)\s+([A-Za-z_]\w*)\s*=(?!=)\s*([^;\n]+)|\b(?:val|var)\s+([A-Za-z_]\w*)\s*(?::[^=\n]{1,60})?=(?!=)\s*([^;\n]+)/g,
@@ -161,18 +180,24 @@ const ASSIGN: Record<SinkLang, RegExp> = {
 };
 
 const esc = (s: string) => s.replace(/[$]/g, "\\$");
+const TOKEN = /(?<![\w$.])[A-Za-z_$][\w$]*/g;
+const INTERP = /(?:\$\{|#\{|\{)\s*([A-Za-z_$][\w$]*)/g;
+const PHP_VAR = /\$[A-Za-z_]\w*/g;
 
-/** Does this expression carry request input? (masked: a source or a tainted name outside strings; code: an
- *  interpolation of a tainted name inside a template, f-string, "#{}", PHP "$x" or C# $"{x}".) */
-function carries(code: string, masked: string, taint: Set<string>, R: Rules, lang: SinkLang): boolean {
-  if (R.source.test(masked)) return true;
-  for (const t of taint) {
-    const name = esc(t);
-    if (new RegExp(`(?<![\\w$.])${name}(?![\\w$])`).test(masked)) return true;
-    if (new RegExp(`(?:\\$\\{|#\\{|\\{)\\s*${name}(?![\\w$])`).test(code)) return true;
-    if (lang === "php" && t.startsWith("$") && new RegExp(`${name}(?!\\w)`).test(code)) return true;
-  }
-  return false;
+/** The tainted names an expression uses: one pass over its identifiers (masked: outside strings) and its
+ *  interpolations (code: a template, f-string, "#{}", PHP "$x" or C# $"{x}"); Set lookups, so it stays linear. */
+function usedTaint(code: string, masked: string, taint: ReadonlySet<string>, lang: SinkLang): string[] {
+  const out: string[] = [];
+  if (taint.size === 0) return out;
+  for (const m of masked.matchAll(TOKEN)) if (taint.has(m[0])) out.push(m[0]);
+  for (const m of code.matchAll(INTERP)) if (taint.has(m[1])) out.push(m[1]);
+  if (lang === "php") for (const m of code.matchAll(PHP_VAR)) if (taint.has(m[0])) out.push(m[0]);
+  return out;
+}
+
+/** Does this expression carry request input? (a request read, or a tainted name). */
+function carries(code: string, masked: string, taint: ReadonlySet<string>, R: Rules, lang: SinkLang): boolean {
+  return R.source.test(masked) || usedTaint(code, masked, taint, lang).length > 0;
 }
 
 function taintedNames(code: string, masked: string, R: Rules, lang: SinkLang): Set<string> {
@@ -189,7 +214,7 @@ function taintedNames(code: string, masked: string, R: Rules, lang: SinkLang): S
       const names = lhsM.startsWith("{") || lhsM.startsWith("[")
         ? lhsM.slice(1, -1).split(",").map((p) => p.split("=")[0].split(":").pop()!.replace(/\.\.\./, "").trim())
         : lhsM.split(",").map((p) => p.trim());
-      for (const n of names) if (taint.size < 64 && ((IDENT.test(n) || (lang === "php" && /^\$\w+$/.test(n))) && !NOT_INPUT.has(n) && n !== "err")) taint.add(n);
+      for (const n of names) if (((IDENT.test(n) || (lang === "php" && /^\$\w+$/.test(n))) && !NOT_INPUT.has(n) && n !== "err")) taint.add(n);
     }
     if (taint.size === before) break;
   }
@@ -203,7 +228,7 @@ function* calls(code: string, masked: string, re: RegExp): Generator<Call> {
     if (masked[open] !== "(") continue;
     const args = callArgs(code, masked, open);
     if (!args) continue;
-    yield { name: m[0].replace(/\s*\($/, "").trim(), args, all: { code: args.map((a) => a.code).join(","), masked: args.map((a) => a.masked).join(",") } };
+    yield { name: m[0].replace(/\s*\($/, "").trim(), at: m.index!, args, all: { code: args.map((a) => a.code).join(","), masked: args.map((a) => a.masked).join(",") } };
   }
 }
 
@@ -216,17 +241,108 @@ function joinsSql(a: { code: string; masked: string }, taint: Set<string>, R: Ru
   return joined && carries(a.code, a.masked, taint, R, lang);
 }
 
+/** Blank (same length) the arguments of every file-name-only call (basename, secure_filename, filepath.Base...). */
+function stripClean(a: { code: string; masked: string }): { code: string; masked: string } {
+  let code = a.code, masked = a.masked;
+  for (const m of a.masked.matchAll(PATH_CLEAN)) {
+    const open = m.index! + m[0].length - 1;
+    let depth = 0, end = -1;
+    for (let i = open; i < masked.length; i++) {
+      if (masked[i] === "(") depth++;
+      else if (masked[i] === ")" && --depth === 0) { end = i; break; }
+    }
+    if (end < 0) continue;
+    const blank = " ".repeat(end - open + 1);
+    code = code.slice(0, open) + blank + code.slice(end + 1);
+    masked = masked.slice(0, open) + blank + masked.slice(end + 1);
+  }
+  return { code, masked };
+}
+
+/** `v` is checked against a base folder before offset `before`: v.startsWith(base), strings.HasPrefix(v, base),
+ *  v.is_relative_to(base), str_starts_with($v, base), v.start_with?(base). */
+function prefixChecked(v: string, masked: string, before: number): boolean {
+  const n = esc(v);
+  const re = new RegExp(`(?<![\\w$.])${n}\\s*\\.\\s*(?:startsWith|startswith|StartsWith|starts_with|start_with\\?|is_relative_to|relative_to)\\s*\\(|\\b(?:HasPrefix|str_starts_with)\\s*\\(\\s*${n}(?![\\w$])`);
+  const m = re.exec(masked.slice(0, before));
+  return m !== null;
+}
+
+/** Path traversal for one call argument: tied to the sink, or reported. Returns null (safe), or the hit. */
+function pathHit(a: { code: string; masked: string }, at: number, code: string, masked: string, taint: Set<string>, R: Rules, lang: SinkLang): SinkHit | null {
+  if (!carries(a.code, a.masked, taint, R, lang)) return null;
+  // names that hold only a file name (assigned from basename(...)) or were checked against a base folder before the call
+  const clean = new Set<string>();
+  for (const m of masked.matchAll(ASSIGN[lang])) {
+    if (m.index! >= at) break;
+    const lhs = (m[1] ?? m[3] ?? "").trim();
+    const rhsMasked = m[2] ?? m[4] ?? "";
+    if (!IDENT.test(lhs) && !/^\$\w+$/.test(lhs)) continue;
+    const rest = stripClean({ code: rhsMasked, masked: rhsMasked });
+    if (rest.masked !== rhsMasked && !carries(rest.masked, rest.masked, taint, R, lang)) clean.add(lhs);
+  }
+  const stripped = stripClean(a);
+  const left = new Set([...taint].filter((t) => !clean.has(t)));
+  const used = usedTaint(stripped.code, stripped.masked, left, lang);
+  const direct = R.source.test(stripped.masked);
+  if (!direct && used.length === 0) return null;
+  if (!direct && used.length <= 16 && used.every((v) => prefixChecked(v, masked, at))) return null;
+  return PATH_HINT.test(masked) ? { kind: "path_traversal", weak: true } : { kind: "path_traversal" };
+}
+
+/** SSRF for one outbound call: suppressed only by an allow-list membership check, before the call, of a value the
+ *  call's URL is made from; otherwise reported (lower confidence when allow-list words appear elsewhere). */
+function ssrfHit(urlArgs: Call["args"], at: number, code: string, masked: string, taint: Set<string>, R: Rules, lang: SinkLang): SinkHit | null {
+  const tainted = urlArgs.filter((a) => carries(a.code, a.masked, taint, R, lang));
+  if (tainted.length === 0) return null;
+  const urlNames = new Set(tainted.flatMap((a) => usedTaint(a.code, a.masked, taint, lang)));
+  const direct = tainted.some((a) => R.source.test(a.masked));
+  if (!direct && urlNames.size > 0) {
+    // values made from the URL (host = new URL(url).hostname) count as the URL for the check
+    const related = new Set(urlNames);
+    for (const m of masked.matchAll(ASSIGN[lang])) {
+      if (m.index! >= at) break;
+      const lhs = (m[1] ?? m[3] ?? "").split(",").map((x) => x.trim());
+      const rhsMasked = m[2] ?? m[4] ?? "";
+      if (usedTaint(rhsMasked, rhsMasked, related, lang).length) for (const n of lhs) if (IDENT.test(n) || /^\$\w+$/.test(n)) related.add(n);
+      for (const n of lhs) if (urlNames.has(n)) for (const u of usedTaint(rhsMasked, rhsMasked, taint, lang)) related.add(u);
+    }
+    const ties = (operand: string) => usedTaint(operand, operand, related, lang).length > 0;
+    const before = masked.slice(0, at);
+    for (const m of before.matchAll(MEMBER_METHOD)) {
+      const args = callArgs(code, masked, m.index! + m[0].length - 1);
+      if (args && args.some((x) => ties(x.masked))) return null;
+    }
+    for (const m of before.matchAll(MEMBER_INDEX)) {
+      const lineStart = before.lastIndexOf("\n", m.index!) + 1;
+      if (!/\bif\b/.test(before.slice(lineStart, m.index!))) continue;
+      const close = before.indexOf("]", m.index!);
+      if (close > 0 && close - m.index! < 400 && ties(before.slice(m.index! + m[0].length, close))) return null;
+    }
+    for (const m of before.matchAll(MEMBER_IN)) {
+      const lineStart = before.lastIndexOf("\n", m.index!) + 1;
+      if (ties(before.slice(lineStart, m.index!))) return null;
+    }
+    for (const m of before.matchAll(MEMBER_FN)) {
+      const args = callArgs(code, masked, m.index! + m[0].length - 1);
+      if (args && args.some((x) => new RegExp(`^\\s*&?${ALLOWY}\\s*$`).test(x.masked)) && args.some((x) => ties(x.masked))) return null;
+    }
+  }
+  return SSRF_HINT.test(masked) ? { kind: "ssrf", weak: true } : { kind: "ssrf" };
+}
+
 /**
  * The injection-class sinks one handler reaches with request input. `lang` is the language pack ("js" for JavaScript /
- * TypeScript). Returns each kind at most once.
+ * TypeScript). Returns each kind at most once; a handler it could not read comes back with `skipped`, never silent.
  */
-export function handlerSinks(code: string, masked: string, lang: SinkLang): SinkKind[] {
+export function handlerSinks(code: string, masked: string, lang: SinkLang): SinkResult {
   const R = RULES[lang];
-  // a handler body over 256 KB (generated or hostile) is not read: the checks stay linear and say nothing
-  if (!code || code.length !== masked.length || code.length > 256 * 1024) return [];
+  if (!code) return { hits: [] };
+  if (code.length !== masked.length) return { hits: [], skipped: "unreadable" };
+  if (code.length > MAX_HANDLER_BYTES) return { hits: [], skipped: "too_large" };
   const taint = taintedNames(code, masked, R, lang);
-  if (!R.source.test(masked) && taint.size === 0) return [];
-  const out = new Set<SinkKind>();
+  if (!R.source.test(masked) && taint.size === 0) return { hits: [] };
+  const out = new Map<SinkKind, SinkHit>();
   const has = (a: { code: string; masked: string } | undefined) => !!a && carries(a.code, a.masked, taint, R, lang);
 
   for (const c of calls(code, masked, R.cmdCalls)) {
@@ -236,7 +352,7 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
       : lang === "dotnet" || lang === "rust" ? c.args.slice(1)
       : lang === "js" && !/exec(Sync)?$/.test(c.name) ? c.args
       : c.args.slice(0, 1);
-    if (shellArgs.some(has)) { out.add("cmd_injection"); break; }
+    if (shellArgs.some(has)) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
   }
   // Rust: Command::new("sh").arg("-c").arg(<input>)
   if (lang === "rust" && !out.has("cmd_injection")) {
@@ -244,20 +360,21 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
       const end = masked.indexOf(";", m.index!);
       const chainCode = code.slice(m.index!, end < 0 ? m.index! + 600 : end);
       const chainMasked = masked.slice(m.index!, end < 0 ? m.index! + 600 : end);
-      if (/Command::new\s*\(\s*"(?:\/bin\/)?(?:sh|bash)"\s*\)\s*\.arg\s*\(\s*"-c"\s*\)/.test(chainCode) && carries(chainCode, chainMasked, taint, R, lang)) { out.add("cmd_injection"); break; }
+      if (/Command::new\s*\(\s*"(?:\/bin\/)?(?:sh|bash)"\s*\)\s*\.arg\s*\(\s*"-c"\s*\)/.test(chainCode) && carries(chainCode, chainMasked, taint, R, lang)) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
     }
   }
-  if (!SSRF_SAFE.test(code)) {
-    for (const c of calls(code, masked, R.ssrfCalls)) {
-      const urlArgs = /NewRequest|\.request$|HttpRequestMessage/.test(c.name) ? c.args.slice(0, 3) : c.args.slice(0, 1);
-      if (urlArgs.some(has)) { out.add("ssrf"); break; }
-    }
+  for (const c of calls(code, masked, R.ssrfCalls)) {
+    const urlArgs = /NewRequest|\.request$|HttpRequestMessage/.test(c.name) ? c.args.slice(0, 3) : c.args.slice(0, 1);
+    const hit = ssrfHit(urlArgs, c.at, code, masked, taint, R, lang);
+    if (hit) { const prev = out.get("ssrf"); if (!prev || prev.weak) out.set("ssrf", hit); if (!hit.weak) break; }
   }
-  if (!PATH_SAFE.test(masked)) {
-    for (const c of calls(code, masked, R.pathCalls)) {
-      const pathArgs = /ServeFile/.test(c.name) ? c.args.slice(2, 3) : c.args.slice(0, 1);
-      if (pathArgs.some(has)) { out.add("path_traversal"); break; }
+  for (const c of calls(code, masked, R.pathCalls)) {
+    const pathArgs = /ServeFile/.test(c.name) ? c.args.slice(2, 3) : c.args.slice(0, 1);
+    for (const a of pathArgs) {
+      const hit = pathHit(a, c.at, code, masked, taint, R, lang);
+      if (hit) { const prev = out.get("path_traversal"); if (!prev || prev.weak) out.set("path_traversal", hit); }
     }
+    if (out.has("path_traversal") && !out.get("path_traversal")!.weak) break;
   }
   // SQL: the query text joined inline, or a variable assigned SQL joined with input and then passed to the call
   const sqlVars = new Set<string>();
@@ -270,7 +387,7 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
   for (const c of calls(code, masked, R.sqlCalls)) {
     const q = c.args.find((a) => !/^\s*(ctx|context|r\.Context\(\))\s*$/.test(a.masked));
     if (!q) continue;
-    if (joinsSql(q, taint, R, lang) || [...sqlVars].some((v) => new RegExp(`^\\s*${esc(v)}\\s*$`).test(q.masked))) { out.add("sql_concat"); break; }
+    if (joinsSql(q, taint, R, lang) || sqlVars.has(q.masked.trim())) { out.set("sql_concat", { kind: "sql_concat" }); break; }
   }
-  return [...out];
+  return { hits: [...out.values()] };
 }

@@ -117,22 +117,27 @@ export function pyHandlerFacts(h: PyHandler, sig: PySignals, drfView: boolean): 
 
   // a middleware / conditional hook that touches the request's credentials or can refuse it MAY guard this route
   const weakBlocks = /\S/.test(h.weakMasked) && (AUTHISH_WRAP.test(h.weakMasked) || AUTHISH_BODY.test(h.weakMasked) || DENY.test(h.weakMasked));
-  const neutral = neutralOptional(maskedScan, h.method);
   const sessionDep = h.deps.some((d) => d.kind === "session") || h.wrapDeps.includes("session");
   const apiKeyDep = h.deps.some((d) => d.kind === "api_key") || h.wrapDeps.includes("api_key");
   const depMaybe = h.deps.some((d) => d.kind !== "clear") || h.wrapDeps.some((d) => d !== "clear");
 
-  // the handler's own name is not a call it makes: `def set_role(` or `def get_user(` says nothing about a sign-in check
-  const body = h.masked.replace(/^(\s*(?:async[ \t]+)?def[ \t]+)\w+/, "$1_handler");
+  // the handler's own name is not a call it makes: `def verify_webhook(` or `def get_current_user(` says nothing about a
+  // sign-in check. Every guard test reads the body with that name blanked to underscores (same length, offsets aligned).
+  const own = /(^|\n)([ \t]*(?:async[ \t]+)?def[ \t]+)(\w+)/.exec(h.masked);
+  const unname = (x: string) => (own ? x.slice(0, own.index + own[1].length + own[2].length) + "_".repeat(own[3].length) + x.slice(own.index + own[0].length) : x);
+  const body = unname(h.masked);
+  const gMasked = body + "\n" + h.wrapMasked;
+  const gScan = unname(h.code) + "\n" + h.wrapCode;
+  const neutral = neutralOptional(gMasked, h.method);
   let guard: AuthKind = "unknown";
-  if (SIG.test(maskedScan)) guard = "signature";
-  else if (ADMIN_NAMED.test(maskedScan) || inCheck(maskedScan, scan, (m, c) => ADMIN_ATTR.test(m) || ADMIN_ROLE.test(c)) || permissionMethod(maskedScan)) guard = "admin";
-  else if (APIKEY_NAMED.test(maskedScan) || apiKeyDep || inCheck(maskedScan, scan, (m, c) => /(["'])x-api-key\1/i.test(c) || /\b(x_)?api_?key\b/i.test(m))) guard = "api_key";
-  else if (SESSION_NAMED.test(neutral) || sessionDep || inCheck(maskedScan, scan, (m) => SESSION_ATTR.test(m))
-    || (h.method !== "GET" && /\bIsAuthenticatedOrReadOnly\b/.test(maskedScan))) guard = "session";
-  else if (ALLOW_ANY.test(h.wrapMasked) && !AUTHISH_BODY.test(body) && !ADMIN_ATTR.test(h.masked) && !sig.globalGuard && !weakBlocks) guard = "none";
-  else if (h.bodyKnown && !global && !depMaybe && !ADMIN_ATTR.test(h.masked) && !AUTHISH_WRAP.test(h.wrapMasked) && !weakBlocks
-    && !AUTHISH_WRAP.test(injected(h.masked)) && !AUTHISH_BODY.test(body)) guard = "none";
+  if (SIG.test(gMasked)) guard = "signature";
+  else if (ADMIN_NAMED.test(gMasked) || inCheck(gMasked, gScan, (m, c) => ADMIN_ATTR.test(m) || ADMIN_ROLE.test(c)) || permissionMethod(gMasked)) guard = "admin";
+  else if (APIKEY_NAMED.test(gMasked) || apiKeyDep || inCheck(gMasked, gScan, (m, c) => /(["'])x-api-key\1/i.test(c) || /\b(x_)?api_?key\b/i.test(m))) guard = "api_key";
+  else if (SESSION_NAMED.test(neutral) || sessionDep || inCheck(gMasked, gScan, (m) => SESSION_ATTR.test(m))
+    || (h.method !== "GET" && /\bIsAuthenticatedOrReadOnly\b/.test(gMasked))) guard = "session";
+  else if (ALLOW_ANY.test(h.wrapMasked) && !AUTHISH_BODY.test(body) && !ADMIN_ATTR.test(body) && !sig.globalGuard && !weakBlocks) guard = "none";
+  else if (h.bodyKnown && !global && !depMaybe && !ADMIN_ATTR.test(body) && !AUTHISH_WRAP.test(h.wrapMasked) && !weakBlocks
+    && !AUTHISH_WRAP.test(injected(body)) && !AUTHISH_BODY.test(body)) guard = "none";
 
   const t = new Set<Touch>();
   // the body's own calls, not the file's imports: a Python module usually imports stripe once for all its routes

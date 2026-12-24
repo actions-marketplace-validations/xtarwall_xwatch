@@ -27,7 +27,7 @@ export type ConsentAnswer = "allow" | "not_now" | "dismissed";
 export interface AppCheckDeps {
   env: { [k: string]: string | undefined };
   homedir?: () => string;
-  mapper?: AppMapper & { last?: { coverage: CoverageEntry[]; localChecks?: LocalCheck[]; anyMethod?: { file: string; line: number }[]; frameworkLabel?: string | null } | null };
+  mapper?: AppMapper & { last?: { coverage: CoverageEntry[]; localChecks?: LocalCheck[]; localSkipped?: { method: string; path: string; file: string; line: number; reason: string }[]; anyMethod?: { file: string; line: number }[]; frameworkLabel?: string | null } | null };
   /** Ask the HUMAN (MCP elicitation). Absent = cannot ask here; the report says how to allow. */
   ask?: (message: string) => Promise<ConsentAnswer>;
   fetch?: FetchLike;
@@ -43,7 +43,7 @@ export interface AppCheckDeps {
 }
 
 /** A route a local code check flagged (mapper `localChecks`): read from code on this machine, never sent. */
-export interface LocalCheck { kind: "sql_concat" | "cmd_injection" | "ssrf" | "path_traversal"; method: string; path: string; file: string; line: number; anyMethod?: boolean }
+export interface LocalCheck { kind: "sql_concat" | "cmd_injection" | "ssrf" | "path_traversal"; method: string; path: string; file: string; line: number; anyMethod?: boolean; weak?: boolean }
 
 /** origin (for exports only; the terminal report does not print it): "local" = a code check on this machine,
  *  "baseline" = the offline public checks, "brain" = suspected by the free Xtarwall brain. */
@@ -78,6 +78,8 @@ const REASONS: Record<string, string> = {
   framework_owned: "routes the framework serves itself (such as the Django admin site)",
   over_cap: "over the summary's route or size cap", file_too_large: "the file is too large to read", file_cap: "past the file-count cap",
   symlink: "a linked file (never followed)", unreadable: "the file could not be read",
+  local_too_large: "the local code checks (command injection, SSRF, path traversal, SQL) did not read this handler: it is over 256 KB",
+  local_unreadable: "the local code checks (command injection, SSRF, path traversal, SQL) could not read this handler's text",
 };
 
 const FRAMEWORK_NAMES: Record<string, string> = {
@@ -141,14 +143,15 @@ const LOCAL_TEXT: Record<LocalCheck["kind"], { cwe: string; title: string; fix: 
 };
 
 export const ANY_METHOD_NOTE = "This handler answers every method, including POST.";
+export const WEAK_NOTE = "A check was found in this handler but could not be tied to this call, so it may already be safe: please look.";
 
 /** Local code checks (public, well-known): they read code on this machine, so they run in both modes and are never sent. */
 export function localFindings(checks: readonly LocalCheck[]): ReportFinding[] {
   return checks.filter((c) => c.kind in LOCAL_TEXT).map((c) => {
     const t = LOCAL_TEXT[c.kind];
     return {
-      sev: "high" as const, cwe: t.cwe, xguardKind: true, origin: "local" as const, method: c.method, path: c.path, file: c.file, line: c.line,
-      title: c.anyMethod ? `${t.title} ${ANY_METHOD_NOTE}` : t.title, fix: [...t.fix],
+      sev: c.weak ? "medium" as const : "high" as const, cwe: t.cwe, xguardKind: true, origin: "local" as const, method: c.method, path: c.path, file: c.file, line: c.line,
+      title: [t.title, c.anyMethod ? ANY_METHOD_NOTE : "", c.weak ? WEAK_NOTE : ""].filter(Boolean).join(" "), fix: [...t.fix],
     };
   });
 }
@@ -216,6 +219,8 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
     if (c.reason === "over_route_cap" || c.reason === "over_size_cap") continue;
     add({ method: c.method ?? "", path: "", file: c.file, line: c.line, reason: REASONS[c.reason] ?? c.reason });
   }
+  // routes the local code checks could not read: summarised (path set, so the route count is not doubled), but listed
+  for (const k of mapper.last?.localSkipped ?? []) add({ method: k.method, path: k.path, file: k.file, line: k.line, reason: REASONS[`local_${k.reason}`] ?? k.reason });
   for (const t of built.notAssessed) {
     const m = t.method.toUpperCase();
     add({ method: m, path: t.path, file: t.file, line: t.line, reason: (METHODS as readonly string[]).includes(m) ? REASONS.over_cap! : REASONS.unsupported_method! });

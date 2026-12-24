@@ -48,6 +48,8 @@ export interface MapResult {
   rawDeps: string[];
   /** LOCAL ONLY: routes a local code check flagged (they read code, so they never enter the summary or the payload). */
   localChecks: LocalCheckHit[];
+  /** LOCAL ONLY: routes the local code checks did NOT read (body too large, or unreadable): listed under "Not assessed". */
+  localSkipped: LocalSkip[];
   /** LOCAL ONLY: routes whose handler answers every method (checked as POST routes); the report says so. */
   anyMethod: { file: string; line: number }[];
   /** LOCAL ONLY: the language pack's framework in plain words ("Flask", "Go net/http"), for the terminal report when
@@ -55,34 +57,36 @@ export interface MapResult {
   frameworkLabel: string | null;
 }
 
-export interface LocalCheckHit { kind: SinkKind; method: string; path: string; file: string; line: number; anyMethod?: boolean }
+/** weak = a guard was found in the handler but could not be tied to the call: lower confidence, still reported. */
+export interface LocalCheckHit { kind: SinkKind; method: string; path: string; file: string; line: number; anyMethod?: boolean; weak?: boolean }
+export interface LocalSkip { method: string; path: string; file: string; line: number; reason: "too_large" | "unreadable" }
 
-/** The language pack's framework, read from its manifests and imports (local only, never sent). */
-function packFramework(files: RepoFile[], pack: "python" | "jvm" | "go" | "php" | "rust" | "dotnet" | "ruby"): string {
-  const text = (re: RegExp, n = 400) => files.filter((f) => re.test(f.path)).slice(0, n).map((f) => f.text.slice(0, 64 * 1024)).join("\n");
+/** The language pack's framework, read from its manifests and imports (local only, never sent). Each file is tested on
+ *  its own (first 64 KB, at most 400 files) with `[ \t]*` line starts, so a huge blank-line file stays linear. */
+export function packFramework(files: RepoFile[], pack: "python" | "jvm" | "go" | "php" | "rust" | "dotnet" | "ruby"): string {
+  const any = (pathRe: RegExp, re: RegExp) => files.filter((f) => pathRe.test(f.path)).slice(0, 400).some((f) => re.test(f.text.slice(0, 64 * 1024)));
   switch (pack) {
     case "python": {
-      const t = text(/(\.py|requirements[^/]*\.txt|pyproject\.toml|Pipfile|setup\.cfg)$/);
-      if (/^\s*(?:from|import)\s+fastapi\b/m.test(t)) return "FastAPI";
-      if (/^\s*(?:from|import)\s+django\b/m.test(t)) return "Django";
-      if (/^\s*(?:from|import)\s+flask\b/m.test(t)) return "Flask";
-      if (/^\s*(?:from|import)\s+starlette\b/m.test(t)) return "Starlette";
+      const PY = /(\.py|requirements[^/]*\.txt|pyproject\.toml|Pipfile|setup\.cfg)$/;
+      for (const [name, mod] of [["FastAPI", "fastapi"], ["Django", "django"], ["Flask", "flask"], ["Starlette", "starlette"]] as const) {
+        if (any(PY, new RegExp(`^[ \\t]*(?:from|import)[ \\t]+${mod}\\b`, "m"))) return name;
+      }
       return "Python";
     }
     case "go": {
-      const t = text(/(^|\/)go\.mod$/);
-      if (/github\.com\/gin-gonic\/gin\b/.test(t)) return "Gin";
-      if (/github\.com\/go-chi\/chi\b/.test(t)) return "chi";
-      if (/github\.com\/labstack\/echo\b/.test(t)) return "Echo";
-      if (/github\.com\/gofiber\/fiber\b/.test(t)) return "Fiber";
-      if (/github\.com\/gorilla\/mux\b/.test(t)) return "gorilla/mux";
+      const GOMOD = /(^|\/)go\.mod$/;
+      if (any(GOMOD, /github\.com\/gin-gonic\/gin\b/)) return "Gin";
+      if (any(GOMOD, /github\.com\/go-chi\/chi\b/)) return "chi";
+      if (any(GOMOD, /github\.com\/labstack\/echo\b/)) return "Echo";
+      if (any(GOMOD, /github\.com\/gofiber\/fiber\b/)) return "Fiber";
+      if (any(GOMOD, /github\.com\/gorilla\/mux\b/)) return "gorilla/mux";
       return "Go net/http";
     }
-    case "jvm": { const t = text(/(pom\.xml|\.gradle(\.kts)?|libs\.versions\.toml)$/); return /springframework|spring-boot/.test(t) ? "Spring" : /ktor/.test(t) ? "Ktor" : "JVM"; }
-    case "php": { const t = text(/(^|\/)composer\.json$/); return /laravel\/framework/.test(t) ? "Laravel" : /symfony\//.test(t) ? "Symfony" : /slim\/slim/.test(t) ? "Slim" : "PHP"; }
-    case "rust": { const t = text(/(^|\/)Cargo\.toml$/); return /^\s*axum\b/m.test(t) ? "Axum" : /^\s*actix-web\b/m.test(t) ? "Actix Web" : /^\s*rocket\b/m.test(t) ? "Rocket" : "Rust"; }
+    case "jvm": { const M = /(pom\.xml|\.gradle(\.kts)?|libs\.versions\.toml)$/; return any(M, /springframework|spring-boot/) ? "Spring" : any(M, /ktor/) ? "Ktor" : "JVM"; }
+    case "php": { const M = /(^|\/)composer\.json$/; return any(M, /laravel\/framework/) ? "Laravel" : any(M, /symfony\//) ? "Symfony" : any(M, /slim\/slim/) ? "Slim" : "PHP"; }
+    case "rust": { const M = /(^|\/)Cargo\.toml$/; return any(M, /^[ \t]*axum\b/m) ? "Axum" : any(M, /^[ \t]*actix-web\b/m) ? "Actix Web" : any(M, /^[ \t]*rocket\b/m) ? "Rocket" : "Rust"; }
     case "dotnet": return "ASP.NET Core";
-    case "ruby": { const t = text(/(^|\/)Gemfile(\.lock)?$/); return /\brails\b/.test(t) ? "Rails" : /\bsinatra\b/.test(t) ? "Sinatra" : /\bhanami\b/.test(t) ? "Hanami" : "Ruby"; }
+    case "ruby": { const M = /(^|\/)Gemfile(\.lock)?$/; return any(M, /\brails\b/) ? "Rails" : any(M, /\bsinatra\b/) ? "Sinatra" : any(M, /\bhanami\b/) ? "Hanami" : "Ruby"; }
   }
 }
 
@@ -213,6 +217,18 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     out = build(kept);
   }
 
+  // local code checks (they read code, so they never enter the summary): a handler they could not read is listed
+  const local = { checks: [] as LocalCheckHit[], skipped: [] as LocalSkip[] };
+  for (const x of rows) {
+    if (!x.r.bodyKnown) continue;
+    const at = { method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line };
+    const s = handlerSinks(x.r.code, x.r.masked, x.r.lang ?? "js");
+    if (s.skipped) local.skipped.push({ ...at, reason: s.skipped });
+    const kinds = new Map<SinkKind, boolean>(s.hits.map((h) => [h.kind, h.weak === true]));
+    if (!x.r.lang && buildsSqlFromInput(x.r.code, x.r.masked)) kinds.set("sql_concat", false);
+    for (const [kind, weak] of kinds) local.checks.push({ kind, ...at, ...(x.r.anyMethod ? { anyMethod: true } : {}), ...(weak ? { weak: true } : {}) });
+  }
+
   uncovered.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) || a.line - b.line || a.reason.localeCompare(b.reason));
   const candidates = found.length + uncovered.filter((u) => u.reason !== "over_route_cap" && u.reason !== "over_size_cap").length;
   if (out.summary.routes.length + uncovered.length !== candidates) {
@@ -225,11 +241,8 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     stats: { candidates, summarised: out.summary.routes.length, notUnderstood: uncovered.length, filesRead: allFiles.length, filesSkipped: skipped.length },
     allRoutes: rows.map((x) => ({ method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line, facts: { h: "", method: x.r.method, shape: x.shape, ...x.facts } })),
     rawDeps: [...new Set([...pkg.deps.keys(), ...py.depTags, ...jvm.depTags, ...go.depTags, ...php.depTags, ...rs.depTags, ...net.depTags, ...(rb.detected ? rb.depTags : [])])].sort(),
-    localChecks: rows.filter((x) => x.r.bodyKnown).flatMap((x) => {
-      const kinds = new Set<SinkKind>(handlerSinks(x.r.code, x.r.masked, x.r.lang ?? "js"));
-      if (!x.r.lang && buildsSqlFromInput(x.r.code, x.r.masked)) kinds.add("sql_concat");
-      return [...kinds].map((kind) => ({ kind, method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line, ...(x.r.anyMethod ? { anyMethod: true } : {}) }));
-    }),
+    localChecks: local.checks,
+    localSkipped: local.skipped,
     anyMethod: rows.filter((x) => x.r.anyMethod).map((x) => ({ file: x.r.file, line: x.r.line })),
     frameworkLabel: jsApp.framework === "unknown" && packName ? packFramework(allFiles, packName) : null,
   };
