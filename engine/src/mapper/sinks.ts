@@ -218,8 +218,12 @@ const esc = (s: string) => s.replace(/[$]/g, "\\$");
 const TOKEN = /(?<![\w$.])[A-Za-z_$][\w$]*/g;
 const INTERP = /(?:\$\{|#\{|\{)\s*([A-Za-z_$][\w$]*)/g;
 const PHP_VAR = /\$[A-Za-z_]\w*/g;
-/** PHP `"${h}"` is the variable `$h` (the name is kept without its `$`). */
-const PHP_BRACE_VAR = /\$\{\s*([A-Za-z_]\w*)\s*\}/g;
+/** PHP `"${h}"` is the variable `$h` (the name is kept without its `$`); `"${h['x']}"` is an element of `$h` (0.2.8
+ *  item 10). */
+const PHP_BRACE_VAR = /\$\{\s*([A-Za-z_]\w*)\s*(?=[\[}])/g;
+/** 0.2.8 item 10: a request superglobal read inside interpolated text (`"$_GET[h]"`, `"{$_GET['h']}"`,
+ *  `"${_GET['h']}"`, a backtick body): the masked text blanks a literal's body, so the raw text is read for it. */
+const PHP_STR_SOURCE = /\$_(?:GET|POST|REQUEST|COOKIE)\b|\$\{\s*_(?:GET|POST|REQUEST|COOKIE)\s*[\[}]/;
 const KT_TEMPLATE = /\$([A-Za-z_]\w*)/g;
 
 /** The tainted names an expression uses: one pass over its identifiers (masked: outside strings) and its
@@ -240,7 +244,20 @@ function usedTaint(code: string, masked: string, taint: ReadonlySet<string>, lan
 
 /** Does this expression carry request input? (a request read, or a tainted name). */
 function carries(code: string, masked: string, taint: ReadonlySet<string>, R: Rules, lang: SinkLang): boolean {
-  return R.source.test(masked) || usedTaint(code, masked, taint, lang).length > 0;
+  return R.source.test(masked) || (lang === "php" && PHP_STR_SOURCE.test(code)) || usedTaint(code, masked, taint, lang).length > 0;
+}
+
+/** 0.2.8 item 11: a compound write (`$c .= $h`, `c += h`, `$c ??= $h`, `c |= h`) carries its right-hand side into the
+ *  name it writes. Only for taint (the name keeps what it held, so these are never "set" events: argv reading, file-name
+ *  cleaning and the SQL walk keep their own lists). Numeric-only operators (`-=`, `*=`, `/=`, `%=`, `<<=`) are left out. */
+const COMPOUND = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\.|\+|\?\?|\|\||&&|\||&|\^)=(?![=>])[ \t]*([^;\n]+)/g;
+function compoundWrites(code: string, masked: string): { lhs: string; code: string; masked: string }[] {
+  const out: { lhs: string; code: string; masked: string }[] = [];
+  for (const m of masked.matchAll(COMPOUND)) {
+    const at = m.index! + m[0].length - m[2].length;
+    out.push({ lhs: m[1], code: code.slice(at, at + m[2].length), masked: m[2] });
+  }
+  return out;
 }
 
 /** One assignment `lhs = rhs` of the handler, read once (offsets into the handler text). */
@@ -278,8 +295,10 @@ function assignsOf(code: string, masked: string, lang: SinkLang, table: Int32Arr
 function taintedNames(code: string, masked: string, assigns: Assign[], R: Rules, lang: SinkLang, seed?: readonly string[]): Set<string> {
   // a helper body (XW8) starts from the parameters its caller fed request input to, never from its own signature
   const taint = new Set<string>(seed ?? (R.paramsAreInput ? inputParams(code, masked, lang) : []));
+  const writes = compoundWrites(code, masked);
   for (let pass = 0; pass < 3; pass++) {
     const before = taint.size;
+    for (const w of writes) if (!taint.has(w.lhs) && (IDENT.test(w.lhs) || (lang === "php" && /^\$\w+$/.test(w.lhs))) && carries(w.code, w.masked, taint, R, lang)) taint.add(w.lhs);
     for (const a of assigns) {
       if (!a.lhs || !carries(a.rhsCode, a.rhsMasked, taint, R, lang)) continue;
       const names = a.lhs.startsWith("{") || a.lhs.startsWith("[")
@@ -742,7 +761,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
       s = e < 0 ? -1 : masked.indexOf("`", e + 1);
     }
   }
-  if (!R.source.test(masked) && taint.size === 0 && !tplHits.length && !tplUnread && !phpTicks.some((t) => R.source.test(t.code))) return { res: { hits: [] }, ctx };
+  if (!R.source.test(masked) && taint.size === 0 && !tplHits.length && !tplUnread && !(lang === "php" && PHP_STR_SOURCE.test(code)) && !phpTicks.some((t) => R.source.test(t.code))) return { res: { hits: [] }, ctx };
   const out = new Map<SinkKind, SinkHit>();
   const has = (a: { code: string; masked: string } | undefined) => !!a && ctx.carries(a);
   // a sink call whose argument list never closes cannot be judged: the route is listed as not fully checked
@@ -1223,27 +1242,34 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
     for (; k < lim; k++) {
       const c = code[k];
       // a quoted string inside the interpolation is jumped (PHP: across line breaks, as preparePhp reads it: XW14 fix 2)
-      if (c === '"' || c === "'") { let e = k + 1; while (e < lim && code[e] !== c && (lang === "php" || code[e] !== "\n")) e += code[e] === "\\" ? 2 : 1; k = e; continue; }
+      // (0.2.8 item 10 / XW14 fix 5: a PHP backtick string too)
+      if (c === '"' || c === "'" || (c === "`" && lang === "php")) { let e = k + 1; while (e < lim && code[e] !== c && (lang === "php" || code[e] !== "\n")) e += code[e] === "\\" ? 2 : 1; k = e; continue; }
       if (c === "{") depth++;
       else if (c === "}" && --depth === 0) break;
     }
-    if (k >= lim) {
-      // never decided from the truncated slice (XW14 fix 2): the unsure text runs on to the end of the literal (its body
-      // is blanked in the masked text), so input written past the read window still lists the route
-      let e = lim;
+    // the unsure text from the opener on to the end of the enclosing literal (its body is blanked in the masked text)
+    const toLiteralEnd = (from: number) => {
+      let e = from;
       while (e < code.length && (masked[e] === "x" || masked[e] === "\n")) e++;
-      out.push({ code: code.slice(i, e), masked: code.slice(i, e), unsure: true }); after = e; continue;
-    }
+      out.push({ code: code.slice(i, e), masked: code.slice(i, e), unsure: true }); after = e;
+    };
+    // never decided from the truncated slice (XW14 fix 2): input written past the read window still lists the route
+    if (k >= lim) { toLiteralEnd(lim); continue; }
     after = k + 1;
     const inner = code.slice(from, k);
     // PHP: lexed before the filters (XW14 fix 3): a comment or `?>` the lexer blanked (inline HTML) would hide text, so
-    // the interpolation is not read further and is listed when it carries input (`$this->f /* c */ ($h)`)
+    // the interpolation is not read further and is listed when it carries input (`$this->f /* c */ ($h)`). The walker
+    // may have closed early on a `}` inside such a comment (`{$this->f(/* } */ $h)}`), so the unsure text runs on to the
+    // end of the literal (0.2.8 item 10 / XW14 fix 5: fail closed)
     const lexed = lang === "php" ? preparePhpExpr(inner) : undefined;
-    if (lexed && lexed.code !== inner) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
+    if (lexed && lexed.code !== inner) { toLiteralEnd(k); continue; }
     if (PLAIN_TPL.test(inner) || !CALLISH.test(inner)) continue;
     if (kind === "unknown") { out.push({ code: inner, masked: inner, unsure: true }); continue; }
     const p = lexed ?? (PACK_LEX[lang] ?? prepare)(inner);
-    if (p.code.length !== inner.length || !balanced(p.masked)) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
+    if (p.code.length !== inner.length || !balanced(p.masked)) {
+      if (lang === "php") toLiteralEnd(k); else out.push({ code: inner, masked: inner, unsure: true });
+      continue;
+    }
     out.push({ code: p.code, masked: p.masked });
   }
   return out;

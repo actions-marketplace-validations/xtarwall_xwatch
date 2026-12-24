@@ -30,15 +30,37 @@ export function stripBlocks(text: string, open: string, close: string): string {
 
 const tag = (s: string) => /<(\w+)>\s*([^<\s]{1,200})\s*<\/\1>/g;
 
+const POM_OPEN = /<(dependency|parent|plugin)>/g;
+const POM_BODY_MAX = 4000;
+
+/** Every `<dependency|parent|plugin>body</same>` block with a body of at most 4,000 characters, as [name, body], in
+ *  one linear pass (0.2.8 item 12). Same result as `/<(dependency|parent|plugin)>([\s\S]{0,4000}?)<\/\1>/g`, which
+ *  tried up to 4,000 characters at every opener (a 512 KB `<dependency>` flood took 200 ms locally, up to 1 s on CI).
+ *  Each name's next close is found with indexOf and kept until the scan passes it ("none left" is kept too), so the
+ *  text is searched about once per name. */
+export function pomBlocks(xml: string): [string, string][] {
+  const out: [string, string][] = [];
+  const next = new Map<string, number>();
+  const re = new RegExp(POM_OPEN.source, "g");
+  for (let m = re.exec(xml); m; m = re.exec(xml)) {
+    const name = m[1], s = m.index + m[0].length, close = `</${name}>`;
+    let c = next.get(name);
+    if (c === undefined || (c >= 0 && c < s)) { c = xml.indexOf(close, s); next.set(name, c); }
+    if (c >= 0 && c - s <= POM_BODY_MAX) { out.push([name, xml.slice(s, c)]); re.lastIndex = c + close.length; }
+    else re.lastIndex = m.index + 1;
+  }
+  return out;
+}
+
 export function readJvmManifests(files: RepoFile[]): Set<string> {
   const out = new Set<string>();
   for (const f of files) {
     if (POM.test(f.path)) {
       const xml = stripBlocks(f.text, "<!--", "-->");
-      for (const block of xml.matchAll(/<(dependency|parent|plugin)>([\s\S]{0,4000}?)<\/\1>/g)) {
+      for (const [kind, body] of pomBlocks(xml)) {
         let g = "", a = "";
-        for (const t of block[2].matchAll(tag(""))) { if (t[1] === "groupId") g = t[2]; else if (t[1] === "artifactId") a = t[2]; }
-        if (a && !g && block[1] === "plugin") g = "org.apache.maven.plugins";
+        for (const t of body.matchAll(tag(""))) { if (t[1] === "groupId") g = t[2]; else if (t[1] === "artifactId") a = t[2]; }
+        if (a && !g && kind === "plugin") g = "org.apache.maven.plugins";
         const c = `${g}:${a}`;
         if (COORD.test(c)) out.add(c.toLowerCase());
       }
