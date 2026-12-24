@@ -81,3 +81,9 @@ test("3: puts / render / a local named like a helper are never followed unless d
   NONE(rping + `def show\n  puts "x"\n  puts params[:h]\n  render json: params[:h]\nend\n`, "def show", "ruby");
   NONE(rping + `def show\n  run_ping "8.8.8.8"\n  x = params[:h]\n  y = x == "a" ? 1 : 2\nend\n`, "def show", "ruby");
 });
+test("2: a helper call inside a C# interpolated string is followed; a plain string is not", () => {
+  const svc = `public class Svc\n{\n    public static string RunPing(string host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return "";\n    }\n}\n\n`;
+  const ctl = (ret: string) => `public class C\n{\n    [HttpGet("/x")]\n    public IActionResult Handler([FromQuery] string h)\n    {\n        return Ok(${ret});\n    }\n}\n`;
+  CMD(svc + ctl(`$"out: {RunPing(h)}"`), '[HttpGet("/x")]', "dotnet");
+  NONE(svc + ctl(`"out: {RunPing(h)}"`), '[HttpGet("/x")]', "dotnet");
+});
