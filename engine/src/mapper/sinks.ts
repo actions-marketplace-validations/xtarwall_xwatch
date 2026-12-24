@@ -1318,9 +1318,33 @@ function balanced(m: string): boolean {
   }
   return st.length === 0;
 }
+/** 0.2.9 item 9 (XW24): C# holes come from the C# lexer, never a character walk. prepareCs records each interpolated
+ *  literal's hole spans (regular, verbatim, raw and multi-dollar raw, CRLF-safe; the expression only, a format clause
+ *  is text). A hole is lexed BEFORE the plain-name and call-shape filters (its comments blanked, so `F /* c *\/ (h)`
+ *  is still a call). A literal the lexer is unsure of, or one whose masked text here does not match the lexer's (a
+ *  text that does not start at code), is read whole as unsure text: listed when it carries input or names a same-file
+ *  helper, never silent. Linear: one lexer pass over the text, plus one over each hole. */
+function csTemplates(code: string, masked: string): Tpl[] {
+  const out: Tpl[] = [];
+  const src = prepareCs(code);
+  const whole = (a: number, b: number) => { const t = code.slice(a, b); out.push({ code: t, masked: t, unsure: true }); };
+  for (const t of src.tpls) {
+    if (t.unsure || masked.slice(t.start, t.end) !== src.masked.slice(t.start, t.end)) { whole(t.start, t.end); continue; }
+    for (const [a, b] of t.holes) {
+      const inner = code.slice(a, b);
+      const p = prepareCs(inner);
+      if (p.code.length !== inner.length || p.broken.length) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
+      if (PLAIN_TPL.test(p.code) || !CALLISH.test(p.code)) continue;
+      if (!balanced(p.masked)) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
+      out.push({ code: p.code, masked: p.masked });
+    }
+  }
+  return out;
+}
 function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
   const re = TPL_OPEN[lang], out: Tpl[] = [];
   if (!re || code.length !== masked.length) return out;
+  if (lang === "dotnet") return csTemplates(code, masked);
   let after = 0, known = -1, knownQ = -1, litEnd = -1;
   for (const m of code.matchAll(re)) {
     const i = m.index!;
@@ -1368,11 +1392,15 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
     // 0.2.8 item 14: emitted once per literal (a later unsure opener in it lies inside the text already emitted, so
     // the walk and the text stay linear), and reading goes on after this interpolation's close, so a later
     // interpolation in the same literal (`"{$this->f(/* c */ 'x')} {$this->q()}"`) is still read
+    // 0.2.9 item 10b (XW24): an opener inside text already emitted emits only what lies past that text (a second
+    // unclosed interpolation that starts before the emitted end, which a CRLF line break may cut short, and runs on
+    // past it is emitted too), and reading resumes no later than the emitted end: text is never skipped unread
     const toLiteralEnd = (from: number) => {
-      if (i < litEnd) return;
-      let e = Math.max(from, i);
+      const s = Math.max(i, litEnd);
+      let e = Math.max(from, s);
       while (e < code.length && (masked[e] === "x" || masked[e] === "\n")) e++;
-      out.push({ code: code.slice(i, e), masked: code.slice(i, e), unsure: true }); litEnd = e;
+      if (e > s) { out.push({ code: code.slice(s, e), masked: code.slice(s, e), unsure: true }); litEnd = e; }
+      after = Math.max(i + 1, Math.min(k + 1, litEnd));
     };
     after = k + 1;
     // never decided from the truncated slice (XW14 fix 2): input written past the read window still lists the route
@@ -1458,6 +1486,8 @@ function rubyArgsEnd(m: string, table: Int32Array, from: number, code?: string, 
 }
 
 const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer", "new"]);
+/** 0.2.9 item 10 (XW24): a C# name called after `X.` / `X?.` / `X<T>.` / `x[i].` / `f().` (never `this.`, which CALL reads) */
+const CALL_QUAL_CS = /(?<=[\w\])>]\??\.)(?<!\bthis\.)([A-Za-z_]\w*)[ \t]*\(/g;
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
 /** PHP: any white space (line breaks, a blanked comment) may stand between a name and its `(` (XW14 fix 3). */
 const CALL_PHP = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
@@ -1494,7 +1524,11 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
   const reads = (d: HelperDef, hCode: string, hMasked: string) => (d.reads ??= readsRequest(hCode, hMasked, R, lang));
   const namesHelper = (t: string) => { for (const m of t.matchAll(/[A-Za-z_$][\w$]*([!?])?/g)) if (ix.byName.has(m[0]) || (m[1] && ix.byName.has(m[0].slice(0, -1)))) return true; return false; };
   const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table) => {
-    for (const m of bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL)) {
+    // 0.2.9 item 10 (XW24): C# calls qualified by a type or a receiver (`Svc.Ping()`, `_svc?.RunPing(h)`,
+    // `global::Svc.RunPing(h)`) to a same-file name are followed like bare ones (CALL skips a name after a `.`); an
+    // unrelated `obj.Ping()` that shares the name is followed too (fail closed)
+    const callMatches = lang === "dotnet" ? [...bodyMasked.matchAll(CALL), ...bodyMasked.matchAll(CALL_QUAL_CS)] : bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL);
+    for (const m of callMatches) {
       if (work < 0) return;
       const defs = ix.byName.get(m[1]);
       if (!defs) continue;

@@ -22,7 +22,17 @@ export interface CsSource extends Source {
   /** offsets where something could not be read: a literal unterminated at the end of the file, an `#if` never closed,
    *  a blanked #elif / #else branch holding route-like code. Each becomes a file-level coverage entry, never silent. */
   broken: number[];
+  /** 0.2.9 item 9 (XW24): each outermost INTERPOLATED literal, with the spans of its own holes (the expression only:
+   *  up to an alignment `,` or a format `:` at the hole's top level, never the closing braces). `unsure` = something
+   *  C# would reject or this lexer cannot line up (a hole that never closes, an opening brace run of twice the dollars
+   *  or more, a short closing run in a `$$` hole, a regular string or a format clause that ends at a line break, a
+   *  raw string closed by too many quotes, the file ending inside it): the caller then reads the whole literal as
+   *  unsure text (listed when it carries input), never its holes. Holes of strings nested in a hole are part of that
+   *  hole's code (found when the hole is read as code of its own). */
+  tpls: CsTpl[];
 }
+
+export interface CsTpl { start: number; end: number; holes: [number, number][]; unsure: boolean }
 
 /** Does [a, b) overlap a conditional range? (a file has few, so a plain loop) */
 export function condIn(src: CsSource, a: number, b: number): boolean {
@@ -32,7 +42,10 @@ export function condIn(src: CsSource, a: number, b: number): boolean {
 }
 
 interface StrCtx { kind: "str"; verbatim: boolean; raw: number; dollars: number }
-interface HoleCtx { kind: "hole"; depth: number }
+/** depth = open braces, par = open ( / [, fmt = in the format clause (text up to the closing braces), at = first
+ *  character of the expression, exprEnd = where the expression stopped (alignment / format), outer = a hole of the
+ *  outermost literal (recorded). */
+interface HoleCtx { kind: "hole"; depth: number; par: number; fmt: boolean; at: number; exprEnd: number; outer: boolean; dollars: number; raw: boolean; regular: boolean }
 
 const MAX_IF_GROUPS = 256;
 
@@ -41,6 +54,7 @@ export function prepareCs(text: string): CsSource {
   const code = text.split("");
   const masked = text.split("");
   const literals: Literal[] = [];
+  const tpls: CsTpl[] = [];
   const cond: [number, number][] = [];
   const broken: number[] = [];
   const ifStack: number[] = [];
@@ -120,36 +134,90 @@ export function prepareCs(text: string): CsSource {
     const bodyStart = j;
     let hasExpr = false;
     let bodyEnd = n;
+    // 0.2.9 item 9 (XW24): the outermost literal's hole spans, and whether anything in it could not be lined up
+    let unsure = false;
+    const holes: [number, number][] = [];
+    const pushHole = (s: StrCtx, at: number) => {
+      stack.push({ kind: "hole", depth: 0, par: 0, fmt: false, at, exprEnd: -1, outer: stack.length === 1, dollars: s.dollars, raw: s.raw > 0, regular: !s.raw && !s.verbatim });
+      hasExpr = true;
+    };
+    /** the string on top ends at `at` (its closing quote, or the line break of an unterminated one) */
+    const endStr = (at: number) => { stack.pop(); if (!stack.length) bodyEnd = at; };
+    /** the hole on top closes with `len` braces at `at` */
+    const closeHole = (h: HoleCtx, at: number, len: number) => {
+      if (h.par > 0) unsure = true;
+      if (h.outer) holes.push([h.at, h.exprEnd >= 0 ? h.exprEnd : at]);
+      stack.pop(); j = at + len;
+    };
+    const runOf = (ch: string, k: number) => { let e = k; while (e < n && text[e] === ch) e++; return e - k; };
     while (j < n && stack.length) {
       const top = stack[stack.length - 1];
       const d = text[j];
       if (top.kind === "str") {
         if (top.raw) {
-          if (d === '"' && text.startsWith('"'.repeat(top.raw), j)) { stack.pop(); j += top.raw; if (!stack.length) bodyEnd = j - top.raw; continue; }
-          if (top.dollars && d === "{" && text.startsWith("{".repeat(top.dollars), j)) { stack.push({ kind: "hole", depth: 0 }); hasExpr = true; j += top.dollars; continue; }
+          if (d === '"') {
+            const q = runOf('"', j);
+            // more quotes than the opener's run cannot close it cleanly (C# rejects it): unsure
+            if (q >= top.raw) { if (q > top.raw) unsure = true; j += top.raw; endStr(j - top.raw); continue; }
+            j += q; continue;
+          }
+          // n dollars: a run of fewer than n braces is text; n..2n-1 braces = the extra ones are text, then the hole
+          // opens; 2n or more is rejected by C# (unsure)
+          if (top.dollars && d === "{") {
+            const r = runOf("{", j);
+            if (r < top.dollars) { j += r; continue; }
+            if (r >= 2 * top.dollars) unsure = true;
+            j += r; pushHole(top, j); continue;
+          }
           j++; continue;
         }
         if (top.verbatim) {
-          if (d === '"') { if (text[j + 1] === '"') { j += 2; continue; } stack.pop(); if (!stack.length) bodyEnd = j; j++; continue; }
+          if (d === '"') { if (text[j + 1] === '"') { j += 2; continue; } j++; endStr(j - 1); continue; }
         } else {
-          if (d === "\\") { j += 2; continue; }
-          if (d === '"') { stack.pop(); if (!stack.length) bodyEnd = j; j++; continue; }
-          if (d === "\n") { stack.pop(); if (!stack.length) bodyEnd = j; continue; } // unterminated: ends at the line
+          if (d === "\\") { if (text[j + 1] === "\n") { unsure = true; j++; endStr(j); continue; } j += 2; continue; }
+          if (d === '"') { j++; endStr(j - 1); continue; }
+          if (d === "\n") { unsure = true; endStr(j); continue; } // unterminated: ends at the line (C# rejects it)
         }
-        if (top.dollars && d === "{") { if (text[j + 1] === "{") { j += 2; continue; } stack.push({ kind: "hole", depth: 0 }); hasExpr = true; j++; continue; }
+        if (top.dollars && d === "{") { if (text[j + 1] === "{") { j += 2; continue; } j++; pushHole(top, j); continue; }
         j++; continue;
       }
-      // inside an interpolation hole: code, with comments, brackets and nested strings / chars
+      // inside an interpolation hole. The format clause (after a top-level `:`) is text up to the closing braces: a
+      // `//` in `{d:yyyy//MM}` is not a comment
+      if (top.fmt) {
+        if (d === "}") {
+          const r = top.raw ? runOf("}", j) : 1;
+          if (r < top.dollars) unsure = true;
+          closeHole(top, j, Math.max(1, Math.min(r, top.dollars)));
+          continue;
+        }
+        // a line break in a regular string's format clause, or a quote in a non-raw one, ends the string (rejected)
+        if ((d === "\n" && top.regular) || (d === '"' && !top.raw)) { unsure = true; stack.pop(); if (d === '"') j++; endStr(d === '"' ? j - 1 : j); continue; }
+        j++; continue;
+      }
+      // the expression: code, with comments, brackets and nested strings / chars
       if (d === "/" && text[j + 1] === "/") { while (j < n && text[j] !== "\n") j++; continue; }
       if (d === "/" && text[j + 1] === "*") { const e = text.indexOf("*/", j + 2); j = e < 0 ? n : e + 2; continue; }
+      if (d === "(" || d === "[") { top.par++; j++; continue; }
+      if (d === ")" || d === "]") { if (top.par > 0) top.par--; else unsure = true; j++; continue; }
       if (d === "{") { top.depth++; j++; continue; }
-      if (d === "}") { if (top.depth === 0) stack.pop(); else top.depth--; j++; continue; }
+      if (d === "}") {
+        if (top.depth > 0) { top.depth--; j++; continue; }
+        // n dollars close with n braces; a shorter run cannot close a `$$` hole (rejected: unsure)
+        const r = top.raw ? runOf("}", j) : 1;
+        if (r < top.dollars) unsure = true;
+        closeHole(top, j, Math.max(1, Math.min(r, top.dollars)));
+        continue;
+      }
+      // a top-level `:` starts the format clause (C# needs a conditional in a hole in brackets; `::` is an alias
+      // qualifier). An alignment `,` stays in the expression (`h,10` reads as code just the same; `F<A, B>(h)` is a call)
+      if (d === ":" && top.depth === 0 && top.par === 0 && text[j + 1] !== ":" && text[j - 1] !== ":") { top.exprEnd = j; top.fmt = true; j++; continue; }
       if (d === "'") { j = charEnd(j); continue; }
       if (d === '"') { const p = prefixStart(j); const o = opener(p, j); stack.push(o.ctx); j = p + o.len; continue; }
       j++;
     }
     const end = Math.min(j, n);
-    if (stack.length) { bodyEnd = end; if (end >= n) broken.push(start); }
+    if (stack.length) { bodyEnd = end; unsure = true; if (end >= n) broken.push(start); }
+    if (first.ctx.dollars) tpls.push({ start, end, holes, unsure });
     blank(bodyStart, bodyEnd, false);
     let value = text.slice(bodyStart, bodyEnd);
     if (first.ctx.verbatim) value = value.replace(/""/g, '"');
@@ -160,7 +228,7 @@ export function prepareCs(text: string): CsSource {
   for (const s of ifStack) { cond.push([s, n]); broken.push(s); }
   // past MAX_IF_GROUPS the whole file is conditional (one range, one entry): condIn stays bounded per call
   if (ifs > MAX_IF_GROUPS || cond.length > MAX_IF_GROUPS) { const first = broken.length ? broken[0] : 0; cond.length = 0; cond.push([0, n]); broken.length = 0; broken.push(first); }
-  return { code: code.join(""), masked: masked.join(""), literals, lineStarts, cond, broken };
+  return { code: code.join(""), masked: masked.join(""), literals, lineStarts, cond, broken, tpls };
 }
 
 /** Matching brackets of masked text in one pass: pair[k] = index of the partner of the bracket at k, or -1. Linear,

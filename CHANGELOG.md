@@ -18,7 +18,16 @@
   next free positional slot (`run_ping(host: h)` to `def run_ping(host, opts = {})` fills `host` and is read, where it
   was only listed); a layout where Ruby fills slots out of order (a required parameter after an optional one or a
   splat), a splat at the call, or more arguments than slots still lists the route.
-- Mapper (C#): multi-dollar raw strings (`$$"""..{{RunPing(h)}}.."""`) stay listed (reading them moves to 0.2.9).
+- Mapper (C#): interpolation holes now come from the C# lexer instead of a character walk. Regular `$""`, verbatim
+  `$@""`, raw `$""".."""` and multi-dollar raw `$$"""..{{RunPing(h)}}.."""` strings are read (CRLF too); comments inside a
+  hole are blanked before it is read, so `{ /* }} */ RunPing(h) }` and `{RunPing /* c */ (h)}` are hits; a format clause
+  (`{d:yyyy//MM}`) is text, never a comment. A literal the lexer cannot line up (a hole that never closes, a brace run
+  C# rejects, a string ending at a line break) is listed when it carries input or names a same-file helper.
+- Mapper (C#): a call qualified by a type or receiver (`Svc.Ping()`, `_svc?.RunPing(h)`, `global::Svc.RunPing(h)`) to a
+  helper defined in the same file is now followed like a bare call, in templates and in plain code. Before, it was
+  never followed, so an argument-less helper that reads the request itself, or a tainted argument to one, was silent.
+- Mapper: after an interpolation that cannot be read, reading never skips text that was not listed (a second long
+  interpolation in a CRLF Kotlin raw string is listed, not silent).
 - Mapper (Ruby): a call without brackets after another word is now read (`if run_ping h`, `unless run_ping h`,
   `puts run_ping h`, `x = 1 if run_ping h`); it was silent.
 - Mapper (Ruby): a bracket-less call's arguments that end a line in `/` or `?` are told apart by the literal, not the
