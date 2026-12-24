@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Three more silent misses closed (JVM, Ruby, JavaScript):** a Ruby keyword argument at a helper call
+  (`run_ping("x", target: params[:h])`) goes to its named keyword parameter or to `**opts` (before, it was handed to
+  `*rest` and the command in the helper was missed); a Java arrow switch arm (`case "one" -> sql = sql + id;`) and a
+  Kotlin `when` arm count as statements, so SQL joined there is found; a call in a parameter's default expression
+  (`class S(val h: String, val o: String = ping(h))`, JavaScript `function svc(h, o = ping(h))`, Ruby `o = ping(h)` and
+  `target: ping(h)`) is
+  followed with the input it is handed, while annotations in the parameter list (`@JsonProperty("id")`) are never read
+  as calls.
 - **Nine more stacks have their own stranger test app:** chi, Echo and Fiber (Go), Django, Symfony, Ktor, actix-web,
   Rails and ASP.NET Core controllers, each with the same four holes and a safe twin. All four holes are found on every
   one, and each safe twin gives 0 high findings (its allow-listed fetch is shown as Possible). Fixes they drove: a Rails

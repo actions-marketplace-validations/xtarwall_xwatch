@@ -553,6 +553,11 @@ const MULTI_LINES = 30, MULTI_CHARS = 4000;
  *  a brace-less control header's `)` (`if (x) sql = ..`), `else`, `do`, and a `case ..:` / `default:` label (XW10 item
  *  10); a bare `:` never counts (a Kotlin `val q: String = ..` is a declaration, not a set of `String`). */
 const BARE_SET = /(?:^|[;{})]|\b(?:else|do)\b|\bcase\b[^:;\n]{0,200}:|\bdefault[ \t]*:)[ \t]*([A-Za-z_]\w*)[ \t]*=(?![=>])/gm;
+/** JVM only (XW11 item 2): a Java arrow switch arm (`case "one" -> sql = sql + id;`, `default -> ..`) and a Kotlin `when`
+ *  arm (`"one" -> sql = ..`) start a statement after `->`; so does a lambda body (`{ i -> sql = sql + ", ?" }`), which
+ *  assigns just the same. Only for a name the handler declares (never a function type's result type). Never `->` on
+ *  .NET (pointer member access) or Rust (a return type). */
+const ARROW_SET = /->[ \t]*([A-Za-z_]\w*)[ \t]*=(?![=>])/g;
 
 /** What the multi-statement reading found, read by the query-call loop. `charge` spends the shared reading budget (each
  *  query call's text, before it is read: nested calls stay linear). partial = past the budget; unsure = a query call's
@@ -625,6 +630,12 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
     if (names.length === 1) add(a.index, names[0], "set", a.rhsAt);
   }
   if (lang === "jvm" || lang === "dotnet" || lang === "rust") for (const m of masked.matchAll(BARE_SET)) add(m.index!, m[1], "set", m.index! + m[0].length);
+  if (lang === "jvm") {
+    // only a name declared in this handler: an arm reassigns a local, a Kotlin function type
+    // (`val f: (String) -> String = ..`) never does (else `String` would read as input everywhere)
+    const declared = new Set(ctx.assigns.flatMap((a) => a.lhs.split(",").map((t) => t.trim())));
+    for (const m of masked.matchAll(ARROW_SET)) if (declared.has(m[1])) add(m.index!, m[1], "set", m.index! + m[0].length);
+  }
   for (const m of masked.matchAll(AUG)) add(m.index!, m[1], "feed", m.index! + m[0].length);
   // from the call's "(" (chained appends ride along), past the receiver
   for (const m of masked.matchAll(BUILD)) add(m.index!, m[1] ?? m[2], "feed", m.index! + m[0].length - (m[2] ? 0 : 1));
@@ -837,7 +848,7 @@ export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
  *  itself (cached per definition). decl: certainly no body (a `;` after the signature, `abstract`, an interface member,
  *  a type declared with no body). type: a class / record / struct header (`data class UserDto(..)`, `record R(..)`). */
 interface Params { names: string[][]; partial: boolean[]; rest: number; kwrest: number; variadic: boolean }
-interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean }
+interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean; defaults?: { code: string; masked: string } | null }
 interface HelperIndex { byName: Map<string, HelperDef[]>; table: Int32Array }
 const NOT_NAME = new Set(["if", "for", "while", "switch", "catch", "synchronized", "using", "foreach", "lock", "fixed", "return", "new", "else", "throw", "case", "await", "yield", "when", "elif", "sizeof", "typeof", "function", "fn", "func", "def", "match", "loop", "unsafe", "do", "try", "in", "is", "as", "not", "and", "or"]);
 const DEFS: Record<SinkLang, RegExp> = {
@@ -937,7 +948,7 @@ function paramsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLan
       names.push(r.names); partial.push(!r.ok);
       continue;
     }
-    let t = raw.replace(/@[\w.]+(?:\s*\([^()]*\))?/g, " ").replace(/\[[^\]]*\]/g, " ").split("=")[0].trim();
+    let t = raw.replace(/@[\w.:]+(?:\s*\([^()]*\))?/g, " ").replace(/\[[^\]]*\]/g, " ").split("=")[0].trim();
     // modifiers, and Kotlin / C# primary-constructor properties (`private val host: String`)
     t = t.replace(/^(?:(?:final|ref|out|in|params|mut|vararg|readonly|this|val|var|private|public|protected|internal|override|open)\s+)+/, "").replace(/^[*&]+\s*/, "").replace(/^\.\.\./, "");
     let n: string | undefined;
@@ -1041,6 +1052,31 @@ function headerCalls(file: HelperFile, ix: HelperIndex, d: HelperDef, body: { br
   return d.headerCall;
 }
 
+/** XW11 item 3: the default expressions of a definition's parameters that call something (`val o: String = ping(h)`,
+ *  JavaScript `o = ping(h)`, Ruby `o = ping(h)`), joined into one text (code and masked stay aligned), or null when none
+ *  does. Only the text after a parameter's own top-level `=` is read: an annotation before the name
+ *  (`@JsonProperty("id")`, `@field:Size(max = 10)`) is never a call here. Only the packs whose defaults run at call time
+ *  with the earlier parameters in scope (Kotlin, JavaScript / TypeScript, Ruby); read once per definition. */
+const DEFAULT_LANGS: ReadonlySet<SinkLang> = new Set<SinkLang>(["jvm", "js", "ruby"]);
+function defaultsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang): { code: string; masked: string } | null {
+  if (d.defaults !== undefined) return d.defaults;
+  d.defaults = null;
+  if (!DEFAULT_LANGS.has(lang) || d.open < 0) return null;
+  const args = callArgs(file.code, file.masked, d.open, ix.table);
+  const code: string[] = [], masked: string[] = [];
+  for (const a of args ?? []) {
+    let eq = topLevel(a.masked, "=").find((i) => !/[=>]/.test(a.masked[i + 1] ?? "") && !/[=!<>:]/.test(a.masked[i - 1] ?? ""));
+    // a Ruby keyword parameter's default: `target: lookup(host)`
+    if (eq === undefined && lang === "ruby") { const k = /^\s*[A-Za-z_]\w*:(?!:)/.exec(a.masked); if (k) eq = k[0].length - 1; }
+    if (eq === undefined) continue;
+    const m = a.masked.slice(eq + 1);
+    if (!/[\w$>\]?)][ \t]*\(/.test(m)) continue;
+    code.push(a.code.slice(eq + 1)); masked.push(m);
+  }
+  if (code.length) d.defaults = { code: code.join(";\n"), masked: masked.join(";\n") };
+  return d.defaults;
+}
+
 const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer", "new"]);
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
 
@@ -1098,7 +1134,9 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       }
       const tainted = args.map((a) => ctx.carries(a));
       const anyTaint = tainted.some(Boolean);
-      const kws = args.map((a) => ((lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked)?.[1] : undefined));
+      // a keyword argument: Python / Kotlin `name=`, Ruby `name:` (never a scoped `Foo::Bar`; XW11 item 1)
+      const kws = args.map((a) => ((lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked)?.[1]
+        : lang === "ruby" ? /^\s*([A-Za-z_]\w*):(?!:)/.exec(a.masked)?.[1] : undefined));
       // an overloaded name: every candidate whose parameters can take these arguments, a bodiless declaration (an
       // interface or abstract method) only when nothing else is there
       // an argument unpacked at the call (`*xs`, `**kw`, `...xs`, Go `xs...`): which parameter takes it is unknown
@@ -1133,6 +1171,27 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
           else take(k);
         });
         if (lost) over = true; // input handed to an argument no parameter name takes (`arguments[0]`, an unreadable one)
+        // XW11 item 3: a parameter's default expression runs with the fed parameters in scope (`o: String = ping(h)`):
+        // read it like a helper body (same budget), before the body checks below, which may skip a bodiless type
+        const dv = fed.size ? defaultsOf(file, ix, d, lang) : null;
+        if (dv) {
+          const dkey = `${d.at}:=${[...fed].sort().join(",")}`;
+          if (!memo.has(dkey)) {
+            if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) over = true;
+            else {
+              memo.add(dkey); followed++;
+              // too large to read (the same cap as a body): listed, never passed
+              if (dv.masked.length > MAX_HANDLER_BYTES) over = true;
+              else {
+                const r = sinksOnce(dv.code, dv.masked, lang, [...fed]);
+                for (const h of r.res.hits) merge(h);
+                if (r.res.skipped && !skipped) skipped = r.res.skipped;
+                visit(dv.code, dv.masked, r.ctx, depth + 1);
+                if (work < 0) return;
+              }
+            }
+          }
+        }
         const body = bodyOf(file, ix, d, lang);
         // decision 24 Dec: a data carrier (a record / data class / type header with no body) stores values; nothing in it
         // can reach a sink, so it is not followed and does not make the route Not assessed
