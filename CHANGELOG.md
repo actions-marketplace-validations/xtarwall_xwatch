@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.6 (24 December 2026)
 
 - **`xwatch check` finds the real holes on ten stacks, offline.** A test app per stack (Express, Flask, FastAPI, Go
   net/http, Gin, Spring, Laravel, Sinatra, Axum, ASP.NET Core minimal API) with four holes: an unauthenticated admin
