@@ -1400,16 +1400,26 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
     // never decided from the truncated slice (XW14 fix 2): input written past the read window still lists the route
     // XW21 item c: the literal is walked from the opener (a short literal ends before lim: what follows it is code, read
     // as such), and reading resumes at the end of the text emitted for it, never at lim + 1 (a later literal in the
-    // window would be skipped); when it was emitted already (the early return), at the end of that text too
-    if (k >= lim) { toLiteralEnd(i); after = Math.max(i + 1, litEnd); continue; }
+    // window would be skipped); when it was emitted already (the early return), at the end of that text too.
+    // XW22 item 1: C# only (its lexer blanks nested strings and carriage returns, so the walk from the opener reaches the
+    // literal's real end). Every other language keeps the walk from lim (fail closed): a CRLF Kotlin raw string or a
+    // Python f-string with nested same-kind quotes stops the walk early, and text emitted from the opener would miss
+    // the input after it
+    if (k >= lim) {
+      if (lang === "dotnet") { toLiteralEnd(i); after = Math.max(i + 1, litEnd); } else toLiteralEnd(lim);
+      continue;
+    }
     const inner = code.slice(from, k);
     // PHP: lexed before the filters (XW14 fix 3): a comment or `?>` the lexer blanked (inline HTML) would hide text, so
     // the interpolation is not read further and is listed when it carries input (`$this->f /* c */ ($h)`). The walker
     // may have closed early on a `}` inside such a comment (`{$this->f(/* } */ $h)}`), so the unsure text runs on to the
     // end of the literal (0.2.8 item 10 / XW14 fix 5: fail closed)
-    const lexed = lang === "php" ? preparePhpExpr(inner) : undefined;
-    if (lexed && lexed.code !== inner) { toLiteralEnd(k); continue; }
-    if (PLAIN_TPL.test(inner) || !CALLISH.test(inner)) continue;
+    // XW22 item 2: C# is lexed before the filters too (comments blanked), so a block comment between a name and its
+    // bracket (`RunPing /* c */ (h)`) cannot make the call look like a plain name; the filters read the lexed text
+    const lexed = lang === "php" ? preparePhpExpr(inner) : lang === "dotnet" ? prepareCs(inner) : undefined;
+    if (lang === "php" && lexed && lexed.code !== inner) { toLiteralEnd(k); continue; }
+    const probe = lang === "dotnet" && lexed ? lexed.code : inner;
+    if (PLAIN_TPL.test(probe) || !CALLISH.test(probe)) continue;
     if (kind === "unknown") { out.push({ code: inner, masked: inner, unsure: true }); continue; }
     const p = lexed ?? (PACK_LEX[lang] ?? prepare)(inner);
     if (p.code.length !== inner.length || !balanced(p.masked)) {
