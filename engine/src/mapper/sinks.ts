@@ -218,6 +218,8 @@ const esc = (s: string) => s.replace(/[$]/g, "\\$");
 const TOKEN = /(?<![\w$.])[A-Za-z_$][\w$]*/g;
 const INTERP = /(?:\$\{|#\{|\{)\s*([A-Za-z_$][\w$]*)/g;
 const PHP_VAR = /\$[A-Za-z_]\w*/g;
+/** PHP `"${h}"` is the variable `$h` (the name is kept without its `$`). */
+const PHP_BRACE_VAR = /\$\{\s*([A-Za-z_]\w*)\s*\}/g;
 const KT_TEMPLATE = /\$([A-Za-z_]\w*)/g;
 
 /** The tainted names an expression uses: one pass over its identifiers (masked: outside strings) and its
@@ -227,7 +229,10 @@ function usedTaint(code: string, masked: string, taint: ReadonlySet<string>, lan
   if (taint.size === 0) return out;
   for (const m of masked.matchAll(TOKEN)) if (taint.has(m[0])) out.push(m[0]);
   for (const m of code.matchAll(INTERP)) if (taint.has(m[1])) out.push(m[1]);
-  if (lang === "php") for (const m of code.matchAll(PHP_VAR)) if (taint.has(m[0])) out.push(m[0]);
+  if (lang === "php") {
+    for (const m of code.matchAll(PHP_VAR)) if (taint.has(m[0])) out.push(m[0]);
+    for (const m of code.matchAll(PHP_BRACE_VAR)) if (taint.has("$" + m[1])) out.push("$" + m[1]);
+  }
   // Kotlin string templates without braces ("ping -c 1 $host")
   if (lang === "jvm") for (const m of code.matchAll(KT_TEMPLATE)) if (taint.has(m[1])) out.push(m[1]);
   return out;
@@ -726,7 +731,18 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
     tplHits.push(...r.res.hits);
     if (r.res.skipped) tplUnread = true;
   }
-  if (!R.source.test(masked) && taint.size === 0 && !tplHits.length && !tplUnread) return { res: { hits: [] }, ctx };
+  // 0.2.8 item 9: PHP's backtick operator runs its body as a shell command (like shell_exec). The masked text keeps the
+  // backticks and blanks the body, so a body's closing backtick is the next one in the masked text (linear); the body
+  // is read as written (interpolations, `$h`, `{$_GET['h']}`). One that never closes runs to the end (listed with input).
+  const phpTicks: { code: string; closed: boolean }[] = [];
+  if (lang === "php") {
+    for (let s = masked.indexOf("`"); s >= 0;) {
+      const e = masked.indexOf("`", s + 1);
+      phpTicks.push({ code: code.slice(s + 1, e < 0 ? code.length : e), closed: e >= 0 });
+      s = e < 0 ? -1 : masked.indexOf("`", e + 1);
+    }
+  }
+  if (!R.source.test(masked) && taint.size === 0 && !tplHits.length && !tplUnread && !phpTicks.some((t) => R.source.test(t.code))) return { res: { hits: [] }, ctx };
   const out = new Map<SinkKind, SinkHit>();
   const has = (a: { code: string; masked: string } | undefined) => !!a && ctx.carries(a);
   // a sink call whose argument list never closes cannot be judged: the route is listed as not fully checked
@@ -803,6 +819,13 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
     for (const m of masked.matchAll(/`[^`\n]{0,4000}`/g)) {
       const s = m.index! + 1, e = m.index! + m[0].length - 1;
       if (has({ code: code.slice(s, e), masked: masked.slice(s, e) })) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
+    }
+  }
+  if (!highCmd()) {
+    for (const t of phpTicks) {
+      if (!ctx.carries({ code: t.code, masked: t.code })) continue;
+      if (!t.closed) { unread = true; continue; }
+      out.set("cmd_injection", { kind: "cmd_injection" }); break;
     }
   }
   const jvmOpens = lang === "jvm" && /\.\s*(?:openStream|openConnection|getContent|readText|readBytes)\s*\(/.test(masked);
@@ -1138,7 +1161,7 @@ function defaultsOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkL
  *  within 2,000 characters; one whose brackets do not balance once lexed; one that calls something inside a literal
  *  whose kind cannot be told (a Ruby heredoc or `%Q(..)`, a C# `$$"""` raw string). Linear: each literal run is walked
  *  back once. */
-const TPL_OPEN: Partial<Record<SinkLang, RegExp>> = { jvm: /\$\{/g, ruby: /#\{/g, python: /\{/g, dotnet: /\{/g, php: /\{\$|\$\{/g };
+const TPL_OPEN: Partial<Record<SinkLang, RegExp>> = { jvm: /\$\{/g, ruby: /#\{/g, python: /\{/g, dotnet: /\{/g, php: /\{(?=\$)|\$(?=\{)/g };
 /** 0.2.8 item 1: PHP's lexer reads text before `<?php` as inline HTML, so an interpolation is lexed behind an open tag. */
 const PHP_TAG = "<?php ";
 function preparePhpExpr(t: string): { code: string; masked: string } {
@@ -1149,7 +1172,7 @@ const PACK_LEX: Partial<Record<SinkLang, (t: string) => { code: string; masked: 
 /** an interpolation that is just a name or member chain (`h`, `user.name`, `@x`): no call, nothing to read. */
 const PLAIN_TPL = /^\s*[A-Za-z_$@][\w$@.!?]*\s*$/;
 /** something that may call: `f(`, a backtick, or a Ruby call without brackets (`system "x", h`). */
-const CALLISH = /[\w$>\]?)][ \t]*\(|`|^\s*[A-Za-z_]\w*[!?]?[ \t]+[A-Za-z_@$"':\[]/;
+const CALLISH = /[\w$>\]?)]\s*\(|`|^\s*[A-Za-z_]\w*[!?]?[ \t]+[A-Za-z_@$"':\[]/;
 type Tpl = { code: string; masked: string; unsure?: boolean };
 function balanced(m: string): boolean {
   const st: string[] = [];
@@ -1193,23 +1216,34 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
       : /(?:\$@?|@\$)$/.test(pre) ? "read" : "plain";
     if (kind === "plain") continue;
     if (kind === "read" && (lang === "python" || lang === "dotnet") && code[i + 1] === "{") { after = i + 2; continue; }
-    // PHP `{$expr}` keeps its `$` (the expression is `$this->f($h)`); `${expr}` is the text after the brace
-    const from = lang === "php" && m[0] === "{$" ? i + 1 : i + m[0].length, lim = Math.min(code.length, from + 2000);
+    // PHP (one-character openers, so an escaped `\{` before `${` still lets the `${` open: XW14 fix 1): `{$expr}` keeps
+    // its `$` (the expression is `$this->f($h)`); `${expr}` is the text after the brace
+    const from = lang === "php" ? (m[0] === "{" ? i + 1 : i + 2) : i + m[0].length, lim = Math.min(code.length, from + 2000);
     let depth = 1, k = from;
     for (; k < lim; k++) {
       const c = code[k];
-      if (c === '"' || c === "'") { let e = k + 1; while (e < lim && code[e] !== c && code[e] !== "\n") e += code[e] === "\\" ? 2 : 1; k = e; continue; }
+      // a quoted string inside the interpolation is jumped (PHP: across line breaks, as preparePhp reads it: XW14 fix 2)
+      if (c === '"' || c === "'") { let e = k + 1; while (e < lim && code[e] !== c && (lang === "php" || code[e] !== "\n")) e += code[e] === "\\" ? 2 : 1; k = e; continue; }
       if (c === "{") depth++;
       else if (c === "}" && --depth === 0) break;
     }
-    if (k >= lim) { out.push({ code: code.slice(i, lim), masked: code.slice(i, lim), unsure: true }); after = lim; continue; }
+    if (k >= lim) {
+      // never decided from the truncated slice (XW14 fix 2): the unsure text runs on to the end of the literal (its body
+      // is blanked in the masked text), so input written past the read window still lists the route
+      let e = lim;
+      while (e < code.length && (masked[e] === "x" || masked[e] === "\n")) e++;
+      out.push({ code: code.slice(i, e), masked: code.slice(i, e), unsure: true }); after = e; continue;
+    }
     after = k + 1;
     const inner = code.slice(from, k);
+    // PHP: lexed before the filters (XW14 fix 3): a comment or `?>` the lexer blanked (inline HTML) would hide text, so
+    // the interpolation is not read further and is listed when it carries input (`$this->f /* c */ ($h)`)
+    const lexed = lang === "php" ? preparePhpExpr(inner) : undefined;
+    if (lexed && lexed.code !== inner) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
     if (PLAIN_TPL.test(inner) || !CALLISH.test(inner)) continue;
     if (kind === "unknown") { out.push({ code: inner, masked: inner, unsure: true }); continue; }
-    const p = (PACK_LEX[lang] ?? prepare)(inner);
-    // PHP: a comment or `?>` the lexer blanked (inline HTML) would hide text: not read further, listed
-    if (p.code.length !== inner.length || !balanced(p.masked) || (lang === "php" && p.code !== inner)) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
+    const p = lexed ?? (PACK_LEX[lang] ?? prepare)(inner);
+    if (p.code.length !== inner.length || !balanced(p.masked)) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
     out.push({ code: p.code, masked: p.masked });
   }
   return out;
@@ -1245,6 +1279,8 @@ function rubyArgsEnd(m: string, table: Int32Array, from: number): number {
 
 const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer", "new"]);
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
+/** PHP: any white space (line breaks, a blanked comment) may stand between a name and its `(` (XW14 fix 3). */
+const CALL_PHP = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
 
 /** work units one followHelpers call may spend on call sites (1 + the argument text of each), before reading their
  *  arguments: a handler with very many or deeply nested calls stays linear; past it the route is over_budget. */
@@ -1277,7 +1313,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
   };
   const reads = (d: HelperDef, hMasked: string) => (d.reads ??= R.source.test(hMasked));
   const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table) => {
-    for (const m of bodyMasked.matchAll(CALL)) {
+    for (const m of bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL)) {
       if (work < 0) return;
       const defs = ix.byName.get(m[1]);
       if (!defs) continue;
