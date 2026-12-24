@@ -45,7 +45,9 @@ export function preparePhp(text: string): PhpSource {
   let i = toPhp(0);
   while (i < n) {
     const c = text[i];
-    if (c === "?" && text[i + 1] === ">") { i = toPhp(i); continue; }
+    // a close tag ends the statement (PHP reads `?>` as an implied `;`): written as `;` so the statement walkers stop
+    // there (XWatch 0.2.9 item 1), never running through the blanked HTML into the next `<?php` block
+    if (c === "?" && text[i + 1] === ">") { const at = i; i = toPhp(i); code[at] = ";"; masked[at] = ";"; continue; }
     if ((c === "#" && text[i + 1] !== "[") || (c === "/" && text[i + 1] === "/")) {
       let k = i;
       while (k < n && text[k] !== "\n" && !(text[k] === "?" && text[k + 1] === ">")) k++;

@@ -259,23 +259,55 @@ function carries(code: string, masked: string, taint: ReadonlySet<string>, R: Ru
 /** 0.2.8 item 15: a line break may follow the operator (`$c .=\n $h`), and the right-hand side is read to the end of
  *  its statement (stmtEnd), continued lines included (`$c .= 'x' .\n $h`). */
 const COMPOUND = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\.|\+|\?\?|\|\||&&|\||&|\^)=(?![=>])\s*/g;
-function compoundWrites(code: string, masked: string): { lhs: string; code: string; masked: string }[] {
-  const out: { lhs: string; code: string; masked: string }[] = [];
+/** 0.2.9 item 2: `cut` = the right-hand side was read only in part (the line / char cap), so the name it writes is unsure. */
+type Write = { lhs: string; code: string; masked: string; cut: boolean };
+function compoundWrites(code: string, masked: string, lang?: SinkLang): Write[] {
+  const out: Write[] = [];
   COMPOUND.lastIndex = 0;
   for (let m: RegExpExecArray | null; (m = COMPOUND.exec(masked)); ) {
-    const at = m.index + m[0].length, end = stmtEnd(masked, at);
-    if (end > at) out.push({ lhs: m[1], code: code.slice(at, end), masked: masked.slice(at, end) });
+    const at = m.index + m[0].length, { end, cut } = stmtEnd(masked, at, lang);
+    if (end > at) out.push({ lhs: m[1], code: code.slice(at, end), masked: masked.slice(at, end), cut });
     // the next write is looked for after this right-hand side, so each character is read once (linear)
     COMPOUND.lastIndex = Math.max(end, at);
   }
   return out;
 }
 
+/** 0.2.9 item 1: the ONE continuation test of both statement walkers (stmtEnd for compound writes, span for the SQL
+ *  walk): does the line break between the last non-blank character before it (at `b`, none when b < from) and the
+ *  first one after it (at `f`, none when f >= lim) continue the statement? PHP: always (a PHP statement ends only at a
+ *  top-level `;`, a `?>` close tag, which preparePhp writes as `;`, or a closer never opened). Elsewhere a trailing
+ *  operator (`+ - * % ^ . | & = < , ( \`, `=>`, a ternary `?` / `:`, `??`) or a leading `+ . | & ? :` / `->` continues
+ *  it. Never a trailing `!` (Ruby `save!`, Kotlin `x!!`, TypeScript `x!`), `/` (a regex literal's end) or a bare `>`;
+ *  never a postfix `++` / `--`, a leading `..` (a range or spread) or `::`; on Ruby, Rust and the JVM pack a trailing
+ *  `?` continues only when it stands apart (`x ?`), never attached (`empty?`, `f()?`, Kotlin `String?`); a trailing `:`
+ *  never on Python (a block header). PHP statements are bounded by MULTI_CHARS only: every line break continues them,
+ *  so a line cap would cut any long heredoc or multi-line string (a parameterised query listed for nothing). */
+function continues(masked: string, b: number, f: number, from: number, lim: number, lang?: SinkLang): boolean {
+  if (lang === "php") return true;
+  const prev = b >= from ? masked[b] : "", next = f < lim ? masked[f] : "";
+  if (prev) {
+    const before = b > from ? masked[b - 1] : "";
+    if (/[.|\\,(&=<*%^]/.test(prev)) return true;
+    if ((prev === "+" || prev === "-") && before !== prev) return true;
+    if (prev === ">" && before === "=") return true;
+    // a ternary `?` stands apart (`x ?`); one attached to a word or `)` is Ruby `empty?`, Kotlin `String?`, Rust `f()?`
+    if (prev === "?" && ((before === " " || before === "\t") || (lang !== "ruby" && lang !== "rust" && lang !== "jvm"))) return true;
+    if (prev === ":" && lang !== "python") return true;
+  }
+  if (next) {
+    const after = f + 1 < lim ? masked[f + 1] : "";
+    if (next === "." ? after !== "." : next === ":" ? after !== ":" : /[+|&?]/.test(next)) return true;
+    if (next === "-" && after === ">") return true;
+  }
+  return false;
+}
+
 /** Exclusive end of the expression statement starting at `from` (masked text: strings are blanked): a `;`, a closer that
- *  was never opened, or a line break that does not continue the expression (the continuation test of the SQL walk's
- *  span: a trailing `+ . | \ , ( &`, a leading `+ . | ?`). Line breaks inside brackets never end it. Bounded by
- *  MULTI_CHARS / MULTI_LINES. */
-function stmtEnd(masked: string, from: number): number {
+ *  was never opened, or a line break that does not continue the expression (continues(), shared with the SQL walk's
+ *  span). Line breaks inside brackets never end it. Bounded by MULTI_CHARS / MULTI_LINES after the first line break;
+ *  `cut` = it stopped at a bound, not at the statement's real end (0.2.9 item 2; the end of the text is not a cut). */
+function stmtEnd(masked: string, from: number, lang?: SinkLang): { end: number; cut: boolean } {
   // no cap before the first line break (the old one-line rule read the whole line); MULTI_CHARS more after it. Found in
   // the same pass (no look-ahead search), so a flood of one-line writes stays linear.
   let lim = masked.length, capped = false, depth = 0, lines = 0;
@@ -283,18 +315,17 @@ function stmtEnd(masked: string, from: number): number {
     const ch = masked[i];
     if (ch === "\n" && !capped) { capped = true; lim = Math.min(masked.length, i + MULTI_CHARS); }
     if (ch === "(" || ch === "[" || ch === "{") depth++;
-    else if (ch === ")" || ch === "]" || ch === "}") { if (depth === 0) return i; depth--; }
-    else if (ch === ";" && depth === 0) return i;
+    else if (ch === ")" || ch === "]" || ch === "}") { if (depth === 0) return { end: i, cut: false }; depth--; }
+    else if (ch === ";" && depth === 0) return { end: i, cut: false };
     else if (ch === "\n" && depth === 0) {
       let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
       let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
-      const prev = b >= from ? masked[b] : "", next = f < lim ? masked[f] : "";
-      if (!(/[+.|\\,(&]/.test(prev) || (/[+.|?]/.test(next) && !(next === "." && masked[f + 1] === ".")))) return i;
-      if (++lines > MULTI_LINES) return i;
+      if (!continues(masked, b, f, from, lim, lang)) return { end: i, cut: false };
+      if (++lines > MULTI_LINES && lang !== "php") return { end: i, cut: true };
       i = f - 1;
     }
   }
-  return lim;
+  return { end: lim, cut: lim < masked.length };
 }
 
 /** One assignment `lhs = rhs` of the handler, read once (offsets into the handler text). */
@@ -329,13 +360,21 @@ function assignsOf(code: string, masked: string, lang: SinkLang, table: Int32Arr
   return out;
 }
 
-function taintedNames(code: string, masked: string, assigns: Assign[], R: Rules, lang: SinkLang, seed?: readonly string[]): Set<string> {
+/** 0.2.9 item 2: one handler check, shared by every text it reads (templates, helper bodies). sawCut = a compound write
+ *  was cut at a bound and the name it writes is not otherwise input (in a text that has input at all); cutIsInput = the
+ *  second, shadow reading that takes such names as input, to see whether they reach a sink (handlerSinks). */
+interface CutMode { cutIsInput: boolean; sawCut: boolean }
+
+function taintedNames(code: string, masked: string, assigns: Assign[], R: Rules, lang: SinkLang, seed?: readonly string[], mode?: CutMode): Set<string> {
   // a helper body (XW8) starts from the parameters its caller fed request input to, never from its own signature
   const taint = new Set<string>(seed ?? (R.paramsAreInput ? inputParams(code, masked, lang) : []));
-  const writes = compoundWrites(code, masked);
+  const writes = compoundWrites(code, masked, lang);
+  const named = (n: string) => IDENT.test(n) || (lang === "php" && /^\$\w+$/.test(n));
+  // a cut write can only hide input when the text has some (a request read, or a name that holds input to start with)
+  const cutAsInput = !!mode?.cutIsInput && writes.some((w) => w.cut) && (taint.size > 0 || readsRequest(code, masked, R, lang));
   for (let pass = 0; pass < 3; pass++) {
     const before = taint.size;
-    for (const w of writes) if (!taint.has(w.lhs) && (IDENT.test(w.lhs) || (lang === "php" && /^\$\w+$/.test(w.lhs))) && carries(w.code, w.masked, taint, R, lang)) taint.add(w.lhs);
+    for (const w of writes) if (!taint.has(w.lhs) && named(w.lhs) && ((w.cut && cutAsInput) || carries(w.code, w.masked, taint, R, lang))) taint.add(w.lhs);
     for (const a of assigns) {
       if (!a.lhs || !carries(a.rhsCode, a.rhsMasked, taint, R, lang)) continue;
       const names = a.lhs.startsWith("{") || a.lhs.startsWith("[")
@@ -347,6 +386,8 @@ function taintedNames(code: string, masked: string, assigns: Assign[], R: Rules,
     }
     if (taint.size === before) break;
   }
+  if (mode && !mode.cutIsInput && writes.some((w) => w.cut && named(w.lhs) && !taint.has(w.lhs))
+    && (taint.size > 0 || readsRequest(code, masked, R, lang))) mode.sawCut = true;
   return taint;
 }
 
@@ -430,11 +471,12 @@ class HandlerCtx {
   readonly masked: string;
   readonly R: Rules;
   readonly lang: SinkLang;
-  constructor(code: string, masked: string, R: Rules, lang: SinkLang, seed?: readonly string[]) {
-    this.code = code; this.masked = masked; this.R = R; this.lang = lang;
+  readonly mode: CutMode;
+  constructor(code: string, masked: string, R: Rules, lang: SinkLang, seed?: readonly string[], mode: CutMode = { cutIsInput: false, sawCut: false }) {
+    this.code = code; this.masked = masked; this.R = R; this.lang = lang; this.mode = mode;
     this.table = bracketTable(masked);
     this.assigns = assignsOf(code, masked, lang, this.table);
-    this.taint = taintedNames(code, masked, this.assigns, R, lang, seed);
+    this.taint = taintedNames(code, masked, this.assigns, R, lang, seed, mode);
     this.pathHintAt = PATH_HINT.exec(masked)?.index ?? -1;
     this.ssrfHintAt = SSRF_HINT.exec(masked)?.index ?? -1;
   }
@@ -662,10 +704,8 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
       if (ch === "\n") {
         let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
         let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
-        const prev = b >= from ? masked[b] : "", next = f < lim ? masked[f] : "";
-        const cont = /[+.|\\,(&]/.test(prev) || (/[+.|?]/.test(next) && !(next === "." && masked[f + 1] === "."));
-        if (!cont) return i;
-        if (++lines > MULTI_LINES) { cut = true; return i; }
+        if (!continues(masked, b, f, from, lim, lang)) return i;
+        if (++lines > MULTI_LINES && lang !== "php") { cut = true; return i; }
         st.budget -= f - i; i = f - 1;
       }
     }
@@ -765,15 +805,24 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang, file?
   if (!code) return { hits: [] };
   if (code.length !== masked.length) return { hits: [], skipped: "unreadable" };
   if (code.length > MAX_HANDLER_BYTES) return { hits: [], skipped: "too_large" };
-  const own = sinksOnce(code, masked, lang);
-  return file ? followHelpers(own, code, masked, lang, file) : own.res;
+  const mode: CutMode = { cutIsInput: false, sawCut: false };
+  const own = sinksOnce(code, masked, lang, undefined, 0, mode);
+  const res = file ? followHelpers(own, code, masked, lang, file) : own.res;
+  if (!mode.sawCut || res.skipped) return res;
+  // 0.2.9 item 2: a compound write cut at the line / char cap leaves the name it writes unsure. A second, shadow
+  // reading takes such names as input (fixed extra cost: the same linear reading once more, only when a cut was seen);
+  // if they reach a sink the first reading did not report, the route is listed as not fully checked, never clean.
+  const shadow = sinksOnce(code, masked, lang, undefined, 0, { cutIsInput: true, sawCut: false });
+  const sres = file ? followHelpers(shadow, code, masked, lang, file) : shadow.res;
+  const kinds = new Set(res.hits.map((h) => h.kind));
+  return sres.skipped || sres.hits.some((h) => !kinds.has(h.kind)) ? { ...res, skipped: "calls_unread" } : res;
 }
 
 /** string templates read inside templates (`"${f("${g(h)}")}"`): past this depth a call carrying input is listed. */
 const MAX_TPL_DEPTH = 3;
-function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly string[], tplDepth = 0): { res: SinkResult; ctx: HandlerCtx } {
+function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly string[], tplDepth = 0, mode?: CutMode): { res: SinkResult; ctx: HandlerCtx } {
   const R = RULES[lang];
-  const ctx = new HandlerCtx(code, masked, R, lang, seed);
+  const ctx = new HandlerCtx(code, masked, R, lang, seed, mode);
   const taint = ctx.taint, table = ctx.table;
   // XW13 item 1: a sink written inside a string template (`"${Runtime.getRuntime().exec(cmd)}"`) is blanked in the
   // masked text: each interpolation is checked as code of its own with this text's input (before the early exit, as a
@@ -787,7 +836,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
     // names are blanked in the masked text); over-approximates, so it fails closed.
     const seed = new Set(usedTaint(t.code, t.masked, taint, lang));
     for (const m of t.code.matchAll(TOKEN)) if (taint.has(m[0])) seed.add(m[0]);
-    const r = sinksOnce(t.code, t.masked, lang, [...seed], tplDepth + 1);
+    const r = sinksOnce(t.code, t.masked, lang, [...seed], tplDepth + 1, ctx.mode);
     tplHits.push(...r.res.hits);
     if (r.res.skipped) tplUnread = true;
   }
@@ -1628,7 +1677,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
               // too large to read (the same cap as a body): listed, never passed
               if (dv.masked.length > MAX_HANDLER_BYTES) over = true;
               else {
-                const r = sinksOnce(dv.code, dv.masked, lang, [...fed]);
+                const r = sinksOnce(dv.code, dv.masked, lang, [...fed], 0, own.ctx.mode);
                 for (const h of r.res.hits) merge(h);
                 if (r.res.skipped && !skipped) skipped = r.res.skipped;
                 visit(dv.code, dv.masked, r.ctx, depth + 1);
@@ -1655,7 +1704,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         if (memo.has(key)) continue;
         if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) { over = true; continue; }
         memo.add(key); followed++;
-        const r = sinksOnce(hCode, hMasked, lang, [...fed]);
+        const r = sinksOnce(hCode, hMasked, lang, [...fed], 0, own.ctx.mode);
         for (const h of r.res.hits) merge(h);
         if (r.res.skipped && !skipped) skipped = r.res.skipped;
         visit(hCode, hMasked, r.ctx, depth + 1);
