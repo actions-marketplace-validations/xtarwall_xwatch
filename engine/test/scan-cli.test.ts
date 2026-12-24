@@ -190,6 +190,38 @@ test("--base auto: the last commit when it exists", async () => {
   assert.match(t.err.join(""), /--base auto = HEAD~1/);
 });
 
+test("nothing changed since the base: one plain line pointing to xwatch check, exit code unchanged", async () => {
+  const t = io();
+  assert.equal(await runScan(["--base", "feature"], {}, t.io), 0);
+  const out = t.out.join("");
+  assert.match(out, /0 changed path/);
+  assert.match(out, /^Nothing changed since feature, so the change scan checked nothing\. Run `xwatch check` to check the whole app\.$/m);
+  const j = io();
+  assert.equal(await runScan(["--base", "feature", "--json"], {}, j.io), 0);
+  assert.equal(JSON.parse(j.out.join("")).exitCode, 0, "stdout stays pure JSON");
+  assert.match(j.err.join(""), /nothing changed since feature/);
+});
+
+test("a first commit with no base: says there is nothing to compare, never an all-clear", async () => {
+  const r = join(tmp, "first");
+  mkdirSync(r);
+  writeFileSync(join(r, "app.js"), "export const x = 1;\n");
+  g(r, "init", "-q", "-b", "main");
+  g(r, "add", ".");
+  g(r, "commit", "-q", "-m", "first");
+  for (const argv of [["--repo", r], ["--repo", r, "--base", "auto"]]) {
+    const t = io();
+    const comment = join(tmp, `first-${argv.length}.md`);
+    assert.equal(await runScan([...argv, "--comment", comment], {}, t.io), 0);
+    assert.match(t.out.join(""), /first commit, so the change scan checked nothing\. Run `xwatch check`/);
+    assert.match(readFileSync(comment, "utf8"), /first commit/);
+  }
+  // uncommitted changes only, on a repo with history and a clean tree
+  const t = io();
+  assert.equal(await runScan([], {}, t.io), 0);
+  assert.match(t.out.join(""), /No uncommitted changes, so the change scan checked nothing\. Pass --base <branch>/);
+});
+
 test("not a git repo: exit 2", async () => {
   const plain = join(tmp, "plain");
   mkdirSync(plain);
