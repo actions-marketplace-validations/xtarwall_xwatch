@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.8 (24 December 2026)
 
 - Mapper (PHP): a call inside PHP string interpolation (`"{$this->runPing($h)}"`, `"${system($h)}"`,
   `"{${system($h)}}"`, in double quotes, backticks and heredocs) is now read with the PHP lexer like the other
