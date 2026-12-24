@@ -279,8 +279,10 @@ function compoundWrites(code: string, masked: string, lang?: SinkLang): Write[] 
  *  top-level `;`, a `?>` close tag, which preparePhp writes as `;`, or a closer never opened). Elsewhere a trailing
  *  operator (`+ - * % ^ . | & = < , ( \`, `=>`, a ternary `?` / `:`, `??`) or a leading `+ . | & ? :` / `->` continues
  *  it. Never a trailing `!` (Ruby `save!`, Kotlin `x!!`, TypeScript `x!`), `/` (a regex literal's end) or a bare `>`;
- *  never a postfix `++` / `--`, a leading `..` (a range or spread) or `::`; a trailing `?` never on Ruby (`empty?`),
- *  Rust (`f()?`) or the JVM pack (Kotlin `String?`); a trailing `:` never on Python (a block header). */
+ *  never a postfix `++` / `--`, a leading `..` (a range or spread) or `::`; on Ruby, Rust and the JVM pack a trailing
+ *  `?` continues only when it stands apart (`x ?`), never attached (`empty?`, `f()?`, Kotlin `String?`); a trailing `:`
+ *  never on Python (a block header). PHP statements are bounded by MULTI_CHARS only: every line break continues them,
+ *  so a line cap would cut any long heredoc or multi-line string (a parameterised query listed for nothing). */
 function continues(masked: string, b: number, f: number, from: number, lim: number, lang?: SinkLang): boolean {
   if (lang === "php") return true;
   const prev = b >= from ? masked[b] : "", next = f < lim ? masked[f] : "";
@@ -289,7 +291,8 @@ function continues(masked: string, b: number, f: number, from: number, lim: numb
     if (/[.|\\,(&=<*%^]/.test(prev)) return true;
     if ((prev === "+" || prev === "-") && before !== prev) return true;
     if (prev === ">" && before === "=") return true;
-    if (prev === "?" && lang !== "ruby" && lang !== "rust" && lang !== "jvm") return true;
+    // a ternary `?` stands apart (`x ?`); one attached to a word or `)` is Ruby `empty?`, Kotlin `String?`, Rust `f()?`
+    if (prev === "?" && ((before === " " || before === "\t") || (lang !== "ruby" && lang !== "rust" && lang !== "jvm"))) return true;
     if (prev === ":" && lang !== "python") return true;
   }
   if (next) {
@@ -318,7 +321,7 @@ function stmtEnd(masked: string, from: number, lang?: SinkLang): { end: number; 
       let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
       let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
       if (!continues(masked, b, f, from, lim, lang)) return { end: i, cut: false };
-      if (++lines > MULTI_LINES) return { end: i, cut: true };
+      if (++lines > MULTI_LINES && lang !== "php") return { end: i, cut: true };
       i = f - 1;
     }
   }
@@ -702,7 +705,7 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
         let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
         let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
         if (!continues(masked, b, f, from, lim, lang)) return i;
-        if (++lines > MULTI_LINES) { cut = true; return i; }
+        if (++lines > MULTI_LINES && lang !== "php") { cut = true; return i; }
         st.budget -= f - i; i = f - 1;
       }
     }
