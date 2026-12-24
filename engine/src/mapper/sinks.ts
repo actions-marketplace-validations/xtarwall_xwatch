@@ -1172,6 +1172,19 @@ function rubyHashSlot(p: Params, n: number): number {
   return n <= p.hash ? n : -1;
 }
 
+/** XW20 item 2: whether a Ruby call argument belongs to the keyword hash, and its key: `name:` and `:name => v` and a
+ *  quoted-symbol key `"name": v` give the name; any other `=>` pair (`"t" => v`, `:"a" => v`) or a quoted key that
+ *  interpolates (`"#{k}": v`) gives "" (cannot be told); undefined for a positional argument. */
+function rubyHashKey(a: { code: string; masked: string }): string | undefined {
+  const m = a.masked;
+  const plain = /^\s*([A-Za-z_]\w*):(?!:)/.exec(m);
+  if (plain) return plain[1];
+  if (/^\s*(["'])x*\1:(?!:)/.test(m)) return /^\s*(["'])([A-Za-z_]\w*)\1:/.exec(a.code)?.[2] ?? "";
+  // never the spaceship operator `a <=> b` (a positional argument)
+  if (topLevel(m, "=").some((i) => m[i + 1] === ">" && m[i - 1] !== "<")) return /^\s*:([A-Za-z_]\w*)\s*=>/.exec(m)?.[1] ?? "";
+  return undefined;
+}
+
 /** words that may stand right before a call on the JVM / .NET packs (any other word there makes it a declaration).
  *  `new` (decision 24 Dec): a same-file constructor is followed like a helper. */
 /** a call between a definition's parameter list and its body brace (or the end of a bodiless declaration): a supertype
@@ -1305,6 +1318,16 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
       // a quoted string inside the interpolation is jumped (PHP: across line breaks, as preparePhp reads it: XW14 fix 2)
       // (0.2.8 item 10 / XW14 fix 5: a PHP backtick string too)
       if (c === '"' || c === "'" || (c === "`" && lang === "php")) { let e = k + 1; while (e < lim && code[e] !== c && (lang === "php" || code[e] !== "\n")) e += code[e] === "\\" ? 2 : 1; k = e; continue; }
+      // XW20 item 3: a C# comment inside a hole is jumped, so a brace in it (`{{ /* }} */ RunPing(h) }}`) never closes
+      // the hole; one that does not end within the read window runs k to lim (the rest of the literal is listed)
+      if (lang === "dotnet" && c === "/" && (code[k + 1] === "*" || code[k + 1] === "/")) {
+        const block = code[k + 1] === "*";
+        let e = k + 2;
+        while (e < lim && (block ? !(code[e] === "*" && code[e + 1] === "/") : code[e] !== "\n")) e++;
+        if (e >= lim) { k = lim; break; }
+        k = block ? e + 1 : e - 1;
+        continue;
+      }
       if (c === "{") depth++;
       else if (c === "}" && --depth === 0) break;
     }
@@ -1466,10 +1489,20 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     }
     // XW12 item 3: a Ruby call without brackets at a statement start (`run_ping params[:h]`)
     // 0.2.9 item 7: then along a chain of bare calls (`puts run_ping h`, `if run_ping h`), each hop past the last
+    // XW20 item 1: every hop is charged before its name is looked up, and a chain start inside text an earlier chain
+    // already walked is skipped (the hops partition the walked text, so that start is one of them): each character is
+    // walked once (`a not a not ...` would otherwise start a chain at every `not`)
+    let walked = -1;
     if (lang === "ruby") for (const m of bodyMasked.matchAll(RUBY_BARE)) {
-      let name = m[1], from = m.index! + m[0].length;
+      let name = m[1], from = m.index! + m[0].length, hop = from;
+      while (hop > 0 && (bodyMasked[hop - 1] === " " || bodyMasked[hop - 1] === "\t")) hop--;
+      hop -= name.length;
+      if (hop < walked) continue;
       for (;;) {
-        if (work < 0) return;
+        if (work < 0) { over = true; return; }
+        work -= 1 + (from - hop);
+        if (work < 0) { over = true; return; }
+        if (from > walked) walked = from;
         const defs = ix.byName.get(name);
         if (defs) {
           const amb = { from: -1, to: -1 };
@@ -1495,7 +1528,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         RUBY_NEXT.lastIndex = from;
         const n = RUBY_NEXT.exec(bodyMasked);
         if (!n) break;
-        name = n[1]; from = n.index + n[0].length;
+        name = n[1]; hop = n.index; from = n.index + n[0].length;
       }
     }
     // XW13 item 4: an ambiguous first argument (`run_ping -h`) to a same-file name: listed when the rest of the line
@@ -1524,13 +1557,17 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       const tainted = args.map((a) => ctx.carries(a));
       const anyTaint = tainted.some(Boolean);
       // a keyword argument: Python / Kotlin `name=`, Ruby `name:` (never a scoped `Foo::Bar`; XW11 item 1)
-      const kws = args.map((a) => ((lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked)?.[1]
-        : lang === "ruby" ? /^\s*([A-Za-z_]\w*):(?!:)/.exec(a.masked)?.[1] : undefined));
+      // XW20 item 2: a Ruby argument in the keyword hash: `name:`, a `=>` pair, a quoted-symbol key (`"a":`); its key's
+      // name, or "" when the key cannot be told (a string key, `"#{k}":`)
+      const rkey = lang === "ruby" ? args.map((a) => rubyHashKey(a)) : [];
+      const inHash = (j: number) => rkey[j] !== undefined;
+      const kws = args.map((a, j) => ((lang === "python" || lang === "jvm") ? /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a.masked)?.[1]
+        : lang === "ruby" ? rkey[j] || undefined : undefined));
       // an overloaded name: every candidate whose parameters can take these arguments, a bodiless declaration (an
       // interface or abstract method) only when nothing else is there
       // an argument unpacked at the call (`*xs`, `**kw`, `...xs`, Go `xs...`): which parameter takes it is unknown
       const spread = args.map((a) => (lang === "js" || lang === "php" ? /^\s*\.\.\./ : lang === "go" ? /\.\.\.\s*$/ : lang === "python" || lang === "ruby" || lang === "jvm" ? /^\s*\*/ : /$^/).test(a.masked));
-      const fits = (d: HelperDef) => { const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean) || spread.some(Boolean); };
+      const fits = (d: HelperDef) => { const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean) || rkey.some((k) => k !== undefined) || spread.some(Boolean); };
       let cands = defs.length === 1 ? defs : defs.filter(fits);
       // XW10 item 12: drop only candidates that certainly have no body (an interface / abstract declaration), and only
       // when another one is left; a body that merely cannot be lined up stays, so a tainted call to it is listed
@@ -1547,17 +1584,19 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
           // **kwargs (a Python / Ruby rest) or a trailing variadic; a positional one at / after the variadic goes to it
           if (spread[i]) { if (!seeded) { seeded = true; params.names.forEach((_, k) => take(k)); if (params.names.length === 0) lost = true; } return; }
           const kw = kws[i];
-          if (kw) {
+          if (kw || inHash(i)) {
             // XW13 item 3: Ruby never fills a positional parameter by keyword; with no keyword parameter and no
             // **opts, keywords arrive as one hash in the parameter after the positional arguments, else unsure
             // (0.2.9 item 3: the hash takes the next free positional slot, `f(host: h)` to `def f(host, opts = {})`
             // fills `host`; a splat or block argument at the call, or an out-of-order layout, leaves it unknown)
             if (params.hash >= 0) {
-              const posArgs = args.filter((a, j) => !kws[j] && !/^\s*&(?!&)/.test(a.masked));
+              const posArgs = args.filter((a, j) => !inHash(j) && !/^\s*&(?!&)/.test(a.masked));
               const k = posArgs.some((a) => /^\s*\*/.test(a.masked)) ? -1 : rubyHashSlot(params, posArgs.length);
               if (k >= 0) take(k); else lost = true;
               return;
             }
+            // XW20 item 2: a key that cannot be told goes to **opts, else it is listed (Ruby raises on it)
+            if (!kw) { if (params.kwrest >= 0) take(params.kwrest); else lost = true; return; }
             const k = params.names.findIndex((n) => n.includes(kw));
             if (k >= 0 && k !== params.rest && k !== params.kwrest) { fed.add(kw); if (params.partial[k]) lost = true; }
             else if (params.kwrest >= 0) take(params.kwrest);
