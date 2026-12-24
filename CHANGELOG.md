@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- **`xwatch check` finds the real holes on ten stacks, offline.** A test app per stack (Express, Flask, FastAPI, Go
+  net/http, Gin, Spring, Laravel, Sinatra, Axum, ASP.NET Core minimal API) with four holes: an unauthenticated admin
+  role change, request input reaching a shell, request input used as an outbound URL and an unauthenticated read of a
+  person's record by id. All four are found on every stack, and each safe twin (sign-in check, allow-listed URL,
+  argument list, owner-scoped query) gives 0 findings. Before this, the Express app showed 1 of 4 and Go net/http routes
+  were not checked.
+- **New local code checks, run on every language pack:** command injection (CWE-78), server-side request forgery
+  (CWE-918), path traversal (CWE-22) and SQL joined from request input (CWE-89, until now JavaScript / TypeScript only).
+  They read the handler's own code on your machine ("same handler, simple flow"), say "looks like" and are Suspected.
+  They fail closed: when a guard is not tied to the value that reaches the call (a `normalize` alone, a check after the
+  call, a check on another variable) the finding is kept at lower confidence; a handler they cannot read (over 256 KB)
+  is listed under "Not assessed". Tested on the ten stacks above for CWE-78 and CWE-918, on JavaScript / TypeScript and
+  Python for CWE-22, on JavaScript / TypeScript for CWE-89.
+- **Routes that answer every method are checked as POST routes, not skipped:** Go `HandleFunc` / `Handle` without a
+  method and gin `Any`, Django function views, Spring `@RequestMapping` without a method (decided for every method; the
+  weakest answer wins), axum `any`, Next.js Pages API handlers with no method check, Laravel `Route::any`, ASP.NET Core
+  `Map`, Rails `match ..., via: :all` and actix `web::resource(..).to(h)` / `web::route().to(h)`. The finding says "this
+  handler answers every method". chi `Mount`, ASP.NET Core middleware branches and fallbacks stay listed.
+- **The report names the framework** for Python, Go, Java / Kotlin, PHP, Rust, C# and Ruby apps (Flask, FastAPI,
+  Django, Gin, chi, Spring, Laravel, Axum, ASP.NET Core, Rails, Sinatra, ...) instead of "framework not recognised". The
+  summary sent to the brain is unchanged (schema v1, framework `unknown`).
+- **A Python handler's own name is never read as a sign-in guard** (`verify_webhook`, `get_current_user`,
+  `validate_api_key` with no check inside are unguarded).
+- **`xwatch scan` with nothing to scan says so in one line** (no uncommitted changes, nothing changed since the base, or
+  a first commit) and points to `xwatch check`, so an empty scan never reads as "all clear". The exit code is unchanged.
+- **Faster on large C# files:** a file with thousands of minimal-API routes on one `app` maps in tens of milliseconds
+  instead of seconds (a parameter lookup was repeated per route).
+
 ## 0.2.5 (17 December 2026)
 
 - **Reads Java and Kotlin apps: Spring Boot / Spring MVC (with Spring Security) and Ktor.** `xwatch check` finds the

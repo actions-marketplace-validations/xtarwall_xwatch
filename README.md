@@ -38,6 +38,41 @@
 - **No AI key to start.** The zero-config check and the offline checks use no AI model. The expert path uses your own model: Anthropic, OpenAI, Google Gemini or Groq, any OpenAI-compatible endpoint (local Ollama, LM Studio, vLLM or llama.cpp included), Azure OpenAI, Vertex AI or Amazon Bedrock. With no key set, every model call goes to an offline mock and costs nothing; a paid call needs a run budget you set.
 - **Built for the flaws that cost money.** Free credits drained, browser-only quotas, AI endpoints anyone can call on your bill, one tenant reading another's data.
 
+### What `xwatch check` finds, per language (offline, tested)
+
+Each row is a small test app in this repo (`engine/test/fixtures/stranger/<stack>/`) with the same four holes, plus a
+safe twin (sign-in check, allow-listed URL, argument list instead of a shell, owner-scoped query) that must stay clean.
+Run offline, with no AI key and no brain: every finding below comes from the public checks and the local code checks on
+your machine. Findings are **Suspected** (read from the code, never attacked).
+
+| Language | Framework tested | Unauthenticated admin change (CWE-306) | Command injection (CWE-78) | SSRF (CWE-918) | Unauthenticated read of a person's record by id (CWE-306) | Safe twin |
+|---|---|---|---|---|---|---|
+| JavaScript / TypeScript | Express | found | found | found | found | 0 findings |
+| Python | Flask | found | found | found | found | 0 findings |
+| Python | FastAPI | found | found | found | found | 0 findings |
+| Go | net/http | found | found | found | found | 0 findings |
+| Go | Gin | found | found | found | found | 0 findings |
+| Java | Spring | found | found | found | found | 0 findings |
+| PHP | Laravel | found | found | found | found | 0 findings |
+| Ruby | Sinatra | found | found | found | found | 0 findings |
+| Rust | Axum | found | found | found | found | 0 findings |
+| C# | ASP.NET Core (minimal API) | found | found | found | found | 0 findings |
+
+Also tested:
+- **Path traversal (CWE-22):** request input used as a file path, on JavaScript / TypeScript and Python handlers. A
+  `normalize` / `realpath` alone does not clear it (reported at lower confidence); a prefix check or `basename` on the
+  same value, before the call, does.
+- **SQL built from request input (CWE-89):** on JavaScript / TypeScript handlers.
+- The same command, SSRF, path and SQL patterns run on the Go, Java / Kotlin, PHP, Ruby, Rust and C# handlers too; only
+  the rows above count as tested claims.
+- **Routes that answer every method are checked as POST routes,** not skipped, and the finding says so: Go
+  `HandleFunc` / `Handle` without a method, Django function views, Spring `@RequestMapping` without a method, axum
+  `any`, Next.js Pages API handlers with no method check, Laravel `Route::any`, ASP.NET Core `Map`, Rails
+  `match ..., via: :all` and actix `web::resource(..).to(h)` / `web::route().to(h)`. chi `Mount`, a middleware branch
+  (`app.Map("/x", b => b.Run(..))`) and fallbacks stay listed under "Not assessed".
+- A handler the local checks could not read (over 256 KB, for example) is listed under "Not assessed", never passed as
+  clean.
+
 ### The engine behind it, measured
 
 These are results of **Xtarwall's engine** (the recipe layer and the full engine), not of an `xwatch` run on your machine. XWatch carries the same "no exploit, no alert" rule. Last re-run: 29 Nov 2026.
