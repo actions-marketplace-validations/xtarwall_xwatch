@@ -59,6 +59,7 @@ function resolveSpec(fromFile: string, spec: string, paths: Set<string>): string
 
 export function findNode(files: RepoFile[], cache: (f: RepoFile) => Source): Discovery & { signals: NodeSignals } {
   const paths = new Set(files.map((f) => f.path));
+  const byPath = new Map(files.map((f) => [f.path, f]));
   const kinds = new Map<string, Kind>(); // key file#ident
   const aliases = new Map<string, string>(); // file#default -> file#ident
   const mounts: Mount[] = [];
@@ -116,6 +117,42 @@ export function findNode(files: RepoFile[], cache: (f: RepoFile) => Source): Dis
       const end = matchClose(s, brace);
       return { from: d.index, to: end < 0 ? s.length : end };
     };
+    /** The body of a handler exported by another repo file: `ctrl.ping` (ctrl imported / required), `ping` (a named
+     *  import), `require("./ctrl").ping`, optionally inside one wrapper call (`asyncHandler(ctrl.ping)`). One hop. */
+    const importedBody = (text: string, off: number): { code: string; masked: string; file: string } | null => {
+      const wrap = /^[\w$.]+\s*\(/.exec(text);
+      let inner = text, innerAt = off;
+      if (wrap && !/^require\s*\($/.test(wrap[0].replace(/\s+/g, "")) && text.endsWith(")")) {
+        const body = text.slice(wrap[0].length, -1);
+        inner = body.trim(); innerAt = off + wrap[0].length + (body.length - body.trimStart().length);
+      }
+      let file: string | null = null, name: string | null = null;
+      const rq = /^require\s*\(\s*/.exec(inner);
+      const rqTail = rq ? /\)\s*\.\s*([A-Za-z_$][\w$]*)$/.exec(inner) : null;
+      if (rq && rqTail) {
+        const lit = literalAt(src, innerAt + rq[0].length);
+        if (lit && lit.quote !== "`") { file = resolveSpec(f.path, lit.value, paths); name = rqTail[1]; }
+      } else {
+        const mem = /^([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)$/.exec(inner);
+        const bare = /^[A-Za-z_$][\w$]*$/.test(inner) ? inner : null;
+        for (const im of imports) {
+          if (mem && im.def === mem[1]) { file = resolveSpec(f.path, im.spec, paths); name = mem[2]; break; }
+          if (bare && im.names.includes(bare)) { file = resolveSpec(f.path, im.spec, paths); name = bare; break; }
+        }
+      }
+      if (!file || !name || file === f.path) return null;
+      const g = byPath.get(file);
+      if (!g) return null;
+      const gs = cache(g);
+      const n = name.replace(/\$/g, "\\$");
+      const d = new RegExp(`\\b(?:module\\.)?exports\\.${n}\\s*=(?!=)|\\bexport\\s+(?:default\\s+)?(?:async\\s+)?function\\s*\\*?\\s*${n}\\s*\\(|\\bexport\\s+(?:const|let|var)\\s+${n}\\s*(?::[^=;\\n]{0,200})?=|(?:^|[;\\n])\\s*(?:async\\s+)?function\\s+${n}\\s*\\(|\\b(?:const|let|var)\\s+${n}\\s*=(?!=)`).exec(gs.masked);
+      if (!d) return null;
+      const brace = gs.masked.indexOf("{", d.index + d[0].length);
+      if (brace < 0 || brace - (d.index + d[0].length) > 2000) return null;
+      const end = matchClose(gs.masked, brace);
+      const to = end < 0 ? gs.masked.length : end + 1;
+      return { code: gs.code.slice(d.index, to), masked: gs.masked.slice(d.index, to), file };
+    };
     const consumed = new Set<number>();
 
     const addRoute = (ownerKey: string, verb: string, pathLit: string[] | null, callIdx: number, args: { start: number; end: number }[], handlerArgs: number) => {
@@ -127,15 +164,20 @@ export function findNode(files: RepoFile[], cache: (f: RepoFile) => Source): Dis
       const mid = args.slice(0, args.length - handlerArgs);
       const last = hArgs[hArgs.length - 1];
       let code = "", masked = "", bodyKnown = false;
+      let sinkCode: string | undefined, sinkMasked: string | undefined, sinkFile: string | undefined;
       if (last) {
         const text = s.slice(last.start, last.end).trim();
         const ident = /^[A-Za-z_$][\w$]*$/.test(text) ? text : null;
         const body = ident ? fnBody(ident) : null;
         if (ident && body) { code = src.code.slice(body.from, body.to); masked = s.slice(body.from, body.to); bodyKnown = true; }
-        else if (!ident && !/^[\w$.]+$/.test(text)) { code = src.code.slice(last.start, last.end); masked = s.slice(last.start, last.end); bodyKnown = true; }
+        // an inline function only: a reference such as `require("./ctrl").ping` or `wrap(ctrl.ping)` is not a body
+        else if (!ident && /=>|\bfunction\b/.test(text)) { code = src.code.slice(last.start, last.end); masked = s.slice(last.start, last.end); bodyKnown = true; }
+        // a handler in another file of the repo (`ctrl.ping`, `require("./ctrl").ping`, an imported name): followed one
+        // hop for the local code checks only (the route's facts keep bodyKnown false, so guards are not guessed)
+        if (!bodyKnown) { const far = importedBody(text, last.start + (s.slice(last.start, last.end).length - s.slice(last.start, last.end).trimStart().length)); if (far) { sinkCode = far.code; sinkMasked = far.masked; sinkFile = far.file; } }
       }
       const wrappers = mid.map((a) => src.code.slice(a.start, a.end)).join("\n");
-      pending.push({ ownerKey, route: { file: f.path, line, method: method as Method, path: pathLit, code, masked, wrappers, imports: importSpecs, bodyKnown } });
+      pending.push({ ownerKey, route: { file: f.path, line, method: method as Method, path: pathLit, code, masked, wrappers, imports: importSpecs, bodyKnown, ...(sinkCode !== undefined ? { sinkCode, sinkMasked, sinkFile } : {}) } });
     };
     const pathOf = (a: { start: number; end: number } | undefined): string[] | null => {
       if (!a) return null;

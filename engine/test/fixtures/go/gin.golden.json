@@ -166,6 +166,20 @@
         "rateLimited": "no",
         "idempotency": "yes",
         "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r10",
+        "method": "POST",
+        "shape": [
+          "lit:other"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
       }
     ],
     "deps": [
@@ -227,14 +241,15 @@
       "line": 50,
       "method": "POST",
       "path": "/api/checkout"
+    },
+    "r10": {
+      "file": "main.go",
+      "line": 51,
+      "method": "POST",
+      "path": "/proxy"
     }
   },
   "coverage": [
-    {
-      "file": "main.go",
-      "line": 51,
-      "reason": "any_method"
-    },
     {
       "file": "main.go",
       "line": 52,

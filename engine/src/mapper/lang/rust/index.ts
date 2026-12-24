@@ -51,7 +51,7 @@ type Base = { kind: "new"; pathArg: Span | null } | { kind: "var"; name: string 
 interface Op { name: string; dot: number; open: number; args: Span[] }
 interface Chain { id: number; rf: RsFile; fw: Fw; start: number; end: number; base: Base; ops: Op[]; fn: FnDecl | null; bind: string | null }
 interface HRef { rf: RsFile; code: Span; params: Span | null; extra: WrapFact[] }
-interface Entry { method: Method | null; cov?: CoverageReason; covMethod?: string; path: string | null; file: string; line: number; h: HRef | null; wraps: WrapFact[] }
+interface Entry { method: Method | null; any?: boolean; cov?: CoverageReason; covMethod?: string; path: string | null; file: string; line: number; h: HRef | null; wraps: WrapFact[] }
 
 const MAX_EXPANDED = LIMITS.maxRoutes * 2;
 const MAX_STEPS = 50_000;
@@ -448,6 +448,8 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
           }
         } else if (op.name === "route" && a.length >= 2) add(actixRoute(rf, a[1], literalPath(src, a[0]), lineOf(a[0]), handlerRef), site(a[0]));
         else if (op.name === "route" && a.length === 1) add(actixRoute(rf, a[0], "", lineOf(a[0]), handlerRef), site(a[0]));
+        // `web::resource("/x").to(h)` answers every method, POST included: checked as a POST route
+        else if (op.name === "to" && c.fw === "resource" && a[0]) add([{ method: "POST", any: true, path: "", file: rf.path, line: lineOf(a[0]), h: handlerRef(rf, a[0]), wraps: [] }], site(a[0]));
         else if (op.name === "to" && c.fw === "resource") cover(rf.path, lineOf(opSp), "any_method");
         else if (METHOD_FNS[op.name] && c.fw === "resource" && a[0]) add([{ method: METHOD_FNS[op.name], path: "", file: rf.path, line: lineOf(a[0]), h: handlerRef(rf, a[0]), wraps: [] }], site(a[0]));
         else if (op.name === "configure" && a[0]) {
@@ -479,7 +481,8 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
       const n = k.name;
       if (METHOD_FNS[n]) out.push({ method: METHOD_FNS[n], path, file: rf.path, line, h: href(rf, k.args[0]), wraps: [] });
       else if (UNSUPPORTED.has(n)) out.push({ method: null, cov: "unsupported_method", covMethod: n.toUpperCase(), path, file: rf.path, line, h: null, wraps: [] });
-      else if (n === "any") out.push({ method: null, cov: "any_method", path, file: rf.path, line, h: null, wraps: [] });
+      // axum `any(handler)` answers every method, POST included: checked as a POST route (not dropped)
+      else if (n === "any") out.push({ method: "POST", any: true, path, file: rf.path, line, h: href(rf, k.args[0]), wraps: [] });
       else if (n === "on" || n === "method") out.push({ method: null, cov: "dynamic_method", path, file: rf.path, line, h: null, wraps: [] });
       else if (/_service$/.test(n)) out.push({ method: null, cov: /\b(?:ServeDir|ServeFile)\b/.test(rf.src.masked.slice(sp.start, sp.end)) ? "framework_owned" : "unparsed_export", path, file: rf.path, line, h: null, wraps: [] });
       else if ((n === "layer" || n === "route_layer") && k.args[0]) { const w = classifyLayer(rf, k.args[0]); for (const e of out) addWrap(e.wraps, w); }
@@ -508,7 +511,9 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
         else if (g) { cov = "unsupported_method"; covMethod = g[1].toUpperCase(); }
       } else if (k.name === "method" && first === "route") cov = "dynamic_method";
     }
-    if (!cov && !method) cov = sawTo ? "any_method" : "unparsed_export";
+    // `web::route().to(h)` with no method guard answers every method, POST included: checked as a POST route
+    if (!cov && !method && sawTo) return [{ ...base, method: "POST", any: true, h }];
+    if (!cov && !method) cov = "unparsed_export";
     if (cov) return [{ ...base, method: null, cov, covMethod, h: null }];
     return [{ ...base, method, h }];
   }
@@ -683,7 +688,7 @@ function mapRustUnsafe(files: RepoFile[]): RsMapResult {
       method: e.method, shape, segments, code, masked, wraps: [...e.wraps, ...p.wraps, ...(h ? h.extra : [])], ids: p.ids,
       pathParam: p.pathParam, body: p.body, imports: h ? h.rf.uses : [], bodyKnown: !!h,
     }, { rateLimitAnywhere });
-    found.push({ file: e.file, line: e.line, method: e.method, segments, code, masked, wrappers: "", imports: h ? h.rf.uses : [], bodyKnown: !!h, facts, lang: "rust" });
+    found.push({ file: e.file, line: e.line, method: e.method, segments, code, masked, wrappers: "", imports: h ? h.rf.uses : [], bodyKnown: !!h, facts, lang: "rust", ...(e.any ? { anyMethod: true } : {}) });
   }
 
   /** handler arguments: extractor guards (only arguments count), identity names, path parameters and the body type. */

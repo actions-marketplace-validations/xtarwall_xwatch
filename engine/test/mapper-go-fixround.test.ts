@@ -169,6 +169,13 @@ test("L19: dependency tags and app facts come from the module that holds the rou
   assert.equal(r.app!.dataStore, "unknown");
 });
 
+/* ---------- XW7: a helper's Use reaches every caller's router in one linear pass, with no 256-step cap ---------- */
+test("XW7: a conditional Use 300 helpers down still blocks a 'none' on the router handed down (one linear pass)", () => {
+  const chain = (n: number) => `${HDR}func main() {\n r := chi.NewRouter()\n f0(r)\n r.Get("/a", h)\n http.ListenAndServe(":3000", r)\n}\nfunc h(w http.ResponseWriter, r *http.Request) {}\n`
+    + Array.from({ length: n }, (_, i) => (i < n - 1 ? `func f${i}(r chi.Router) { f${i + 1}(r) }\n` : `func f${i}(r chi.Router) { if cfg { r.Use(requireAuth) } }\n`)).join("");
+  for (const n of [3, 300]) assert.deepEqual(run({ "go.mod": CHI, "main.go": chain(n) }).found, ["GET /a unknown"], `chain of ${n}`);
+});
+
 /* ---------- rule 10: linear readers, 512 KB hostile inputs ---------- */
 test("rule 10: hostile 512 KB Go inputs each map in under 1 s", { timeout: 60_000 }, () => {
   const GM = "module x\n\nrequire github.com/go-chi/chi/v5 v5.0.12\n";

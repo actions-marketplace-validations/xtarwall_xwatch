@@ -163,7 +163,7 @@ test("jvm mapper: planted weak spots and safe twins carry the right facts", asyn
 
 test("jvm mapper: coverage says why (HEAD, any method, constant path, websocket, type-safe resource, uncalled Route extension)", async () => {
   const why = (r: MapResult) => r.coverage.map((c) => `${c.file.split("/").pop()}:${c.reason}${c.method ? ":" + c.method : ""}`).sort();
-  assert.deepEqual(why(await mapFixture("spring")), ["BillingController.java:unsupported_method:HEAD", "CustomerController.java:dynamic_path:GET", "LegacyController.java:any_method"]);
+  assert.deepEqual(why(await mapFixture("spring")), ["BillingController.java:unsupported_method:HEAD", "CustomerController.java:dynamic_path:GET"]);
   assert.deepEqual(why(await mapFixture("ktor")), ["Application.kt:dynamic_path:GET", "Application.kt:unsupported_method:WEBSOCKET", "Routes.kt:mount_unresolved:GET"]);
 });
 

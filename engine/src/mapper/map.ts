@@ -26,6 +26,7 @@ import { mapRuby } from "./lang/ruby/index.ts";
 import { CODE_EXT, PY_ONLY, JVM_ONLY, GO_ONLY, PHP_ONLY, RS_ONLY, NET_ONLY, RB_ONLY } from "./files.ts";
 import { mapPhp } from "./lang/php/index.ts";
 import { runPack } from "./lang/pack.ts";
+import { handlerSinks, type SinkKind } from "./sinks.ts";
 import { mapRust } from "./lang/rust/index.ts";
 import type { RepoSignals } from "./facts.ts";
 import type { CoverageEntry, FoundRoute, HandleEntry } from "./types.ts";
@@ -46,7 +47,49 @@ export interface MapResult {
    *  (Python); the payload builder reduces both to tags. */
   rawDeps: string[];
   /** LOCAL ONLY: routes a local code check flagged (they read code, so they never enter the summary or the payload). */
-  localChecks: { kind: "sql_concat"; method: string; path: string; file: string; line: number }[];
+  localChecks: LocalCheckHit[];
+  /** LOCAL ONLY: routes the local code checks did NOT read (body too large, unreadable, or not read at all: in another
+   *  file or over a pack's read cap): listed under "Not assessed". */
+  localSkipped: LocalSkip[];
+  /** LOCAL ONLY: routes whose handler answers every method (checked as POST routes); the report says so. */
+  anyMethod: { file: string; line: number }[];
+  /** LOCAL ONLY: the language pack's framework in plain words ("Flask", "Go net/http"), for the terminal report when
+   *  schema v1 has no name for it (the summary's framework field stays "unknown"). null for a JavaScript app. */
+  frameworkLabel: string | null;
+}
+
+/** weak = a guard-like check was seen in the handler (at `guard`, "file:line" when found): lower confidence, still
+ *  reported, never cleared. LOCAL ONLY. */
+export interface LocalCheckHit { kind: SinkKind; method: string; path: string; file: string; line: number; anyMethod?: boolean; weak?: boolean; guard?: string }
+export interface LocalSkip { method: string; path: string; file: string; line: number; reason: "too_large" | "unreadable" | "body_not_read" }
+
+/** The language pack's framework, read from its manifests and imports (local only, never sent). Each file is tested on
+ *  its own (first 64 KB, at most 400 files) with `[ \t]*` line starts, so a huge blank-line file stays linear. */
+export function packFramework(files: RepoFile[], pack: "python" | "jvm" | "go" | "php" | "rust" | "dotnet" | "ruby"): string {
+  const any = (pathRe: RegExp, re: RegExp) => files.filter((f) => pathRe.test(f.path)).slice(0, 400).some((f) => re.test(f.text.slice(0, 64 * 1024)));
+  switch (pack) {
+    case "python": {
+      const PY = /(\.py|requirements[^/]*\.txt|pyproject\.toml|Pipfile|setup\.cfg)$/;
+      for (const [name, mod] of [["FastAPI", "fastapi"], ["Django", "django"], ["Flask", "flask"], ["Starlette", "starlette"]] as const) {
+        if (any(PY, new RegExp(`^[ \\t]*(?:from|import)[ \\t]+${mod}\\b`, "m"))) return name;
+      }
+      return "Python";
+    }
+    case "go": {
+      const GOMOD = /(^|\/)go\.mod$/;
+      if (any(GOMOD, /github\.com\/gin-gonic\/gin\b/)) return "Gin";
+      if (any(GOMOD, /github\.com\/go-chi\/chi\b/)) return "chi";
+      if (any(GOMOD, /github\.com\/labstack\/echo\b/)) return "Echo";
+      if (any(GOMOD, /github\.com\/gofiber\/fiber\b/)) return "Fiber";
+      if (any(GOMOD, /github\.com\/gorilla\/mux\b/)) return "gorilla/mux";
+      return "Go net/http";
+    }
+    case "jvm": { const M = /(pom\.xml|\.gradle(\.kts)?|libs\.versions\.toml)$/; return any(M, /springframework|spring-boot/) ? "Spring" : any(M, /ktor/) ? "Ktor" : "JVM"; }
+    case "php": { const M = /(^|\/)composer\.json$/; return any(M, /laravel\/framework/) ? "Laravel" : any(M, /symfony\//) ? "Symfony" : any(M, /slim\/slim/) ? "Slim" : "PHP"; }
+    case "rust": { const M = /(^|\/)Cargo\.toml$/; return any(M, /^[ \t]*axum\b/m) ? "Axum" : any(M, /^[ \t]*actix-web\b/m) ? "Actix Web" : any(M, /^[ \t]*rocket\b/m) ? "Rocket" : "Rust"; }
+    case "dotnet": return "ASP.NET Core";
+    case "ruby": { const M = /(^|\/)Gemfile(\.lock)?$/; return any(M, /\brails\b/) ? "Rails" : any(M, /\bsinatra\b/) ? "Sinatra" : any(M, /\bhanami\b/) ? "Hanami" : "Ruby"; }
+  }
 }
 
 export class MapperInvariantError extends Error {}
@@ -80,6 +123,7 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
   const rb = runPack("ruby", allFiles, /\.rb$/, () => mapRuby(allFiles));
   // a JS framework wins the app facts; then a Python app's, then a JVM app's, then a Go app's, then a PHP app's, then a Rust app's, then a .NET app's, then a Ruby app's (framework "unknown" on schema v1)
   const pack = py.app ?? jvm.app ?? go.app ?? php.app ?? rs.app ?? net.app ?? rb.app;
+  const packName = py.app ? "python" : jvm.app ? "jvm" : go.app ? "go" : php.app ? "php" : rs.app ? "rust" : net.app ? "dotnet" : rb.app ? "ruby" : null;
   const app = jsApp.framework === "unknown" && pack ? {
     ...pack,
     authProvider: pack.authProvider !== "unknown" ? pack.authProvider : jsApp.authProvider,
@@ -175,6 +219,26 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     out = build(kept);
   }
 
+  // local code checks (they read code, so they never enter the summary): a handler they could not read is listed
+  const local = { checks: [] as LocalCheckHit[], skipped: [] as LocalSkip[] };
+  // file text is read only when a Possible finding needs its check's line (a pack's own failures stay coverage)
+  const byPathFile = new Map(allFiles.map((f) => [f.path, f]));
+  const byPathText = (p: string): string | undefined => { try { return byPathFile.get(p)?.text; } catch { return undefined; } };
+  for (const x of rows) {
+    const at = { method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line };
+    // a handler whose body was not read (in another file, over a pack's read cap, unresolved) is listed, never passed
+    const code = x.r.bodyKnown ? x.r.code : x.r.sinkCode, masked = x.r.bodyKnown ? x.r.masked : x.r.sinkMasked;
+    if (code === undefined || masked === undefined || (!x.r.bodyKnown && !code)) { local.skipped.push({ ...at, reason: "body_not_read" }); continue; }
+    const s = handlerSinks(code, masked, x.r.lang ?? "js");
+    if (s.skipped) local.skipped.push({ ...at, reason: s.skipped });
+    const kinds = new Map<SinkKind, { weak: boolean; guardAt?: number }>(s.hits.map((h) => [h.kind, { weak: h.weak === true, guardAt: h.guardAt }]));
+    if (!x.r.lang && buildsSqlFromInput(code, masked)) kinds.set("sql_concat", { weak: false });
+    for (const [kind, k] of kinds) {
+      const guard = k.weak && k.guardAt !== undefined ? guardLocation(code, k.guardAt, x.r.sinkFile ?? x.r.file, x.r.file, x.r.line, byPathText) : null;
+      local.checks.push({ kind, ...at, ...(x.r.anyMethod ? { anyMethod: true } : {}), ...(k.weak ? { weak: true } : {}), ...(guard ? { guard } : {}) });
+    }
+  }
+
   uncovered.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) || a.line - b.line || a.reason.localeCompare(b.reason));
   const candidates = found.length + uncovered.filter((u) => u.reason !== "over_route_cap" && u.reason !== "over_size_cap").length;
   if (out.summary.routes.length + uncovered.length !== candidates) {
@@ -187,9 +251,33 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     stats: { candidates, summarised: out.summary.routes.length, notUnderstood: uncovered.length, filesRead: allFiles.length, filesSkipped: skipped.length },
     allRoutes: rows.map((x) => ({ method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line, facts: { h: "", method: x.r.method, shape: x.shape, ...x.facts } })),
     rawDeps: [...new Set([...pkg.deps.keys(), ...py.depTags, ...jvm.depTags, ...go.depTags, ...php.depTags, ...rs.depTags, ...net.depTags, ...(rb.detected ? rb.depTags : [])])].sort(),
-    localChecks: rows.filter((x) => x.r.bodyKnown && !x.r.lang && buildsSqlFromInput(x.r.code, x.r.masked))
-      .map((x) => ({ kind: "sql_concat" as const, method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line })),
+    localChecks: local.checks,
+    localSkipped: local.skipped,
+    anyMethod: rows.filter((x) => x.r.anyMethod).map((x) => ({ file: x.r.file, line: x.r.line })),
+    frameworkLabel: jsApp.framework === "unknown" && packName ? packFramework(allFiles, packName) : null,
   };
+}
+
+/**
+ * Where a guard-like check sits, as "file:line", for a Possible finding. The handler text has no file offsets, so the
+ * check's own line is looked up in the file the body came from (searching from the route's line first, since a body
+ * follows its route), then anywhere in that file. Never another file: a guard is never cited where it is not. null when
+ * the line is not found (the report then says "in this handler").
+ */
+export function guardLocation(code: string, at: number, bodyFile: string, routeFile: string, routeLine: number, textOf: (path: string) => string | undefined): string | null {
+  const ls = code.lastIndexOf("\n", at - 1) + 1;
+  let le = code.indexOf("\n", at); if (le < 0) le = code.length;
+  const want = code.slice(ls, Math.min(le, ls + 400)).trim();
+  const text = textOf(bodyFile);
+  if (!want || text === undefined) return null;
+  let from = 0;
+  if (bodyFile === routeFile) for (let n = 1; n < routeLine && from >= 0; n++) from = text.indexOf("\n", from) + 1 || -1;
+  let i = from > 0 ? text.indexOf(want, from) : -1;
+  if (i < 0) i = text.indexOf(want);
+  if (i < 0) return null;
+  let line = 1;
+  for (let j = text.indexOf("\n"); j >= 0 && j < i; j = text.indexOf("\n", j + 1)) line++;
+  return `${bodyFile}:${line}`;
 }
 
 /** Map a local repo. Same confinement as the MCP front door (resolveRepo + hardened git). */

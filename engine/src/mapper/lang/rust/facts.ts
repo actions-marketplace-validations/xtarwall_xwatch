@@ -75,6 +75,23 @@ const IDEMP = /idempotency|\bON CONFLICT\b|\bon_conflict\s*\(|\bFOR UPDATE\b|\bp
 interface BodyFacts { code: string; imps: string; body: ReturnType<typeof bodyChecks>; sig: boolean; authish: boolean; money: boolean; credits: boolean;
   ai: boolean; db: boolean; personal: boolean; creds: boolean; upload: boolean; validates: boolean; rate: boolean; idemp: boolean; ownerMention: boolean;
   owner: Map<string, boolean> }
+const AUTHISH_BODY_G = new RegExp(AUTHISH_BODY.source, "g");
+const AUTHISH_NOT_ROLE = /auth|Auth|login|Login|session|Session|token|Token|verify|Verify|permission|Permission|guard|Guard|protect|Protect|admin|Admin|jwt|Jwt|JWT|claims|Claims|identity|Identity|headers|HeaderMap|cookie|Cookie/;
+/** May the body hold a sign-in check? Not because of the handler's own name (`async fn verify_webhook(`), and a word
+ *  that says only "role" (a `role` field, a `RoleForm` struct) counts only when it is compared or called. One pass. */
+function rsAuthish(masked: string): boolean {
+  const own = /\bfn\s+(\w+)/.exec(masked);
+  const ownAt = own ? own.index + own[0].length - own[1].length : -1;
+  for (const m of masked.matchAll(AUTHISH_BODY_G)) {
+    const at = m.index!, t = m[0];
+    if (at === ownAt && t === own![1]) continue;
+    if (AUTHISH_NOT_ROLE.test(t)) return true;
+    if (/^\s*(?:==|!=|\(|\.\s*(?:eq|contains|matches|starts_with)\b)/.test(masked.slice(at + t.length, at + t.length + 40))) return true;
+    if (/(?:==|!=)\s*$/.test(masked.slice(Math.max(0, at - 8), at))) return true;
+  }
+  return false;
+}
+
 const BODY_MEMO = new Map<string, BodyFacts>();
 function bodyFacts(masked: string, code: string, imports: string[]): BodyFacts {
   const imps = imports.join("\n");
@@ -82,7 +99,7 @@ function bodyFacts(masked: string, code: string, imports: string[]): BodyFacts {
   if (hit && hit.code === code && hit.imps === imps) return hit;
   if (BODY_MEMO.size > 4096) BODY_MEMO.clear();
   const b: BodyFacts = {
-    code, imps, body: bodyChecks(masked, code), sig: SIG.test(masked), authish: AUTHISH_BODY.test(masked), money: MONEY.test(masked),
+    code, imps, body: bodyChecks(masked, code), sig: SIG.test(masked), authish: rsAuthish(masked), money: MONEY.test(masked),
     credits: CREDITS.test(masked), ai: AI.test(code) || (imports.some((x) => AI_IMPORT.test(x)) && /\b(?:openai|anthropic|client|model|generate\w{0,20}|chat)\b/i.test(masked)),
     db: DB_BY_ID.test(masked), personal: PERSONAL.test(masked) || PERSONAL_MODEL.test(masked), creds: CREDS.test(masked), upload: UPLOAD.test(masked),
     validates: VALIDATES.test(masked), rate: RS_RATE.test(masked), idemp: IDEMP.test(code), ownerMention: OWNER_MENTION.test(code), owner: new Map(),

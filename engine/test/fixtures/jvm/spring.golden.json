@@ -175,6 +175,21 @@
         "h": "r10",
         "method": "POST",
         "shape": [
+          "lit:other",
+          "lit:other"
+        ],
+        "guard": "session",
+        "ownerCheck": "unknown",
+        "touches": [],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r11",
+        "method": "POST",
+        "shape": [
           "lit:webhook",
           "lit:billing"
         ],
@@ -190,7 +205,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r11",
+        "h": "r12",
         "method": "POST",
         "shape": [
           "lit:webhook",
@@ -208,7 +223,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r12",
+        "h": "r13",
         "method": "GET",
         "shape": [
           "lit:other"
@@ -222,7 +237,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r13",
+        "h": "r14",
         "method": "POST",
         "shape": [
           "lit:other",
@@ -241,7 +256,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r14",
+        "h": "r15",
         "method": "POST",
         "shape": [
           "lit:other",
@@ -260,7 +275,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r15",
+        "h": "r16",
         "method": "GET",
         "shape": [
           "lit:other",
@@ -278,7 +293,7 @@
         "clientOnlyCheck": "unknown"
       },
       {
-        "h": "r16",
+        "h": "r17",
         "method": "GET",
         "shape": [
           "lit:other",
@@ -359,42 +374,48 @@
       "path": "/api/customers/:id/profile"
     },
     "r10": {
+      "file": "src/main/java/com/example/shop/LegacyController.java",
+      "line": 10,
+      "method": "POST",
+      "path": "/legacy/report"
+    },
+    "r11": {
       "file": "src/main/java/com/example/shop/WebhookController.java",
       "line": 24,
       "method": "POST",
       "path": "/webhooks/stripe-unsigned"
     },
-    "r11": {
+    "r12": {
       "file": "src/main/java/com/example/shop/WebhookController.java",
       "line": 35,
       "method": "POST",
       "path": "/webhooks/stripe"
     },
-    "r12": {
+    "r13": {
       "file": "src/main/kotlin/com/example/shop/HealthController.kt",
       "line": 8,
       "method": "GET",
       "path": "/health"
     },
-    "r13": {
+    "r14": {
       "file": "src/main/kotlin/com/example/shop/OrderController.kt",
       "line": 17,
       "method": "POST",
       "path": "/api/orders/:id/refund"
     },
-    "r14": {
+    "r15": {
       "file": "src/main/kotlin/com/example/shop/OrderController.kt",
       "line": 25,
       "method": "POST",
       "path": "/api/orders/:id/cancel"
     },
-    "r15": {
+    "r16": {
       "file": "src/main/kotlin/com/example/shop/OrderController.kt",
       "line": 36,
       "method": "GET",
       "path": "/api/orders/:id"
     },
-    "r16": {
+    "r17": {
       "file": "src/main/kotlin/com/example/shop/OrderController.kt",
       "line": 36,
       "method": "GET",
@@ -413,11 +434,6 @@
       "line": 31,
       "reason": "dynamic_path",
       "method": "GET"
-    },
-    {
-      "file": "src/main/java/com/example/shop/LegacyController.java",
-      "line": 10,
-      "reason": "any_method"
     }
   ]
 }

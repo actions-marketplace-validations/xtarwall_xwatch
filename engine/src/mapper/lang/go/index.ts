@@ -233,7 +233,7 @@ export function mapGo(files: RepoFile[]): GoMapResult {
   const dmux = () => { if (defaultMux < 0) defaultMux = newNode("nethttp", true); return defaultMux; };
   /** declaration key -> the routers it returns */
   const returnedBy = new Map<string, number[]>();
-  interface RouteRec { node: number; gf: GoFile; pos: number; verb: string; methodArg: Span | null; path: Span | null; handlers: Span[]; mwArgs: Span[] }
+  interface RouteRec { node: number; gf: GoFile; pos: number; verb: string; methodArg: Span | null; mount?: boolean; path: Span | null; handlers: Span[]; mwArgs: Span[] }
   interface Link { decl: FuncDecl; child: number | null; parent: number | null; prefix: string | null; pos: number; file: string; line: number; mw: Pieces; fallback: RouteRec | null }
   const pendingLinks: Link[] = [];
   const callSites: { key: string; arg: number; node: number; pos: number; file: string }[] = [];
@@ -630,7 +630,7 @@ export function mapGo(files: RepoFile[]): GoMapResult {
           else {
             const st = args[1] ? m.slice(args[1].start, Math.min(args[1].end, args[1].start + 200)).trim() : "";
             if (st && !stdOrFramework(gf, st) && !(/^([A-Za-z_]\w*)\./.test(st) && resolveCall(gf, fn, vt, /^([\w.]+)/.exec(st)![1]).external)) opaqueMount = true;
-            routes.push({ node: cur, gf, pos: metAt, verb: "ANY", methodArg: null, path: args[0] ?? null, handlers: args[1] ? [args[1]] : [], mwArgs: [] });
+            routes.push({ node: cur, gf, pos: metAt, verb: "ANY", methodArg: null, path: args[0] ?? null, handlers: args[1] ? [args[1]] : [], mwArgs: [], mount: true });
           }
         }
         // continue the chain?
@@ -784,20 +784,31 @@ export function mapGo(files: RepoFile[]): GoMapResult {
 
   // a Use() inside a helper that receives the router (middlewares.Register(r)) may guard the helper's siblings too: it
   // reaches the router it was passed as a weak use (blocks a "none", never sets a guard)
+  // The carried mark is one bit (weak text folds to one "?"), so it is spread in ONE linear pass over the whole graph,
+  // not one walk per helper (a 6,000-helper chain made that 6,000 x 256 steps). A node takes the mark when a helper
+  // other than itself reaches it through parameter routers; each node keeps at most two distinct origins (enough to
+  // tell "only itself, round a cycle" from "someone else"), so every node is visited at most twice. No depth cap: the
+  // mark may only turn a "none" into "unknown", so spreading further is the safe side.
   const paramSet = new Set(paramNode.values());
+  const CARRIED: Use = { pos: Number.MAX_SAFE_INTEGER, file: "", mw: OVERFLOW, scoped: true };
+  const origins = new Map<number, number[]>();
+  const carriedOn = new Set<number>();
+  const cq: { p: number; from: number }[] = [];
   for (const n of paramSet) {
     if (!nodes[n].uses.length) continue;
-    const carried: Use = { pos: Number.MAX_SAFE_INTEGER, file: "", mw: nodes[n].uses.slice(0, MAX_USES).reduce((acc, u) => join2(acc, asWeak(u.mw)), EMPTY), scoped: true };
-    if (carried.mw === EMPTY) continue;
-    const seen = new Set<number>([n]);
-    const queue = nodes[n].edges.map((e) => e.parent);
-    for (let i = 0; i < queue.length && i < 256; i++) {
-      const p = queue[i];
-      if (seen.has(p)) continue;
-      seen.add(p);
-      nodes[p].uses.push(carried);
-      if (paramSet.has(p)) queue.push(...nodes[p].edges.map((e) => e.parent));
-    }
+    let weak = false;
+    for (let i = 0; i < nodes[n].uses.length && i < MAX_USES && !weak; i++) weak = asWeak(nodes[n].uses[i].mw) !== EMPTY;
+    if (!weak) continue;
+    for (const e of nodes[n].edges) cq.push({ p: e.parent, from: n });
+  }
+  for (let i = 0; i < cq.length; i++) {
+    const { p, from } = cq[i];
+    const o = origins.get(p) ?? [];
+    if (o.length >= 2 || o.includes(from)) continue;
+    o.push(from);
+    origins.set(p, o);
+    if (from !== p && !carriedOn.has(p)) { carriedOn.add(p); nodes[p].uses.push(CARRIED); }
+    if (paramSet.has(p)) for (const e of nodes[p].edges) cq.push({ p: e.parent, from });
   }
 
   /* ---------------- prefixes ---------------- */
@@ -923,13 +934,16 @@ export function mapGo(files: RepoFile[]): GoMapResult {
     } else if (r.verb !== "ANY") methods = [r.verb];
 
     const h: Resolved = r.handlers.length ? resolveHandler(r.gf, r.handlers[0]) : { code: "", masked: "", bodyKnown: false, mw: EMPTY, imports: r.gf.importPaths };
+    let anyMethod = false;
     if (!methods.length) {
       // no method in the pattern (net/http) or every method (Any / All / chi Handle): a method check in the body may say which
       let bm: string[] | null = null;
       const ref: object = (h as Resolved).ref ?? h;
       if (h.bodyKnown) { if (methodsMemo.has(ref)) bm = methodsMemo.get(ref)!; else { bm = bodyMethods(h.masked, h.code); methodsMemo.set(ref, bm); } }
-      if (!bm || !bm.length) { cover(file, line, "any_method"); continue; }
-      methods = bm;
+      // none: the handler answers every method, POST included, so it is checked as a POST route (not dropped)
+      // (a sub-router handed to Mount is not a handler: it keeps its "any method" entry)
+      if ((!bm || !bm.length) && r.mount) { cover(file, line, "any_method"); continue; }
+      if (!bm || !bm.length) { methods = ["POST"]; anyMethod = true; } else methods = bm;
     }
     const routeMw = join2(mwOf(r.gf, r.mwArgs), h.mw);
     const routeKey = routeMw === EMPTY ? "" : routeMw.posMasked + "\u0001" + routeMw.weak + "\u0001" + routeMw.clear + "\u0001" + routeMw.posCode;
@@ -947,7 +961,7 @@ export function mapGo(files: RepoFile[]): GoMapResult {
         const segments = full.split("/").filter((x) => x !== "" && x !== "{$}").map((x) => (x === "+" ? "*" : x));
         const shape = shapeOf(segments);
         const facts = goHandlerFacts({ method: meth as Method, shape, segments, code: h.code, masked: h.masked, wrapMasked: "", wrapCode: "", wrapClear: "", weakMasked: "", imports: h.imports, bodyKnown: h.bodyKnown, bodyRef: (h as Resolved).ref ?? h }, sig, wrap);
-        found.push({ file, line, method: meth as Method, segments, code: h.code, masked: h.masked, wrappers: "", imports: h.imports, bodyKnown: h.bodyKnown, facts, lang: "go" });
+        found.push({ file, line, method: meth as Method, segments, code: h.code, masked: h.masked, wrappers: "", imports: h.imports, bodyKnown: h.bodyKnown, facts, lang: "go", ...(anyMethod ? { anyMethod } : {}) });
       }
     }
   }

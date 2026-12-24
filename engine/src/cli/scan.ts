@@ -183,6 +183,18 @@ export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo
     const r = await watch.scan({ repoPath: args.repo, baseRef, active: args.active || undefined });
     const raw = watch.rawFindings();
     const confirmed = r.counts.confirmed;
+    // nothing changed (or a first commit with nothing to compare): say so plainly, so an empty scan never reads as
+    // "all clear". The exit code is unchanged for CI.
+    let nothingLine: string | undefined;
+    if ((Number(r.changed.count) | 0) === 0) {
+      const firstCommit = r.against === "empty" ||
+        (baseRef === undefined && !(await git(resolved.top, ["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"]).then(() => true, () => false)));
+      nothingLine = firstCommit
+        ? "nothing to compare: this is the repo's first commit, so the change scan checked nothing. Run `xwatch check` to check the whole app."
+        : baseRef === undefined
+          ? "no uncommitted changes, so the change scan checked nothing. Pass --base <branch> to scan a branch's changes, or run `xwatch check` to check the whole app."
+          : `nothing changed since ${baseRef}, so the change scan checked nothing. Run \`xwatch check\` to check the whole app.`;
+    }
     // infrastructure as code: local, read-only, never part of the exit code; a failure here never fails the scan
     const infra: IacReport | null = args.onlyProven ? null : await scanIac(resolved).catch(() => null);
     // SARIF is proven-only unless the caller opts in (REVIEW-XWIAC M6): every SARIF result is an alert in code scanning
@@ -207,6 +219,7 @@ export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo
       if (r.mode === "passive" && r.affectedCandidates > 0) {
         md += "\n\n_Passive run: no proof of concept was executed, so nothing here could be Confirmed._";
       }
+      if (nothingLine) md += `\n\nℹ️ ${nothingLine.replace(/^n/, "N")}`;
       await writeOut(args.comment, md + "\n");
     }
 
@@ -221,6 +234,7 @@ export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo
     if (args.json) {
       const inf = infra && (infra.filesRead > 0 || infra.findings.length > 0) ? { infra: { detectedNotProven: true, filesRead: infra.filesRead, formats: infra.formats, findings: infra.findings, notUnderstood: infra.notUnderstood } } : {};
       io.stdout(JSON.stringify({ ...r, exitCode: code, ...inf }) + "\n");
+      if (nothingLine) io.stderr(`xwatch scan: note: ${nothingLine}\n`); // stdout stays pure JSON
     } else {
       const c = r.counts;
       io.stdout(
@@ -228,6 +242,7 @@ export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo
           `confirmed ${c.confirmed}, suspected ${c.suspected}, no issue ${c.no_issue}, not assessed ${c.not_assessed}; ` +
           `ledger ${r.ledger.valid ? "verified" : "BROKEN"}\n`,
       );
+      if (nothingLine) io.stdout(`${nothingLine.replace(/^n/, "N")}\n`);
       if (infra && infra.filesRead > 0) {
         // counts per rule and the fix, in our own words only: no file names or other repo text in a CI log
         io.stdout(`Infrastructure as code: ${infra.findings.length} detected, not proven (${infra.filesRead} file(s) read, ${infra.notUnderstood.length} not understood); file and line in --sarif, --json or \`xwatch check\`\n`);

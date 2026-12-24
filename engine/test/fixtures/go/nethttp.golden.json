@@ -166,6 +166,21 @@
       },
       {
         "h": "r10",
+        "method": "POST",
+        "shape": [
+          "lit:other",
+          "lit:other"
+        ],
+        "guard": "none",
+        "ownerCheck": "unknown",
+        "touches": [],
+        "validatesInput": "unknown",
+        "rateLimited": "no",
+        "idempotency": "unknown",
+        "clientOnlyCheck": "unknown"
+      },
+      {
+        "h": "r11",
         "method": "DELETE",
         "shape": [
           "lit:admin",
@@ -247,17 +262,18 @@
     },
     "r10": {
       "file": "main.go",
+      "line": 37,
+      "method": "POST",
+      "path": "/api/anything"
+    },
+    "r11": {
+      "file": "main.go",
       "line": 41,
       "method": "DELETE",
       "path": "/admin/users/{id}"
     }
   },
   "coverage": [
-    {
-      "file": "main.go",
-      "line": 37,
-      "reason": "any_method"
-    },
     {
       "file": "main.go",
       "line": 38,

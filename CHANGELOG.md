@@ -1,6 +1,46 @@
 # Changelog
 
-## Unreleased
+## 0.2.6 (24 December 2026)
+
+- **`xwatch check` finds the real holes on ten stacks, offline.** A test app per stack (Express, Flask, FastAPI, Go
+  net/http, Gin, Spring, Laravel, Sinatra, Axum, ASP.NET Core minimal API) with four holes: an unauthenticated admin
+  role change, request input reaching a shell, request input used as an outbound URL and an unauthenticated read of a
+  person's record by id. All four are found on every stack, and each safe twin (sign-in check, allow-listed URL,
+  argument list, owner-scoped query) gives 0 high findings (its allow-listed fetch is shown as Possible). Before this, the Express app showed 1 of 4 and Go net/http routes
+  were not checked.
+- **New local code checks, run on every language pack:** command injection (CWE-78), server-side request forgery
+  (CWE-918), path traversal (CWE-22) and SQL joined from request input (CWE-89; on packs other than JavaScript /
+  TypeScript only text joined inside the query call or in a one-line assignment is seen: multi-line concatenation,
+  `sql +=` and `StringBuilder` are not detected yet).
+  They read the handler's own code on your machine ("same handler, simple flow"), say "looks like" and are Suspected.
+  They fail closed: a guard-like check they recognise (an allow-list check, `basename`, a base-folder check) never
+  clears a finding; it makes it **Possible** (medium, never high): "Possible: a check was seen at <file:line>; confirm
+  it covers this call." Only forms safe by their shape say nothing (an argument list with a literal program and no
+  shell, a query with parameters, no request input). A handler they cannot read (over 256 KB, or a call that never closes)
+  is listed under "Not assessed", and so is a handler whose body they did not read (in another file, over a pack's read
+  cap); an Express handler exported by another repo file (`ctrl.ping`, `require("./ctrl").ping`) is followed one step.
+  A deny-list name does not even make SSRF Possible. An explicit `sh -c` is read on every pack, Kotlin constructors
+  without `new`, a program name taken from the request, a .NET `ProcessStartInfo { FileName, Arguments }` initializer,
+  Ruby `%w[..].push(h).join(" ")`, and Java `URI.create(x).toURL().openStream()` / `new HttpGet(..)`. The checks stay
+  linear on large handlers (tables built once per handler). Tested on the ten stacks above for CWE-78 and CWE-918, on
+  JavaScript / TypeScript and Python for CWE-22, on JavaScript / TypeScript for CWE-89, plus the forms in
+  engine/test/xw4-review.test.ts and engine/test/xw5-possible.test.ts.
+- **Routes that answer every method are checked as POST routes, not skipped:** Go `HandleFunc` / `Handle` without a
+  method and gin `Any`, Django function views, Spring `@RequestMapping` without a method (decided for every method; the
+  weakest answer wins), axum `any`, Next.js Pages API handlers with no method check, Laravel `Route::any`, ASP.NET Core
+  `Map`, Rails `match ..., via: :all` and actix `web::resource(..).to(h)` / `web::route().to(h)`. The finding says "this
+  handler answers every method". chi `Mount`, ASP.NET Core middleware branches and fallbacks stay listed.
+- **The report names the framework** for Python, Go, Java / Kotlin, PHP, Rust, C# and Ruby apps (Flask, FastAPI,
+  Django, Gin, chi, Spring, Laravel, Axum, ASP.NET Core, Rails, Sinatra, ...) instead of "framework not recognised". The
+  summary sent to the brain is unchanged (schema v1, framework `unknown`).
+- **A handler's own name is never read as a sign-in guard** in Python (`verify_webhook`, `get_current_user`,
+  `validate_api_key`) or Java (`verifyWebhook`, `validateApiKey`, after any annotations): with no check inside they are
+  unguarded.
+- **An any-method route that may only read** gets "This route reads or changes sensitive data ..." instead of "changes".
+- **`xwatch scan` with nothing to scan says so in one line** (no uncommitted changes, nothing changed since the base, or
+  a first commit) and points to `xwatch check`, so an empty scan never reads as "all clear". The exit code is unchanged.
+- **Faster on large C# files:** a file with thousands of minimal-API routes on one `app` maps in tens of milliseconds
+  instead of seconds (a parameter lookup was repeated per route).
 
 ## 0.2.5 (17 December 2026)
 
