@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.2.8 (24 December 2026)
+
+- Mapper (PHP): a call inside PHP string interpolation (`"{$this->runPing($h)}"`, `"${system($h)}"`,
+  `"{${system($h)}}"`, in double quotes, backticks and heredocs) is now read with the PHP lexer like the other
+  languages' templates (it was silently never read); single quotes and nowdocs stay quiet, an even run of backslashes
+  before `{$` no longer hides a real interpolation, and one that cannot be lined up with input lists the route as not
+  fully checked.
+- Mapper (PHP): the backtick operator (`` `ping {$h}` ``, `` `ping $h` ``) runs a shell command like `shell_exec` and is
+  now a command-injection finding when request input reaches it (it was silent); a backtick command that never closes,
+  with input, lists the route. Inside interpolation, `\{` before `${` no longer hides the `${`, input written past the
+  read window of an interpolation that does not close lists the route, a quoted string spanning lines no longer closes
+  the interpolation early, and a call split by a line break or a comment (`$this->f\n($h)`) is read or listed; `"${h}"`
+  counts as the variable `$h`.
+- Mapper (PHP): a request superglobal read inside a double-quoted string, heredoc or backtick command (`"ping $_GET[h]"`,
+  `"{$_GET['h']}"`, `"${_GET['h']}"`, also `$_POST`, `$_REQUEST`, `$_COOKIE`) now counts as request input (it was
+  silent when nothing else in the handler read the request), and `"${q['h']}"` counts as an element of `$q`. Inside an
+  interpolation a backtick string holding `}` no longer closes it early, and one that a comment holding `}` closed early
+  lists the route when input follows anywhere in the literal.
+- Mapper: a compound write carries input into the name it writes (`$c .= $h`, `$c ??= $h`, `c += req.query.h`, `|=`,
+  `&=`, `^=`, `||=`, `&&=`); `$c = 'ping'; $c .= $h;` then `shell_exec("ping $c")` in a closure was silent, and
+  `shell_exec($c)` after it is now a certain finding instead of a possible one.
+- Mapper (JVM): the pom.xml dependency reader is one linear scan (a 512 KB `<dependency>` flood took about 200 ms
+  locally and up to 1 s on CI runners; now about 3 ms), with the same results.
+- Mapper (PHP): a request superglobal read inside a string is now seen by every check, not only the direct one: SQL
+  text fed piece by piece (`$sql .= " AND id = $_GET[id]"`, then `DB::select($sql)`), a same-file helper called with no
+  arguments that reads `$_GET` inside a string or backtick command, and a file path (`"/srv/files/$_GET[f]"` is now a
+  certain path finding, not a possible one). SQL text fed with `"${h}"` counts as fed with `$h`.
+- Mapper (PHP): after an interpolation that cannot be read with certainty (one holding a comment), later
+  interpolations in the same string are still read (`"{$this->f(/* c */ 'x')} {$this->q()}"` with `q()` reading the
+  request was silent).
+- Mapper: a compound write may break the line after its operator (`$c .=\n $h;`, `c +=\n req.query.h`), and its
+  right-hand side is read to the end of the statement, continued lines included (`$c .= '-c 1 ' .\n $h;`); SQL text
+  fed with `.=` / `+=` across such a line break is read the same way.
+
+## 0.2.7 (24 December 2026)
+
+- Mapper: a sink inside a NESTED string template whose input name is not the first identifier is now found (the template seed also takes every tainted identifier in the raw interpolation text).
+
+- **Last round on string templates, Ruby calls and defaults (never silent when unsure):** a sink written inside a
+  string template (`"${Runtime.getRuntime().exec(cmd)}"`, Ruby `"#{system(..)}"`, Python `f"{os.system(..)}"`) is
+  checked like any other code, with or without helpers; Kotlin raw `"""` and Python `f"""` templates are read across
+  lines, and a call on input inside a literal whose kind cannot be told (a Ruby heredoc or `%Q(..)`, a C# `$$"""` raw
+  string) lists the route as not fully checked; interpolations are read with each language's own lexer (a Python `//`
+  is division) and an unbalanced one carrying input is listed; a Ruby keyword argument to a method with no keyword
+  parameter goes to the options hash, never to a positional parameter that shares its name; Ruby calls without
+  brackets continue after a trailing operator or a next line starting with `.` / `&.`, `self.f x` is followed, and an
+  ambiguous first argument carrying input (`run_ping -h`) is listed; a Java / Kotlin arrow arm assigning a name declared
+  with no initializer (`String sql;`, `val sql: String`) or a handler parameter is read; parameter defaults run in
+  order, so a default carrying input (`cmd = "ping " + h`, or one reading the request) feeds later defaults and the body.
+- **Fix round on the last three misses (Ruby, Kotlin, all template strings):** a Ruby keyword argument that no keyword
+  parameter or `**opts` takes now goes to the implicit options hash, the last positional parameter
+  (`def run_ping(host, opts = {})`), instead of listing the route as not fully checked; a call inside a string template
+  (`val o: String = "${ping(h)}"` in a bodiless Kotlin class, Ruby `"#{ping(h)}"`, Python `f"{ping(h)}"`, C#
+  `$"{Ping(h)}"`) is read as code, in parameter defaults and in bodies alike (single-quoted Ruby and plain Python strings
+  never interpolate and stay quiet); a Ruby call without brackets at a statement start (`run_ping params[:h]`,
+  `f "x", target: h`, `out = run_ping h`) is followed when the file defines it, while `puts "x"` and `render json: x` are
+  never followed unless the file defines them.
+- **Three more silent misses closed (JVM, Ruby, JavaScript):** a Ruby keyword argument at a helper call
+  (`run_ping("x", target: params[:h])`) goes to its named keyword parameter or to `**opts` (before, it was handed to
+  `*rest` and the command in the helper was missed); a Java arrow switch arm (`case "one" -> sql = sql + id;`) and a
+  Kotlin `when` arm count as statements, so SQL joined there is found; a call in a parameter's default expression
+  (`class S(val h: String, val o: String = ping(h))`, JavaScript `function svc(h, o = ping(h))`, Ruby `o = ping(h)` and
+  `target: ping(h)`) is
+  followed with the input it is handed, while annotations in the parameter list (`@JsonProperty("id")`) are never read
+  as calls.
+- **Nine more stacks have their own stranger test app:** chi, Echo and Fiber (Go), Django, Symfony, Ktor, actix-web,
+  Rails and ASP.NET Core controllers, each with the same four holes and a safe twin. All four holes are found on every
+  one, and each safe twin gives 0 high findings (its allow-listed fetch is shown as Possible). Fixes they drove: a Rails
+  action's own name (`def set_role`) no longer reads as a sign-in check; Ruby backtick commands, Kotlin `"$name"`
+  templates, Ktor `HttpClient` calls and Symfony `$this->client->request(method, url)` are read; personal-data reads are
+  seen through Django cursors, Doctrine DBAL fetch calls and plain JDBC; a Possible finding on a Django view or a Rails
+  action names its check's line in the view / controller file.
+- **SQL joined from request input over several statements (CWE-89), on every language pack:** `sql +=`, PHP `.=`,
+  Ruby `<<`, a concatenation spread over several lines, StringBuilder / StringBuffer / strings.Builder / `push_str` /
+  a list of parts fed piece by piece, and text built over several statements (f-string, `format`, `Sprintf`,
+  `String.format`, `format!`), reaching a query call in the same handler. Placeholders with a separate parameter list
+  stay quiet. JDBC `prepareStatement(text)` is now a query call. The reading has a fixed budget per handler; past it
+  the route is listed under "Not assessed", never passed.
+- **Request input handed to a same-file helper function is followed, on every pack:** the helper is read with the
+  parameters its caller fed input to (same checks as a handler body), and its own helper calls the same way, up to 3
+  deep and 8 helper bodies per handler. A tainted call past that budget lists the route under "Not assessed" with the
+  reason, never as clean. A literal argument stays quiet; an allow-list check in the handler still makes a helper's
+  SSRF finding Possible.
+
 ## 0.2.6 (24 December 2026)
 
 - **`xwatch check` finds the real holes on ten stacks, offline.** A test app per stack (Express, Flask, FastAPI, Go
@@ -11,7 +95,7 @@
 - **New local code checks, run on every language pack:** command injection (CWE-78), server-side request forgery
   (CWE-918), path traversal (CWE-22) and SQL joined from request input (CWE-89; on packs other than JavaScript /
   TypeScript only text joined inside the query call or in a one-line assignment is seen: multi-line concatenation,
-  `sql +=` and `StringBuilder` are not detected yet).
+  `sql +=` and `StringBuilder` are not detected yet; detected since Unreleased, see above).
   They read the handler's own code on your machine ("same handler, simple flow"), say "looks like" and are Suspected.
   They fail closed: a guard-like check they recognise (an allow-list check, `basename`, a base-folder check) never
   clears a finding; it makes it **Possible** (medium, never high): "Possible: a check was seen at <file:line>; confirm

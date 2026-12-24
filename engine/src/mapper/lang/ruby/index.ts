@@ -235,7 +235,7 @@ const defText = (d: Def) => text(d.file, d.start, d.end);
 
 type Resolved = ClassInfo | null | "ambiguous";
 type Find = (n: string) => Def | null | "ambiguous";
-interface Memo { chain: Chain; body: { code: string; masked: string }; bodyKnown: boolean; hc: { guards: RbGuard[]; code: string; masked: string } }
+interface Memo { chain: Chain; body: { code: string; masked: string }; bodyKnown: boolean; file?: string; hc: { guards: RbGuard[]; code: string; masked: string } }
 
 interface Ctx {
   files: Map<string, RbFile>;
@@ -348,14 +348,14 @@ function segsOf(path: string): string[] {
 
 /** push a route with its facts; past the expansion cap, list the statement as not understood instead. */
 function emit(ctx: Ctx, at: { file: string; line: number }, method: Method, segs: string[], h: {
-  code: string; masked: string; extraCode: string; extraMasked: string; guards: RbGuard[]; bodyKnown: boolean; rateYes: boolean; authz: boolean;
+  code: string; masked: string; extraCode: string; extraMasked: string; guards: RbGuard[]; bodyKnown: boolean; rateYes: boolean; authz: boolean; sinkFile?: string;
 }): void {
   if (ctx.count >= MAX_EXPANDED) { coverOnce(ctx, at.file, at.line, "mount_unresolved", method); return; }
   ctx.count++;
   const shape = shapeOf(segs);
   const params = segs.filter((s) => s.startsWith(":") || s.startsWith("*")).map((s) => s.slice(1)).filter((s) => /^\w{1,64}$/.test(s));
   const facts = rbHandlerFacts({ method, shape, segments: segs, params, ...h, guards: [...h.guards, ...ctx.globals] }, ctx.sig);
-  ctx.found.push({ file: at.file, line: at.line, method, segments: segs, code: h.code, masked: h.masked, wrappers: "", imports: [], bodyKnown: h.bodyKnown, facts, lang: "ruby", ...(method === "POST" && ctx.anyAt?.has(`${at.file}:${at.line}`) ? { anyMethod: true } : {}) });
+  ctx.found.push({ file: at.file, line: at.line, method, segments: segs, code: h.code, masked: h.masked, wrappers: "", imports: [], bodyKnown: h.bodyKnown, facts, lang: "ruby", ...(method === "POST" && ctx.anyAt?.has(`${at.file}:${at.line}`) ? { anyMethod: true } : {}), ...(h.sinkFile && h.sinkFile !== at.file ? { sinkFile: h.sinkFile } : {}) });
 }
 
 const DEF_KIND = new WeakMap<Def, GuardKind>();
@@ -549,7 +549,7 @@ function memoFor(ctx: Ctx, cls: ClassInfo, action: string, root: string): Memo {
     const chain = chainFor(ctx, cls, action, root);
     const d = chain.find(action);
     const body = d ? defText(d) : { code: "", masked: "" };
-    m = { chain, body, bodyKnown: !!d, hc: d ? helperCalls(body, chain.find, action) : { guards: [], code: "", masked: "" } };
+    m = { chain, body, bodyKnown: !!d, ...(d ? { file: d.file.path } : {}), hc: d ? helperCalls(body, chain.find, action) : { guards: [], code: "", masked: "" } };
     byAction.set(action, m);
   }
   return m;
@@ -559,7 +559,7 @@ function railsRoute(ctx: Ctx, rc: RailsCtx, at: { file: string; line: number }, 
   // past the cap nothing is worked out: the site is listed
   if (ctx.count >= MAX_EXPANDED) { coverOnce(ctx, at.file, at.line, "mount_unresolved", method); return; }
   const guards = [...sc.guards];
-  let body = { code: "", masked: "" }, extraCode = "", extraMasked = "", bodyKnown = false, rate = false, authz = false;
+  let body = { code: "", masked: "" }, extraCode = "", extraMasked = "", bodyKnown = false, rate = false, authz = false, sinkFile: string | undefined;
   const r = ctrl ? resolveConst(ctx, ctrl.replace(/^\//, "").split("/").map(camel).join("::") + "Controller", [], rc.root) : null;
   const cls = r && r !== "ambiguous" ? r : null;
   if (!cls || !action) guards.push(MAYBE);
@@ -567,9 +567,9 @@ function railsRoute(ctx: Ctx, rc: RailsCtx, at: { file: string; line: number }, 
     const m = memoFor(ctx, cls, action, rc.root);
     guards.push(...m.chain.guards, ...m.hc.guards);
     extraCode = m.chain.extraCode + m.hc.code; extraMasked = m.chain.extraMasked + m.hc.masked;
-    rate = m.chain.rate; authz = m.chain.authz; body = m.body; bodyKnown = m.bodyKnown;
+    rate = m.chain.rate; authz = m.chain.authz; body = m.body; bodyKnown = m.bodyKnown; sinkFile = m.file;
   }
-  emit(ctx, at, method, segs, { ...body, extraCode, extraMasked, guards, bodyKnown, rateYes: rate, authz });
+  emit(ctx, at, method, segs, { ...body, extraCode, extraMasked, guards, bodyKnown, rateYes: rate, authz, ...(sinkFile ? { sinkFile } : {}) });
 }
 
 function walkRoutes(ctx: Ctx, rc: RailsCtx, rf: RbFile, from: number, to: number, sc: Scope, depth: number): void {
