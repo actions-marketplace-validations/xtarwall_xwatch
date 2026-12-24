@@ -548,6 +548,15 @@ const BUILD = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\.|->)[ \t]*(?:append|Append
 /** the query text read back from a builder or a holder: `sb.toString()`, `b.String()`, `sb.ToString()`, `&q`, `q.as_str()`. */
 const READ_BACK = /^&?\s*(\$?[A-Za-z_]\w*)(?:\s*(?:\.|->)\s*(?:toString|String|ToString|to_string|as_str|toSql|getSQL|join)\s*\(\s*\))?$/;
 const MULTI_LINES = 30, MULTI_CHARS = 4000;
+/** a bare reassignment at a statement start (`sql = sql + " WHERE id = " + id`) on the packs whose assignment table only
+ *  reads declarations (JVM, .NET, Rust); never `==` or `=>`, never `this.x =` or `a.b =`. */
+const BARE_SET = /(?:^|[;{}])[ \t]*([A-Za-z_]\w*)[ \t]*=(?![=>])/gm;
+
+/** What the multi-statement reading found, read by the query-call loop. `charge` spends the shared reading budget (each
+ *  query call's text, before it is read: nested calls stay linear). partial = past the budget; unsure = a query call's
+ *  text uses a name whose statement was read only in part (cut at MULTI_LINES / MULTI_CHARS or a bracket that never
+ *  closes in the window), so the route is listed as not fully checked rather than clean. */
+interface SqlMulti { reaches: (q: { code: string; masked: string }) => boolean; charge: (n: number) => boolean; readonly partial: boolean; readonly unsure: boolean }
 
 /**
  * SQL text built over several statements (XW8, CWE-89 on the language packs): a name that holds SQL text (assigned a
@@ -556,75 +565,107 @@ const MULTI_LINES = 30, MULTI_CHARS = 4000;
  * over several lines (a trailing `+` / `.` / `||`, a leading `+` / `.`, a parenthesised join). The query call is hit
  * when its text is such a name (as itself, `&q`, `sb.toString()`, `b.String()`...), or a holder joined inline
  * (`execute(sql % uid)`). Parameters stay quiet: `sql += " AND owner_id = ?"` feeds no input to the text.
- * Linear: each statement is read once per pass (two passes, so a holder set later in a loop still counts), and the
- * reading has a fixed budget; past it the handler is listed as not fully read (`partial`), never silently passed.
+ * XW9: a local taint set follows fragments fed input and assembled later (`cond += uid; q = "..." + cond`), and a name
+ * assigned from a joined one is joined (`q = sb.toString()`, `q = " ".join(parts)`); passes repeat until nothing changes
+ * (at most 4). Linear: each statement is read once, each pass costs its names, and everything is charged to one fixed
+ * budget; past it the handler is listed as not fully read (`partial`), never silently passed.
  */
-function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): { reaches: (q: { code: string; masked: string }) => boolean; partial: boolean } {
-  const { code, masked, table, taint, R, lang } = ctx;
-  let budget = 4 * masked.length + 100_000, partial = false;
+function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): SqlMulti {
+  const { code, masked, table, R, lang } = ctx;
+  const st = { budget: 4 * masked.length + 100_000, partial: false, unsure: false };
+  /** set by span: the statement was cut before its real end. */
+  let cut = false;
   /** exclusive end of the statement starting at `from`, continuation-aware and bounded. */
   const span = (from: number): number => {
+    cut = false;
     const lim = Math.min(masked.length, from + MULTI_CHARS);
     let lines = 0;
     for (let i = from; i < lim; i++) {
-      if (--budget < 0) { partial = true; return Math.min(lim, i + 1); }
+      if (--st.budget < 0) { st.partial = true; cut = true; return Math.min(lim, i + 1); }
       const ch = masked[i];
-      if (ch === "(" || ch === "[" || ch === "{") { const j = table[i]; if (j > i && j < lim) { i = j; continue; } return lim; }
+      if (ch === "(" || ch === "[" || ch === "{") { const j = table[i]; if (j > i && j < lim) { i = j; continue; } cut = true; return lim; }
       if (ch === ";" || ch === ")" || ch === "]" || ch === "}") return i;
       if (ch === "\n") {
         let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
         let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
         const prev = b >= from ? masked[b] : "", next = f < lim ? masked[f] : "";
         const cont = /[+.|\\,(&]/.test(prev) || (/[+.|?]/.test(next) && !(next === "." && masked[f + 1] === "."));
-        if (!cont || ++lines > MULTI_LINES) return i;
-        budget -= f - i; i = f - 1;
+        if (!cont) return i;
+        if (++lines > MULTI_LINES) { cut = true; return i; }
+        st.budget -= f - i; i = f - 1;
       }
     }
+    if (lim < masked.length) cut = true;
     return lim;
   };
   const piece = (s: number, e: number) => ({ code: code.slice(s, e), masked: masked.slice(s, e) });
   const tokens = (m: string) => [...m.matchAll(lang === "php" ? PHP_VAR : TOKEN)].map((t) => t[0]);
+  /** every name an expression may use (the same reads as usedTaint), for Set lookups in each pass. */
+  const namesIn = (p: { code: string; masked: string }): string[] => {
+    const out = new Set<string>();
+    for (const m of p.masked.matchAll(TOKEN)) out.add(m[0]);
+    for (const m of p.code.matchAll(INTERP)) out.add(m[1]);
+    if (lang === "php") for (const m of p.code.matchAll(PHP_VAR)) out.add(m[0]);
+    if (lang === "jvm") for (const m of p.code.matchAll(KT_TEMPLATE)) out.add(m[1]);
+    return [...out];
+  };
   const joinOp = (p: { code: string; masked: string }) => JOIN_OP.test(p.masked) || /\bf["']|\$"|#\{|\$\{/.test(p.code)
     || (lang === "php" && (PHP_DOT.test(p.masked) || /"[^"\n]*\$\w+/.test(p.code))) || (lang === "jvm" && /"[^"\n]*\$[A-Za-z_]/.test(p.code));
-  type Ev = { at: number; name: string; kind: "set" | "feed"; text: { code: string; masked: string } };
+  type Ev = { at: number; name: string; kind: "set" | "feed"; cut: boolean; sql: boolean; src: boolean; join: boolean; names: string[]; toks: string[] };
   const evs: Ev[] = [];
+  const add = (at: number, name: string, kind: Ev["kind"], s: number) => {
+    const e = span(s), text = piece(s, e);
+    st.budget -= e - s;
+    evs.push({ at, name, kind, cut, sql: SQL_TEXT.test(text.code), src: R.source.test(text.masked), join: joinOp(text), names: namesIn(text), toks: tokens(text.masked) });
+  };
   for (const a of ctx.assigns) {
     const names = a.lhs.split(",").map((t) => t.trim()).filter((n) => IDENT.test(n) || /^\$\w+$/.test(n));
-    if (names.length === 1) evs.push({ at: a.index, name: names[0], kind: "set", text: piece(a.rhsAt, span(a.rhsAt)) });
+    if (names.length === 1) add(a.index, names[0], "set", a.rhsAt);
   }
-  for (const m of masked.matchAll(AUG)) {
-    const s = m.index! + m[0].length;
-    evs.push({ at: m.index!, name: m[1], kind: "feed", text: piece(s, span(s)) });
-  }
-  for (const m of masked.matchAll(BUILD)) {
-    const s = m.index! + m[0].length - (m[2] ? 0 : 1); // from the call's "(" (chained appends ride along), past the receiver
-    evs.push({ at: m.index!, name: m[1] ?? m[2], kind: "feed", text: piece(s, span(s)) });
-  }
+  if (lang === "jvm" || lang === "dotnet" || lang === "rust") for (const m of masked.matchAll(BARE_SET)) add(m.index!, m[1], "set", m.index! + m[0].length);
+  for (const m of masked.matchAll(AUG)) add(m.index!, m[1], "feed", m.index! + m[0].length);
+  // from the call's "(" (chained appends ride along), past the receiver
+  for (const m of masked.matchAll(BUILD)) add(m.index!, m[1] ?? m[2], "feed", m.index! + m[0].length - (m[2] ? 0 : 1));
   evs.sort((x, y) => x.at - y.at);
-  const hold = new Set<string>(), fed = new Set<string>(), joined = new Set<string>(sqlVars);
-  for (let pass = 0; pass < 2 && !partial; pass++) {
+  const lt = new Set<string>(ctx.taint), hold = new Set<string>(), fed = new Set<string>(), joined = new Set<string>(sqlVars), unsure = new Set<string>();
+  const any = (l: string[], s: Set<string>) => s.size > 0 && l.some((t) => s.has(t));
+  let cost = 0;
+  for (const e of evs) cost += 1 + e.names.length + e.toks.length;
+  for (let pass = 0; pass < 4 && !st.partial; pass++) {
+    st.budget -= cost;
+    if (st.budget < 0) { st.partial = true; break; }
+    const before = lt.size + hold.size + fed.size + joined.size + unsure.size;
     for (const e of evs) {
-      const sqlText = SQL_TEXT.test(e.text.code), input = carries(e.text.code, e.text.masked, taint, R, lang);
+      const input = e.src || any(e.names, lt);
+      if (e.cut || any(e.names, unsure)) unsure.add(e.name);
+      if (input) lt.add(e.name);
+      if (e.sql) hold.add(e.name);
       if (e.kind === "set") {
-        if (sqlText) hold.add(e.name);
         // one assignment read to its real end (several lines), or `q = q + <input>` / `q = base + <input>`
-        if (input && joinOp(e.text) && (sqlText || tokens(e.text.masked).some((t) => hold.has(t)))) joined.add(e.name);
+        if (input && e.join && (e.sql || any(e.toks, hold))) joined.add(e.name);
       } else {
-        if (sqlText) hold.add(e.name);
         if (input) fed.add(e.name);
         if (hold.has(e.name) && fed.has(e.name)) joined.add(e.name);
       }
+      // text taken from a joined name is joined: q = sb.toString(), q = " ".join(parts), q += cond
+      if (any(e.toks, joined)) joined.add(e.name);
     }
+    if (lt.size + hold.size + fed.size + joined.size + unsure.size === before) break;
   }
+  const carriesLt = (q: { code: string; masked: string }) => R.source.test(q.masked) || usedTaint(q.code, q.masked, lt, lang).length > 0;
   return {
-    partial,
+    get partial() { return st.partial; },
+    get unsure() { return st.unsure; },
+    charge: (n) => { st.budget -= n; if (st.budget < 0) { st.partial = true; return false; } return true; },
     reaches: (q) => {
       const rb = READ_BACK.exec(q.masked.trim());
       if (rb && joined.has(rb[1])) return true;
       const ts = tokens(q.masked);
-      if (ts.some((t) => joined.has(t))) return true;
+      if (any(ts, joined)) return true;
       // a holder joined inline at the call: execute(sql % uid), query(sql + id), sql.format(id)
-      return ts.some((t) => hold.has(t)) && joinOp(q) && carries(q.code, q.masked, taint, R, lang);
+      if (any(ts, hold) && joinOp(q) && carriesLt(q)) return true;
+      if (any(ts, unsure)) st.unsure = true;
+      return false;
     },
   };
 }
@@ -764,12 +805,18 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
   for (const c of calls(code, masked, R.sqlCalls, table)) {
     const q = c.args.find((a) => !/^\s*(ctx|context|r\.Context\(\))\s*$/.test(a.masked));
     if (!q) continue;
+    // each query call's text is charged before it is read, so nested calls (execute(execute(..))) stay linear
+    if (multi && !multi.charge(q.masked.length)) break;
     if (joinsSql(q, taint, R, lang) || sqlVars.has(q.masked.trim()) || (multi && multi.reaches(q))) { out.set("sql_concat", { kind: "sql_concat" }); break; }
   }
   if (unclosed(R.sqlCalls)) unread = true;
   const res: SinkResult = { hits: [...out.values()], ...(unread ? { skipped: "calls_unread" as const } : {}) };
-  // past the multi-statement reading budget: listed as not fully checked, with that reason
-  if (multi?.partial && !out.has("sql_concat")) res.skipped = "over_budget";
+  // past the multi-statement reading budget, or a query built from a statement read only in part: listed as not fully
+  // checked, with that reason (never passed as clean)
+  if (multi && !out.has("sql_concat")) {
+    if (multi.partial) res.skipped = "over_budget";
+    else if (multi.unsure && !res.skipped) res.skipped = "calls_unread";
+  }
   return { res, ctx };
 }
 
