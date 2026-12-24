@@ -104,7 +104,8 @@ const RULES: Record<SinkLang, Rules> = {
     source: /\brequest\.getParameter\s*\(|\brequest\.getHeader\s*\(|\bcall\.(parameters|receive\w*|request\.queryParameters)\b/,
     paramsAreInput: true,
     cmdCalls: /\bRuntime\.getRuntime\(\)\.exec\s*\(|(?:\bnew\s+|(?<![\w.$]))ProcessBuilder\s*\(/g,
-    cmd: (c) => (/ProcessBuilder/.test(c.name) ? c.args.length >= 3 && SHELL_LIT.test(c.args[0].code) && SHELL_FLAG.test(c.args[1].code) : c.args.length === 1),
+    // exec(String) is split and run; exec(<one whole array>) is argv (the program check reads element 0)
+    cmd: (c) => (/ProcessBuilder/.test(c.name) ? c.args.length >= 3 && SHELL_LIT.test(c.args[0].code) && SHELL_FLAG.test(c.args[1].code) : c.args.length === 1 && !wholeArray(c.args[0].masked)),
     ssrfCalls: /(?:\bnew\s+|(?<![\w.$]))URL\s*\(|\bURI\.create\s*\(|\bnew\s+URI\s*\(|\bnew\s+Http(?:Get|Post|Put|Delete|Head|Patch)\s*\(|\bHttpRequest\.newBuilder\s*\(|\bJsoup\.connect\s*\(|\brestTemplate\.(?:getForObject|getForEntity|exchange|postForObject|postForEntity)\s*\(|\.uri\s*\(/g,
     pathCalls: /(?:\bnew\s+|(?<![\w.$]))File(?:InputStream|OutputStream|Reader)?\s*\(|\bFiles\.(?:readAllBytes|readString|readAllLines|newInputStream|write|delete|copy)\s*\(|\bPaths\.get\s*\(|\bPath\.of\s*\(/g,
     sqlCalls: /\.(?:executeQuery|executeUpdate|execute|createQuery|createNativeQuery|queryForObject|queryForList|query|update)\s*\(/g,
@@ -202,8 +203,8 @@ const ASSIGN: Record<SinkLang, RegExp> = {
   go: /(?:^|[;{(]|\b(?:if|for|switch)\b)[ \t]*([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*){0,8})[ \t]*:?=(?!=)[ \t]*([^\n;]+)/gm,
   php: /(\$[A-Za-z_]\w*)\s*=(?![=>])\s*([^;\n]+)/g,
   ruby: /^[ \t]*([a-z_]\w*)[ \t]*=(?![=~>])[ \t]*([^\n]+)/gm,
-  jvm: /\b(?:final\s+)?(?:String|var|val|Object|URL|URI|File|Path|[A-Z]\w*)\s+([A-Za-z_]\w*)\s*=(?!=)\s*([^;\n]+)|\b(?:val|var)\s+([A-Za-z_]\w*)\s*(?::[^=\n]{1,60})?=(?!=)\s*([^;\n]+)/g,
-  dotnet: /\b(?:var|string|String|Uri|object)\s+([A-Za-z_]\w*)\s*=(?!=)\s*([^;\n]+)/g,
+  jvm: /\b(?:final\s+)?(?:String|var|val|Object|URL|URI|File|Path|[A-Z]\w*)(?:<[^;=(){}\n]{0,80}>)?(?:\[\s*\])*\s+([A-Za-z_]\w*)\s*=(?!=)\s*([^;\n]+)|\b(?:val|var)\s+([A-Za-z_]\w*)\s*(?::[^=\n]{1,60})?=(?!=)\s*([^;\n]+)/g,
+  dotnet: /\b(?:var|string|String|Uri|object)(?:\[\s*\])?\s+([A-Za-z_]\w*)\s*=(?!=)\s*([^;\n]+)/g,
   rust: /\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=\n]{1,60})?=(?!=)\s*([^;\n]+)/g,
 };
 
@@ -229,14 +230,33 @@ function carries(code: string, masked: string, taint: ReadonlySet<string>, R: Ru
 }
 
 /** One assignment `lhs = rhs` of the handler, read once (offsets into the handler text). */
-interface Assign { index: number; lhs: string; rhsCode: string; rhsMasked: string }
+interface Assign { index: number; lhs: string; rhsAt: number; rhsCode: string; rhsMasked: string }
 
-function assignsOf(code: string, masked: string, lang: SinkLang): Assign[] {
+/** A list / array container literal at the start of a right-hand side (argv held in a variable). A bare `{` is an
+ *  array initializer only on the JVM and .NET packs. */
+const CONTAINER = /^(?:%w[\[(]|\[|\{|(?:List\.of|Arrays\.asList|listOf|arrayOf|mutableListOf|new\s+ProcessStartInfo|new\s+String\s*\[\s*\]\s*)\s*[({])/;
+function containerAt(rhs: string, lang: SinkLang): RegExpExecArray | null {
+  const m = CONTAINER.exec(rhs);
+  return m && m[0] === "{" && lang !== "jvm" && lang !== "dotnet" ? null : m;
+}
+
+function assignsOf(code: string, masked: string, lang: SinkLang, table: Int32Array): Assign[] {
   const out: Assign[] = [];
   for (const m of masked.matchAll(ASSIGN[lang])) {
-    const rhsMasked = m[2] ?? m[4] ?? "";
+    let rhsMasked = m[2] ?? m[4] ?? "";
     const rhsAt = m.index! + m[0].length - rhsMasked.length;
-    out.push({ index: m.index!, lhs: (m[1] ?? m[3] ?? "").trim(), rhsCode: code.slice(rhsAt, rhsAt + rhsMasked.length), rhsMasked });
+    // a list literal spread over several lines (`cmd = [\n  "sh",\n  h,\n]`): the right-hand side runs to its close
+    const lead = rhsMasked.length - rhsMasked.trimStart().length;
+    const c = containerAt(rhsMasked.slice(lead), lang);
+    if (c) {
+      const open = rhsAt + lead + c[0].length - 1, close = table[open];
+      if (close >= rhsAt + rhsMasked.length && close - rhsAt < 4000) {
+        let end = close + 1;
+        while (end < masked.length && masked[end] !== "\n" && masked[end] !== ";" && end - rhsAt < 4000) end++;
+        rhsMasked = masked.slice(rhsAt, end);
+      }
+    }
+    out.push({ index: m.index!, lhs: (m[1] ?? m[3] ?? "").trim(), rhsAt, rhsCode: code.slice(rhsAt, rhsAt + rhsMasked.length), rhsMasked });
   }
   return out;
 }
@@ -297,6 +317,13 @@ function stripClean(a: { code: string; masked: string }): { code: string; masked
   return { code, masked };
 }
 
+/** first index in the sorted list whose value is >= x */
+function lowerBound(l: number[], x: number): number {
+  let lo = 0, hi = l.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (l[mid] < x) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
 /** End (exclusive) of the bracket opened at `open`, or -1 past `limit` chars: bounded, so per-site work stays small. */
 function closeAt(masked: string, open: number, limit = 4000): number {
   let depth = 0;
@@ -334,7 +361,7 @@ class HandlerCtx {
   constructor(code: string, masked: string, R: Rules, lang: SinkLang) {
     this.code = code; this.masked = masked; this.R = R; this.lang = lang;
     this.table = bracketTable(masked);
-    this.assigns = assignsOf(code, masked, lang);
+    this.assigns = assignsOf(code, masked, lang, this.table);
     this.taint = taintedNames(code, masked, this.assigns, R, lang);
     this.pathHintAt = PATH_HINT.exec(masked)?.index ?? -1;
     this.ssrfHintAt = SSRF_HINT.exec(masked)?.index ?? -1;
@@ -361,22 +388,92 @@ class HandlerCtx {
     }
   }
 
-  /** An argv call given a variable (`subprocess.run(cmd)`, `Process.Start(psi)`, `new ProcessBuilder(cmd)`): when the
-   *  variable's last assignment is a list / array literal (or List.of, Arrays.asList, new ProcessStartInfo(..)), its
-   *  first element is the program. undefined when it is not such a container (the variable itself is then tested). */
-  programOf(a: { code: string; masked: string }, at: number): { code: string; masked: string } | undefined {
+  /** positions of bare-name arguments of command calls (`subprocess.run(cmd)`): a use there is not a write. */
+  readonly sinkArgs = new Set<number>();
+  private occ: Map<string, number[]> | null = null;
+  private occurrences(v: string): number[] {
+    if (!this.occ) {
+      this.occ = new Map();
+      for (const m of this.masked.matchAll(TOKEN)) { let l = this.occ.get(m[0]); if (!l) this.occ.set(m[0], (l = [])); l.push(m.index!); }
+    }
+    return this.occ.get(v) ?? [];
+  }
+  private uses = new Map<string, { pos: number[]; n: number[]; c: number[]; wn: number[]; wc: number[] }>();
+  /** the name's appearances that are not bare command-call arguments, with prefix sums: n = count, c = carries
+   *  request input (to the end of its statement), wn / wc = the same for write-looking ones only. A ProcessStartInfo
+   *  `.ArgumentList.Add(..)` is argv and never changes the program, so it is not counted. */
+  private otherUses(v: string) {
+    let u = this.uses.get(v);
+    if (u) return u;
+    const pos = this.occurrences(v).filter((p) => !this.sinkArgs.has(p)
+      && !/^\s*\.\s*ArgumentList\s*\.\s*Add\s*\(/.test(this.masked.slice(p + v.length, p + v.length + 40)));
+    u = { pos, n: [0], c: [0], wn: [0], wc: [0] };
+    for (let k = 0; k < pos.length; k++) {
+      const p = pos[k], e = this.stmtEnd(p);
+      const carry = this.carries({ code: this.code.slice(p, e), masked: this.masked.slice(p, e) }) ? 1 : 0;
+      const write = /^\s*(?:[.[]|[-+*/%|&^]?=(?!=)|<<)/.test(this.masked.slice(p + v.length, p + v.length + 4)) ? 1 : 0;
+      u.n.push(k + 1); u.c.push(u.c[k] + carry); u.wn.push(u.wn[k] + write); u.wc.push(u.wc[k] + (write & carry));
+    }
+    this.uses.set(v, u);
+    return u;
+  }
+  /** end of the statement holding offset p: the next `;` or line break outside brackets (bounded). */
+  private stmtEnd(p: number): number {
+    const lim = Math.min(this.masked.length, p + 4000);
+    for (let i = p; i < lim; i++) {
+      const ch = this.masked[i];
+      if ((ch === "(" || ch === "[" || ch === "{") && this.table[i] > i) { i = this.table[i]; continue; }
+      if (ch === ";" || ch === "\n") return i;
+    }
+    return lim;
+  }
+  /** nothing follows the literal closed at `i - 1` but whitespace, `;` or a new statement (no `[1:]`, `.pop()`, `+ [h]`,
+   *  `\` line continuation, or a `.subList(..)` chained on the next line). */
+  private wholeAfter(i: number): boolean {
+    const t = this.masked;
+    while (i < t.length && (t[i] === " " || t[i] === "\t")) i++;
+    if (i >= t.length || t[i] === ";") return true;
+    if (t[i] !== "\n" && t[i] !== "\r") return false;
+    while (i < t.length && /\s/.test(t[i])) i++;
+    return i >= t.length || !/[.+\-*/%[?|&<>,:=^\\]/.test(t[i]);
+  }
+
+  /** An argv call given a variable (`subprocess.run(cmd)`, `new ProcessBuilder(cmd)`, `execFile("sh", args)`,
+   *  `Process.Start(psi)`). Design (XW6, 24 Dec): the list literal is read only when it is structurally CERTAIN:
+   *  exactly one assignment, to the plain name (no tuple unpacking / destructuring), the literal is the ENTIRE
+   *  right-hand side, and the name appears nowhere else before the sink (no index write, mutating call, reassignment
+   *  or hand-off to another function) apart from bare arguments of command calls. Then `els` holds EVERY element and
+   *  the caller runs the same shell checks as on a literal call. Not certain = the variable itself is tested:
+   *  `tainted` when it, or any statement touching it, carries request input.
+   *  undefined when the argument is not a bare name. `shaped` = its last assignment is a container literal. */
+  argvOf(a: { code: string; masked: string }, at: number):
+    { shaped: boolean; certain: boolean; tainted: boolean; touched: boolean; els?: Call["args"]; spread?: boolean } | undefined {
     const v = a.masked.trim();
     if (!IDENT.test(v) && !/^\$\w+$/.test(v)) return undefined;
     this.readyPath();
     const src = this.lastAssign(v, at);
-    if (!src) return undefined;
-    const lead = src.rhsMasked.length - src.rhsMasked.trimStart().length;
-    const m = /^(?:%w[\[(]|\[|(?:List\.of|Arrays\.asList|listOf|arrayOf|mutableListOf|new\s+ProcessStartInfo|new\s+String\s*\[\s*\]\s*)\s*[({])/.exec(src.rhsMasked.slice(lead));
-    if (!m) return undefined;
-    if (m[0].startsWith("%w")) return { code: '""', masked: '""' }; // every element of %w[...] is a literal word
-    const open = lead + m[0].length - 1;
-    const els = callArgs(src.rhsCode, src.rhsMasked, open);
-    return els?.[0];
+    // every other appearance of the name: before the sink any use (a write, a mutating call, a hand-off), after it only a
+    // write-looking one (a loop may come back round). Read once per name; each call then answers with prefix sums.
+    const o = this.otherUses(v);
+    const lo = lowerBound(o.pos, src ? src.index : 0), hi = lowerBound(o.pos, src ? src.rhsAt : 0), cut = lowerBound(o.pos, at);
+    const inLhs = (n: number[]) => (src && cut > lo ? n[Math.min(hi, cut)] - n[lo] : 0); // the assignment's own name
+    const extraCount = o.n[cut] - inLhs(o.n) + (o.wn[o.pos.length] - o.wn[cut]);
+    const touched = o.c[cut] - inLhs(o.c) + (o.wc[o.pos.length] - o.wc[cut]) > 0;
+    const tainted = this.carries(a) || touched;
+    const lead = src ? src.rhsMasked.length - src.rhsMasked.trimStart().length : 0;
+    const m = src ? containerAt(src.rhsMasked.slice(lead), this.lang) : null;
+    if (!src || !m) return { shaped: false, certain: false, tainted, touched };
+    const open = src.rhsAt + lead + m[0].length - 1, close = this.table[open];
+    const plain = src.lhs === v && close > open && this.wholeAfter(close + 1);
+    let els: Call["args"] | undefined, spread = false;
+    if (plain && m[0].startsWith("%w")) els = [{ code: this.code.slice(src.rhsAt + lead, close + 1), masked: this.masked.slice(src.rhsAt + lead, close + 1) }];
+    else if (plain && /ProcessStartInfo/.test(m[0])) { els = callArgs(this.code, this.masked, open, this.table) ?? undefined; spread = true; }
+    else if (plain) {
+      // the list as one array-literal argument, so shellForm / R.cmd / the program check read it like a literal call
+      const inner = { code: this.code.slice(open + 1, close), masked: this.masked.slice(open + 1, close) };
+      els = [{ code: `[${inner.code}]`, masked: `[${inner.masked}]` }];
+    }
+    return { shaped: true, certain: !!els && extraCount === 0, tainted, touched, els, spread };
   }
 
   private lastAssign(v: string, before: number): Assign | null {
@@ -453,7 +550,9 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
   let unread = false;
   const unclosed = (re: RegExp) => { re.lastIndex = 0; for (const m of masked.matchAll(re)) { const o = m.index! + m[0].length - 1; if (masked[o] === "(" && table[o] < 0) return true; } return false; };
 
-  for (const c of calls(code, masked, R.cmdCalls, table)) {
+  const progAt = (c: Call) => (lang === "go" && c.name.endsWith("Context") ? 1 : 0);
+  /** the checks on one command call whose arguments are as written (or with argv variables read into literals) */
+  const cmdHit = (c: Call): boolean => {
     const sf = shellForm(c);
     if (sf || R.cmd(c)) {
       const shellArgs = sf ? sf : lang === "go" ? (c.name.endsWith("Context") ? c.args.slice(3) : c.args.slice(2))
@@ -461,16 +560,40 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
         : lang === "dotnet" || lang === "rust" ? c.args.slice(1)
         : lang === "js" && !JS_EXEC.test(c.name) ? c.args
         : c.args.slice(0, 1);
-      if (shellArgs.some(has)) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
+      if (shellArgs.some(has)) return true;
     }
     // an argv call is certainly safe only with a literal program: a program name taken from the request runs anything
-    const a0 = c.args[lang === "go" && c.name.endsWith("Context") ? 1 : 0];
-    const prog = a0 ? (elements(a0)?.[0] ?? ctx.programOf(a0, c.at) ?? a0) : undefined;
-    if (prog && has(prog)) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
+    const a0 = c.args[progAt(c)];
+    const prog = a0 ? (elements(a0)?.[0] ?? a0) : undefined;
+    return !!prog && has(prog);
+  };
+  const highCmd = () => { const h = out.get("cmd_injection"); return !!h && !h.weak; };
+  const cmdList = [...calls(code, masked, R.cmdCalls, table)];
+  for (const c of cmdList) {
+    let p = masked.indexOf("(", c.at + c.name.length) + 1;
+    for (const a of c.args) { if (IDENT.test(a.masked.trim()) || /^\$\w+$/.test(a.masked.trim())) ctx.sinkArgs.add(p + a.masked.length - a.masked.trimStart().length); p += a.masked.length + 1; }
+  }
+  for (const c of cmdList) {
+    const pi = progAt(c);
+    const shellProg = !!c.args[pi] && SHELL_LIT.test(c.args[pi].code);
+    let args = c.args, weak = false, shellVar = false;
+    // the program slot and the one after it (execFile("sh", args)); right to left, so a spread keeps the indices
+    if (lang !== "ruby") for (const i of [pi + 1, pi]) {
+      const a = c.args[i];
+      const r = a ? ctx.argvOf(a, c.at) : undefined;
+      if (!r) continue;
+      if (r.shaped) {
+        args = [...args.slice(0, i), ...(r.els ?? [{ code: '""', masked: '""' }]), ...args.slice(i + 1)];
+        if (!r.certain && r.tainted) { if (i > pi) shellVar ||= shellProg; else weak = true; }
+      } else if (i > pi) shellVar ||= shellProg && r.tainted; // a literal shell given an argument list we cannot read
+      else if (r.touched && !ctx.carries(a)) weak = true; // the value reached it only by a write: not certain, Possible
+    }
+    if (shellVar || cmdHit(args === c.args ? c : { ...c, args })) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
+    if (weak && !out.has("cmd_injection")) out.set("cmd_injection", { kind: "cmd_injection", weak: true });
   }
   if (unclosed(R.cmdCalls)) unread = true;
   // .NET: new ProcessStartInfo { FileName = "bash", Arguments = "-c ..." + input } (the object-initializer form)
-  if (lang === "dotnet" && !out.has("cmd_injection")) {
+  if (lang === "dotnet" && !highCmd()) {
     for (const m of masked.matchAll(/\bnew\s+ProcessStartInfo\s*(\()?/g)) {
       let i = m.index! + m[0].length, ctor: Call["args"] = [];
       if (m[1]) { ctor = callArgs(code, masked, i - 1, table) ?? []; i = table[i - 1] + 1; if (i <= 0) continue; }
@@ -484,7 +607,7 @@ export function handlerSinks(code: string, masked: string, lang: SinkLang): Sink
     }
   }
   // Rust: Command::new("sh").arg("-c").arg(<input>)
-  if (lang === "rust" && !out.has("cmd_injection")) {
+  if (lang === "rust" && !highCmd()) {
     for (const m of masked.matchAll(/\bCommand::new\s*\(/g)) {
       const end = masked.indexOf(";", m.index!);
       const chainCode = code.slice(m.index!, end < 0 ? m.index! + 600 : end);
