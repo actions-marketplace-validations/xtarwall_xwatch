@@ -22,7 +22,7 @@ import { mapFiles, packFramework } from "../src/mapper/map.ts";
 import { mapJvm } from "../src/mapper/lang/jvm/index.ts";
 import { handlerSinks, MAX_HANDLER_BYTES, type SinkLang } from "../src/mapper/sinks.ts";
 import { prepare } from "../src/mapper/source.ts";
-import { runAppCheck, renderReport, localFindings, WEAK_NOTE } from "../src/app/check-app.ts";
+import { runAppCheck, renderReport, localFindings, weakNote } from "../src/app/check-app.ts";
 import type { RepoFile } from "../src/mapper/files.ts";
 
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "xwatch-xw2-")));
@@ -96,12 +96,12 @@ test("5. CWE-22: normalize alone does not clear the path (reported, lower confid
   assert.deepEqual(sinks(`(req, res) => {\n  const p = path.normalize(req.query.f);\n  fs.readFile(p, () => {});\n}`, "js"), ["~path_traversal"]);
   assert.deepEqual(sinks(`def h():\n    p = os.path.realpath(request.args["f"])\n    return open(p).read()\n`, "python"), ["~path_traversal"]);
 });
-test("5. CWE-22: a prefix check on the same variable, before the call, clears it", () => {
-  assert.deepEqual(sinks(`(req, res) => {\n  const full = path.resolve(BASE, req.query.f);\n  if (!full.startsWith(BASE)) return res.status(400).end();\n  fs.readFile(full, () => {});\n}`, "js"), []);
+test("5. CWE-22 (XW5 contract): a prefix check on the same variable, before the call, makes it Possible, never silent", () => {
+  assert.deepEqual(sinks(`(req, res) => {\n  const full = path.resolve(BASE, req.query.f);\n  if (!full.startsWith(BASE)) return res.status(400).end();\n  fs.readFile(full, () => {});\n}`, "js"), ["~path_traversal"]);
 });
-test("5. CWE-22: basename on the argument (or its variable) clears it", () => {
-  assert.deepEqual(sinks(`(req, res) => {\n  res.sendFile(path.join(BASE, path.basename(req.query.f)));\n}`, "js"), []);
-  assert.deepEqual(sinks(`def h():\n    name = secure_filename(request.args["f"])\n    return open(os.path.join(BASE, name)).read()\n`, "python"), []);
+test("5. CWE-22 (XW5 contract): basename on the argument (or its variable) makes it Possible, never silent", () => {
+  assert.deepEqual(sinks(`(req, res) => {\n  res.sendFile(path.join(BASE, path.basename(req.query.f)));\n}`, "js"), ["~path_traversal"]);
+  assert.deepEqual(sinks(`def h():\n    name = secure_filename(request.args["f"])\n    return open(os.path.join(BASE, name)).read()\n`, "python"), ["~path_traversal"]);
 });
 test("5. CWE-22: a guard on ANOTHER variable is not tied to the sink: reported, lower confidence", () => {
   assert.deepEqual(sinks(`(req, res) => {\n  const a = req.query.a;\n  const b = req.query.b;\n  if (!a.startsWith(BASE)) return;\n  fs.readFile(b, () => {});\n}`, "js"), ["~path_traversal"]);
@@ -123,11 +123,11 @@ test("6. CWE-918: a membership check AFTER the call does not count", () => {
 test("6. CWE-918: a membership check of a different value does not count", () => {
   assert.deepEqual(sinks(`async (req, res) => {\n  const a = req.query.a;\n  const u = req.query.url;\n  if (!ALLOWED_HOSTS.includes(a)) return;\n  await fetch(u);\n}`, "js"), ["~ssrf"]);
 });
-test("6. CWE-918: membership of the URL's host before the call clears it (JS, Python, Go, PHP)", () => {
-  assert.deepEqual(sinks(`async (req, res) => {\n  const u = new URL(req.query.url);\n  if (!ALLOWED_HOSTS.includes(u.hostname)) return;\n  await fetch(u);\n}`, "js"), []);
-  assert.deepEqual(sinks(`def h():\n    url = request.args["u"]\n    if urlparse(url).hostname not in SAFE_HOSTS:\n        abort(400)\n    return requests.get(url).text\n`, "python"), []);
-  assert.deepEqual(sinks(`func h(w http.ResponseWriter, r *http.Request) {\n\tu, err := url.Parse(r.FormValue("u"))\n\tif err != nil || !allowedHosts[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(u.String())\n}\n`, "go"), []);
-  assert.deepEqual(sinks(`function h($request) {\n  $u = $request->input('u');\n  if (!in_array(parse_url($u, PHP_URL_HOST), self::ALLOWED_HOSTS)) abort(400);\n  return Http::get($u);\n}`, "php"), []);
+test("6. CWE-918 (XW5 contract): membership of the URL's host before the call makes it Possible, never silent (JS, Python, Go, PHP)", () => {
+  assert.deepEqual(sinks(`async (req, res) => {\n  const u = new URL(req.query.url);\n  if (!ALLOWED_HOSTS.includes(u.hostname)) return;\n  await fetch(u);\n}`, "js"), ["~ssrf"]);
+  assert.deepEqual(sinks(`def h():\n    url = request.args["u"]\n    if urlparse(url).hostname not in SAFE_HOSTS:\n        abort(400)\n    return requests.get(url).text\n`, "python"), ["~ssrf"]);
+  assert.deepEqual(sinks(`func h(w http.ResponseWriter, r *http.Request) {\n\tu, err := url.Parse(r.FormValue("u"))\n\tif err != nil || !allowedHosts[u.Hostname()] {\n\t\treturn\n\t}\n\thttp.Get(u.String())\n}\n`, "go"), ["~ssrf"]);
+  assert.deepEqual(sinks(`function h($request) {\n  $u = $request->input('u');\n  if (!in_array(parse_url($u, PHP_URL_HOST), self::ALLOWED_HOSTS)) abort(400);\n  return Http::get($u);\n}`, "php"), ["~ssrf"]);
 });
 test("6. CWE-918: the allow-list readers stay linear on hostile identifier chains", () => {
   const body = (n: number) => `async (req, res) => {\n  const u = req.query.url;\n  x = ${"a.".repeat(n)}b;\n  await fetch(u);\n}`;
@@ -166,7 +166,7 @@ test("7 + 5/6. the report lists a skipped handler under Not assessed and shows w
   const na = r.notAssessed.find((a) => a.path === "/big");
   assert.ok(na && /over 256 KB/.test(na.reason), renderReport(r));
   const f = r.findings.find((x) => x.cwe === "CWE-918");
-  assert.ok(f && f.sev === "medium" && f.title.includes(WEAK_NOTE), renderReport(r));
+  assert.ok(f && f.sev === "medium" && f.title.includes(weakNote()), renderReport(r));
   assert.equal(r.picture.routes, 2, "a skipped, summarised route is not counted twice");
 });
 
@@ -180,11 +180,11 @@ test("8. the taint reader stays linear with many tainted names", () => {
   scalesLinearly((n) => () => sinks(many(n), "js"), 1500);
 });
 
-test("localFindings: a weak hit is medium with the note; a full hit stays high", () => {
+test("localFindings: a weak hit is medium with the Possible note and the check's file:line; a full hit stays high", () => {
   const [weak, full] = localFindings([
-    { kind: "path_traversal", method: "GET", path: "/a", file: "a.js", line: 1, weak: true },
+    { kind: "path_traversal", method: "GET", path: "/a", file: "a.js", line: 1, weak: true, guard: "a.js:7" },
     { kind: "path_traversal", method: "GET", path: "/b", file: "a.js", line: 2 },
   ]);
-  assert.equal(weak.sev, "medium"); assert.ok(weak.title.endsWith(WEAK_NOTE));
-  assert.equal(full.sev, "high"); assert.ok(!full.title.includes(WEAK_NOTE));
+  assert.equal(weak.sev, "medium"); assert.ok(weak.title.endsWith("Possible: a check was seen at a.js:7; confirm it covers this call."), weak.title);
+  assert.equal(full.sev, "high"); assert.ok(!full.title.includes("Possible:"));
 });

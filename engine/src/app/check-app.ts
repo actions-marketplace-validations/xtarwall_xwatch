@@ -43,7 +43,7 @@ export interface AppCheckDeps {
 }
 
 /** A route a local code check flagged (mapper `localChecks`): read from code on this machine, never sent. */
-export interface LocalCheck { kind: "sql_concat" | "cmd_injection" | "ssrf" | "path_traversal"; method: string; path: string; file: string; line: number; anyMethod?: boolean; weak?: boolean }
+export interface LocalCheck { kind: "sql_concat" | "cmd_injection" | "ssrf" | "path_traversal"; method: string; path: string; file: string; line: number; anyMethod?: boolean; weak?: boolean; guard?: string }
 
 /** origin (for exports only; the terminal report does not print it): "local" = a code check on this machine,
  *  "baseline" = the offline public checks, "brain" = suspected by the free Xtarwall brain. */
@@ -80,6 +80,7 @@ const REASONS: Record<string, string> = {
   symlink: "a linked file (never followed)", unreadable: "the file could not be read",
   local_too_large: "the local code checks (command injection, SSRF, path traversal, SQL) did not read this handler: it is over 256 KB",
   local_unreadable: "the local code checks (command injection, SSRF, path traversal, SQL) could not read this handler's text",
+  local_calls_unread: "the local code checks (command injection, SSRF, path traversal, SQL) could not read a call in this handler to its end, so it was not fully checked",
   local_body_not_read: "the local code checks (command injection, SSRF, path traversal, SQL) did not read this handler: its body is in another file or over the read cap",
 };
 
@@ -144,7 +145,8 @@ const LOCAL_TEXT: Record<LocalCheck["kind"], { cwe: string; title: string; fix: 
 };
 
 export const ANY_METHOD_NOTE = "This handler answers every method, including POST.";
-export const WEAK_NOTE = "A check was found in this handler but could not be tied to this call, so it may already be safe: please look.";
+/** a weak (Possible) finding: a guard-like check was seen; XWatch does not decide whether it covers the call. */
+export const weakNote = (guard?: string) => `Possible: a check was seen ${guard ? `at ${guard}` : "in this handler"}; confirm it covers this call.`;
 
 /** Local code checks (public, well-known): they read code on this machine, so they run in both modes and are never sent. */
 export function localFindings(checks: readonly LocalCheck[]): ReportFinding[] {
@@ -152,7 +154,7 @@ export function localFindings(checks: readonly LocalCheck[]): ReportFinding[] {
     const t = LOCAL_TEXT[c.kind];
     return {
       sev: c.weak ? "medium" as const : "high" as const, cwe: t.cwe, xguardKind: true, origin: "local" as const, method: c.method, path: c.path, file: c.file, line: c.line,
-      title: [t.title, c.anyMethod ? ANY_METHOD_NOTE : "", c.weak ? WEAK_NOTE : ""].filter(Boolean).join(" "), fix: [...t.fix],
+      title: [t.title, c.anyMethod ? ANY_METHOD_NOTE : "", c.weak ? weakNote(c.guard) : ""].filter(Boolean).join(" "), fix: [...t.fix],
     };
   });
 }
@@ -244,7 +246,9 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
   const anyMethod = new Set((mapper.last?.anyMethod ?? []).map((a) => `${a.file}:${a.line}`));
   const toReport = (f: { h: string; sev: Severity; cwe: string; title: string; fix: string[]; xguardKind?: boolean }, origin: "brain" | "baseline"): ReportFinding | null => {
     const t = reattach(f.h);
-    const title = t && t.method === "POST" && anyMethod.has(`${t.file}:${t.line}`) ? `${f.title} ${ANY_METHOD_NOTE}` : f.title;
+    const any = !!t && t.method === "POST" && anyMethod.has(`${t.file}:${t.line}`);
+    // an any-method route is summarised as POST, but it may only read: say "reads or changes", not "changes"
+    const title = any ? `${f.title.replace(/^This route changes sensitive data/, "This route reads or changes sensitive data")} ${ANY_METHOD_NOTE}` : f.title;
     return t ? { sev: f.sev, cwe: f.cwe, title, fix: [...f.fix], xguardKind: f.xguardKind === true, method: t.method, path: t.path, file: t.file, line: t.line, origin } : null;
   };
   const local = localFindings(mapper.last?.localChecks ?? []);

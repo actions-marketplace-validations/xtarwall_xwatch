@@ -65,10 +65,14 @@ for (const { stack, framework } of STACKS) {
     assert.ok(r.picture.customerData >= 1, `customer-data count is 0${where()}`);
   });
 
-  test(`${stack}: the safe twin stays clean`, async () => {
+  test(`${stack}: the safe twin has no HIGH finding; its allow-listed fetch is shown as Possible`, async () => {
     const r = await check(stack, "safe");
-    const bad = r.findings.filter((f) => HOLE_CWES.has(f.cwe));
-    assert.deepEqual(bad.map((f) => `${f.method} ${f.path} ${f.cwe}`), [], renderReport(r));
+    const high = r.findings.filter((f) => f.sev === "high" || f.sev === "critical");
+    assert.deepEqual(high.map((f) => `${f.method} ${f.path} ${f.cwe}`), [], renderReport(r));
+    // a guard never clears a local finding (XW5): the allow-list check before the fetch makes it Possible, with where
+    const possible = r.findings.filter((f) => HOLE_CWES.has(f.cwe));
+    assert.deepEqual(possible.map((f) => `${f.path} ${f.cwe} ${f.sev}`), ["/api/preview CWE-918 medium"], renderReport(r));
+    assert.match(possible[0].title, /Possible: a check was seen at [^ ]+:\d+; confirm it covers this call\.$/, renderReport(r));
     assert.ok(r.checked >= 4, `only ${r.checked} routes checked\n${renderReport(r)}`);
   });
 }

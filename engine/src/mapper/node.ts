@@ -119,7 +119,7 @@ export function findNode(files: RepoFile[], cache: (f: RepoFile) => Source): Dis
     };
     /** The body of a handler exported by another repo file: `ctrl.ping` (ctrl imported / required), `ping` (a named
      *  import), `require("./ctrl").ping`, optionally inside one wrapper call (`asyncHandler(ctrl.ping)`). One hop. */
-    const importedBody = (text: string, off: number): { code: string; masked: string } | null => {
+    const importedBody = (text: string, off: number): { code: string; masked: string; file: string } | null => {
       const wrap = /^[\w$.]+\s*\(/.exec(text);
       let inner = text, innerAt = off;
       if (wrap && !/^require\s*\($/.test(wrap[0].replace(/\s+/g, "")) && text.endsWith(")")) {
@@ -151,7 +151,7 @@ export function findNode(files: RepoFile[], cache: (f: RepoFile) => Source): Dis
       if (brace < 0 || brace - (d.index + d[0].length) > 2000) return null;
       const end = matchClose(gs.masked, brace);
       const to = end < 0 ? gs.masked.length : end + 1;
-      return { code: gs.code.slice(d.index, to), masked: gs.masked.slice(d.index, to) };
+      return { code: gs.code.slice(d.index, to), masked: gs.masked.slice(d.index, to), file };
     };
     const consumed = new Set<number>();
 
@@ -164,7 +164,7 @@ export function findNode(files: RepoFile[], cache: (f: RepoFile) => Source): Dis
       const mid = args.slice(0, args.length - handlerArgs);
       const last = hArgs[hArgs.length - 1];
       let code = "", masked = "", bodyKnown = false;
-      let sinkCode: string | undefined, sinkMasked: string | undefined;
+      let sinkCode: string | undefined, sinkMasked: string | undefined, sinkFile: string | undefined;
       if (last) {
         const text = s.slice(last.start, last.end).trim();
         const ident = /^[A-Za-z_$][\w$]*$/.test(text) ? text : null;
@@ -174,10 +174,10 @@ export function findNode(files: RepoFile[], cache: (f: RepoFile) => Source): Dis
         else if (!ident && /=>|\bfunction\b/.test(text)) { code = src.code.slice(last.start, last.end); masked = s.slice(last.start, last.end); bodyKnown = true; }
         // a handler in another file of the repo (`ctrl.ping`, `require("./ctrl").ping`, an imported name): followed one
         // hop for the local code checks only (the route's facts keep bodyKnown false, so guards are not guessed)
-        if (!bodyKnown) { const far = importedBody(text, last.start + (s.slice(last.start, last.end).length - s.slice(last.start, last.end).trimStart().length)); if (far) { sinkCode = far.code; sinkMasked = far.masked; } }
+        if (!bodyKnown) { const far = importedBody(text, last.start + (s.slice(last.start, last.end).length - s.slice(last.start, last.end).trimStart().length)); if (far) { sinkCode = far.code; sinkMasked = far.masked; sinkFile = far.file; } }
       }
       const wrappers = mid.map((a) => src.code.slice(a.start, a.end)).join("\n");
-      pending.push({ ownerKey, route: { file: f.path, line, method: method as Method, path: pathLit, code, masked, wrappers, imports: importSpecs, bodyKnown, ...(sinkCode !== undefined ? { sinkCode, sinkMasked } : {}) } });
+      pending.push({ ownerKey, route: { file: f.path, line, method: method as Method, path: pathLit, code, masked, wrappers, imports: importSpecs, bodyKnown, ...(sinkCode !== undefined ? { sinkCode, sinkMasked, sinkFile } : {}) } });
     };
     const pathOf = (a: { start: number; end: number } | undefined): string[] | null => {
       if (!a) return null;

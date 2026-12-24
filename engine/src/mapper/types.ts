@@ -43,6 +43,8 @@ export interface FoundRoute {
    *  followed one hop); the route's facts still treat its body as unknown. */
   sinkCode?: string;
   sinkMasked?: string;
+  /** LOCAL ONLY: the repo file sinkCode was read from (a Possible finding cites its guard there). */
+  sinkFile?: string;
 }
 
 export interface CoverageEntry {

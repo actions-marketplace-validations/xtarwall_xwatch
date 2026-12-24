@@ -78,10 +78,10 @@ test("MEDIUM: a deny-list check never clears SSRF", () => {
 test("MEDIUM: an allow-list check that does not guard the call gives a weak hit, not silence", () => {
   assert.deepEqual(sinks(`(req, res) => { const url = req.query.url; if (ALLOWED.includes(url)) console.log("ok"); fetch(url); }`, "js"), ["~ssrf"]);
   assert.deepEqual(sinks(`func h(w http.ResponseWriter, r *http.Request) {\n\tu := r.URL.Query().Get("u")\n\tif allowedHosts[u] { log.Print(u) }\n\thttp.Get(u)\n}`, "go"), ["~ssrf"]);
-  // still clean: a positive check whose block holds the call, and the negated checks that exit
-  assert.deepEqual(sinks(`(req, res) => { const u = new URL(req.query.u); if (ALLOWED_HOSTS.includes(u.hostname)) {\n  fetch(u);\n} }`, "js"), []);
-  assert.deepEqual(sinks(`def f():\n    url = request.args.get("u")\n    if urlparse(url).hostname not in ALLOWED_HOSTS:\n        abort(400)\n    requests.get(url)\n`, "python"), []);
-  assert.deepEqual(sinks(`get "/x" do\n  uri = URI(params[:u])\n  halt 400 unless ALLOWED_HOSTS.include?(uri.host)\n  Net::HTTP.get_response(uri)\nend\n`, "ruby"), []);
+  // XW5 contract: a guard never clears a hit, it only makes it Possible (a positive block, negated checks that exit)
+  assert.deepEqual(sinks(`(req, res) => { const u = new URL(req.query.u); if (ALLOWED_HOSTS.includes(u.hostname)) {\n  fetch(u);\n} }`, "js"), ["~ssrf"]);
+  assert.deepEqual(sinks(`def f():\n    url = request.args.get("u")\n    if urlparse(url).hostname not in ALLOWED_HOSTS:\n        abort(400)\n    requests.get(url)\n`, "python"), ["~ssrf"]);
+  assert.deepEqual(sinks(`get "/x" do\n  uri = URI(params[:u])\n  halt 400 unless ALLOWED_HOSTS.include?(uri.host)\n  Net::HTTP.get_response(uri)\nend\n`, "ruby"), ["~ssrf"]);
   assert.deepEqual(sinks(`(req, res) => { const u = new URL(req.query.u); if (a && !ALLOWED_HOSTS.includes(u.hostname)) return; fetch(u); }`, "js"), ["~ssrf"]);
 });
 
@@ -90,12 +90,12 @@ test("FIX-LIST 9: startsWith with a literal or on an unresolved path is weak, ne
   assert.deepEqual(sinks(`(req, res) => { const f = req.query.f; if (!f.startsWith("/")) return; fs.readFile(f); }`, "js"), ["~path_traversal"]);
   assert.deepEqual(sinks(`(req, res) => { const f = req.query.f; if (!f.startsWith(UPLOADS)) return; fs.readFile(f); }`, "js"), ["~path_traversal"]);
   assert.deepEqual(sinks(`(req, res) => { const f = path.resolve(BASE, req.query.f); if (f.startsWith(BASE)) log(f); fs.readFile(f); }`, "js"), ["~path_traversal"]);
-  assert.deepEqual(sinks(`(req, res) => { const f = path.resolve(BASE, req.query.f); if (!f.startsWith(BASE)) return; fs.readFile(f); }`, "js"), []);
-  assert.deepEqual(sinks(`func h(w http.ResponseWriter, r *http.Request) {\n\tp := filepath.Clean(filepath.Join(base, r.URL.Query().Get("f")))\n\tif !strings.HasPrefix(p, base) {\n\t\treturn\n\t}\n\tos.ReadFile(p)\n}`, "go"), []);
+  assert.deepEqual(sinks(`(req, res) => { const f = path.resolve(BASE, req.query.f); if (!f.startsWith(BASE)) return; fs.readFile(f); }`, "js"), ["~path_traversal"]);
+  assert.deepEqual(sinks(`func h(w http.ResponseWriter, r *http.Request) {\n\tp := filepath.Clean(filepath.Join(base, r.URL.Query().Get("f")))\n\tif !strings.HasPrefix(p, base) {\n\t\treturn\n\t}\n\tos.ReadFile(p)\n}`, "go"), ["~path_traversal"]);
 });
 test("LOW: a basename name reassigned with raw input is reported", () => {
   assert.deepEqual(sinks(`(req, res) => { let f = path.basename(req.query.a); f = req.query.b; fs.readFile(f); }`, "js"), ["~path_traversal"]);
-  assert.deepEqual(sinks(`(req, res) => { const f = path.basename(req.query.a); fs.readFile(f); }`, "js"), []);
+  assert.deepEqual(sinks(`(req, res) => { const f = path.basename(req.query.a); fs.readFile(f); }`, "js"), ["~path_traversal"]);
 });
 
 // ---- MEDIUM: explicit `sh -c` on every pack; require("child_process").exec; promisified exec; Kotlin without `new`

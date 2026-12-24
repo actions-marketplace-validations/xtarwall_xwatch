@@ -58,8 +58,9 @@ export interface MapResult {
   frameworkLabel: string | null;
 }
 
-/** weak = a guard was found in the handler but could not be tied to the call: lower confidence, still reported. */
-export interface LocalCheckHit { kind: SinkKind; method: string; path: string; file: string; line: number; anyMethod?: boolean; weak?: boolean }
+/** weak = a guard-like check was seen in the handler (at `guard`, "file:line" when found): lower confidence, still
+ *  reported, never cleared. LOCAL ONLY. */
+export interface LocalCheckHit { kind: SinkKind; method: string; path: string; file: string; line: number; anyMethod?: boolean; weak?: boolean; guard?: string }
 export interface LocalSkip { method: string; path: string; file: string; line: number; reason: "too_large" | "unreadable" | "body_not_read" }
 
 /** The language pack's framework, read from its manifests and imports (local only, never sent). Each file is tested on
@@ -220,6 +221,7 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
 
   // local code checks (they read code, so they never enter the summary): a handler they could not read is listed
   const local = { checks: [] as LocalCheckHit[], skipped: [] as LocalSkip[] };
+  const byPathText = new Map(allFiles.map((f) => [f.path, f.text]));
   for (const x of rows) {
     const at = { method: x.r.method, path: "/" + x.r.segments.join("/"), file: x.r.file, line: x.r.line };
     // a handler whose body was not read (in another file, over a pack's read cap, unresolved) is listed, never passed
@@ -227,9 +229,12 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     if (code === undefined || masked === undefined || (!x.r.bodyKnown && !code)) { local.skipped.push({ ...at, reason: "body_not_read" }); continue; }
     const s = handlerSinks(code, masked, x.r.lang ?? "js");
     if (s.skipped) local.skipped.push({ ...at, reason: s.skipped });
-    const kinds = new Map<SinkKind, boolean>(s.hits.map((h) => [h.kind, h.weak === true]));
-    if (!x.r.lang && buildsSqlFromInput(code, masked)) kinds.set("sql_concat", false);
-    for (const [kind, weak] of kinds) local.checks.push({ kind, ...at, ...(x.r.anyMethod ? { anyMethod: true } : {}), ...(weak ? { weak: true } : {}) });
+    const kinds = new Map<SinkKind, { weak: boolean; guardAt?: number }>(s.hits.map((h) => [h.kind, { weak: h.weak === true, guardAt: h.guardAt }]));
+    if (!x.r.lang && buildsSqlFromInput(code, masked)) kinds.set("sql_concat", { weak: false });
+    for (const [kind, k] of kinds) {
+      const guard = k.weak && k.guardAt !== undefined ? guardLocation(code, k.guardAt, x.r.sinkFile ?? x.r.file, x.r.file, x.r.line, byPathText) : null;
+      local.checks.push({ kind, ...at, ...(x.r.anyMethod ? { anyMethod: true } : {}), ...(k.weak ? { weak: true } : {}), ...(guard ? { guard } : {}) });
+    }
   }
 
   uncovered.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) || a.line - b.line || a.reason.localeCompare(b.reason));
@@ -249,6 +254,28 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     anyMethod: rows.filter((x) => x.r.anyMethod).map((x) => ({ file: x.r.file, line: x.r.line })),
     frameworkLabel: jsApp.framework === "unknown" && packName ? packFramework(allFiles, packName) : null,
   };
+}
+
+/**
+ * Where a guard-like check sits, as "file:line", for a Possible finding. The handler text has no file offsets, so the
+ * check's own line is looked up in the file the body came from (searching from the route's line first, since a body
+ * follows its route), then anywhere in that file. Never another file: a guard is never cited where it is not. null when
+ * the line is not found (the report then says "in this handler").
+ */
+export function guardLocation(code: string, at: number, bodyFile: string, routeFile: string, routeLine: number, files: ReadonlyMap<string, string>): string | null {
+  const ls = code.lastIndexOf("\n", at - 1) + 1;
+  let le = code.indexOf("\n", at); if (le < 0) le = code.length;
+  const want = code.slice(ls, Math.min(le, ls + 400)).trim();
+  const text = files.get(bodyFile);
+  if (!want || text === undefined) return null;
+  let from = 0;
+  if (bodyFile === routeFile) for (let n = 1; n < routeLine && from >= 0; n++) from = text.indexOf("\n", from) + 1 || -1;
+  let i = from > 0 ? text.indexOf(want, from) : -1;
+  if (i < 0) i = text.indexOf(want);
+  if (i < 0) return null;
+  let line = 1;
+  for (let j = text.indexOf("\n"); j >= 0 && j < i; j = text.indexOf("\n", j + 1)) line++;
+  return `${bodyFile}:${line}`;
 }
 
 /** Map a local repo. Same confinement as the MCP front door (resolveRepo + hardened git). */
