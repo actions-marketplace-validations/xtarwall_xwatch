@@ -41,36 +41,48 @@
 ### What `xwatch check` finds, per language (offline, tested)
 
 Each row is a small test app in this repo (`engine/test/fixtures/stranger/<stack>/`) with the same four holes, plus a
-safe twin (sign-in check, allow-listed URL, argument list instead of a shell, owner-scoped query) that must stay clean.
+safe twin (sign-in check, allow-listed URL, argument list instead of a shell, owner-scoped query) that must have no
+high finding.
 Run offline, with no AI key and no brain: every finding below comes from the public checks and the local code checks on
 your machine. Findings are **Suspected** (read from the code, never attacked).
 
 | Language | Framework tested | Unauthenticated admin change (CWE-306) | Command injection (CWE-78) | SSRF (CWE-918) | Unauthenticated read of a person's record by id (CWE-306) | Safe twin |
 |---|---|---|---|---|---|---|
-| JavaScript / TypeScript | Express | found | found | found | found | 0 findings |
-| Python | Flask | found | found | found | found | 0 findings |
-| Python | FastAPI | found | found | found | found | 0 findings |
-| Go | net/http | found | found | found | found | 0 findings |
-| Go | Gin | found | found | found | found | 0 findings |
-| Java | Spring | found | found | found | found | 0 findings |
-| PHP | Laravel | found | found | found | found | 0 findings |
-| Ruby | Sinatra | found | found | found | found | 0 findings |
-| Rust | Axum | found | found | found | found | 0 findings |
-| C# | ASP.NET Core (minimal API) | found | found | found | found | 0 findings |
+| JavaScript / TypeScript | Express | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Python | Flask | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Python | FastAPI | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Go | net/http | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Go | Gin | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Java | Spring | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| PHP | Laravel | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Ruby | Sinatra | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| Rust | Axum | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+| C# | ASP.NET Core (minimal API) | found | found | found | found | 0 high; 1 Possible (the allow-listed fetch) |
+
+**"Possible" findings.** When a local code check sees a guard-like check in the handler (an allow-list check before a
+fetch, a `basename` or a base-folder check before a file read), it does not decide for you whether that check really
+covers the call. It reports the finding as medium, never high, and says *"Possible: a check was seen at <file:line>;
+confirm it covers this call."* Look at that line: if it guards the call, you are done. A check is never taken as proof
+of safety, because a check that almost guards (a stale variable, an `&&`, a prefix that also matches a sibling folder)
+looks the same in code. Only forms that are safe by their shape say nothing: an argument list with a literal program and
+no shell, a query with parameters, a URL or path with no request input in it.
 
 Also tested:
-- **Path traversal (CWE-22):** request input used as a file path, on JavaScript / TypeScript and Python handlers. A
-  `normalize` / `realpath` alone does not clear it (reported at lower confidence); a prefix check or `basename` on the
-  same value, before the call, does.
+- **Path traversal (CWE-22):** request input used as a file path, on JavaScript / TypeScript and Python handlers. With a
+  `normalize`, `realpath`, `basename` or base-folder check in the handler it is reported as Possible.
 - **SQL built from request input (CWE-89):** on JavaScript / TypeScript handlers. On the other packs the SQL check
   sees text joined inside the query call or in a one-line assignment passed to it; multi-line concatenation, `sql +=`
   and `StringBuilder` / `.append` are not detected yet.
 - **Command injection (CWE-78), more forms:** an explicit shell with `-c` on every pack (`spawn("sh", ["-c", x])`,
   `subprocess.run(["sh", "-c", x])`, Ruby `system("sh", "-c", x)`), `require("child_process").exec(..)` and a
-  promisified `execAsync(..)`; Kotlin `ProcessBuilder(..)`, `URL(x).readText()` and `File(..)` (no `new`) are read too.
-- **Not fooled by look-alike guards:** a deny-list check (`DISALLOWED_HOSTS`, `unsafeHosts`) never clears SSRF; an
-  allow-list or base-folder check clears a call only when it exits on failure or encloses the call (a base-folder check
-  also needs a resolved path and a non-literal base); anything else is kept at lower confidence.
+  promisified `execAsync(..)`; Kotlin `ProcessBuilder(..)`, `URL(x).readText()` and `File(..)` (no `new`) are read too;
+  a program name taken from the request (`spawn(req.query.p, ..)`, `subprocess.run([h, ..])`, `exec.Command(p, ..)`,
+  `new ProcessBuilder(p, ..)`, `Process.Start(cmd)`), a .NET `new ProcessStartInfo { FileName = "bash", Arguments = .. }`
+  and Ruby `%w[..].push(h).join(" ")` are flagged.
+- **SSRF (CWE-918), more Java forms:** `URI.create(x).toURL().openStream()`, `new URI(x)` then `u.toURL().openStream()`
+  and `new HttpGet(URI.create(x))`; a URI only parsed for its host (`URI.create(x).getHost()`) is not a request.
+- **Not fooled by look-alike guards:** a deny-list check (`DISALLOWED_HOSTS`, `unsafeHosts`) does not even lower SSRF to
+  Possible; a handler's own name (`verifyWebhook`, `validate_api_key`) is never read as a sign-in check in Python or Java.
 - **Handlers in another file:** an Express / Hono / Fastify handler exported by another file of the repo
   (`app.get("/x", ctrl.ping)`, `require("./ctrl").ping`) is followed one step for these checks; a handler they cannot
   read at all is listed under "Not assessed" with why.
@@ -81,8 +93,8 @@ Also tested:
   `any`, Next.js Pages API handlers with no method check, Laravel `Route::any`, ASP.NET Core `Map`, Rails
   `match ..., via: :all` and actix `web::resource(..).to(h)` / `web::route().to(h)`. chi `Mount`, a middleware branch
   (`app.Map("/x", b => b.Run(..))`) and fallbacks stay listed under "Not assessed".
-- A handler the local checks could not read (over 256 KB, for example) is listed under "Not assessed", never passed as
-  clean.
+- A handler the local checks could not read (over 256 KB, or a call in it that never closes) is listed under "Not
+  assessed", never passed as clean.
 
 ### The engine behind it, measured
 
