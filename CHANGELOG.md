@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Silent-gap sweep (XW37, 0.2.9 list items 16, 17, 18, 20, 21, 25, 26, 27). TypeScript arrow helpers with a return-type
+  annotation (`const f = (x: string): Promise<void> => ..`) are indexed, same file and across files (a call to one was
+  silent; the type is walked once with the bracket table and angle depth; an annotation past the limit is indexed with no
+  body, so a tainted call is listed). C# expression-bodied members (`static string Wrap(string h) => RunPing(h);`) are
+  read from `=>` to the top-level `;` and followed (they were listed over_budget). C# helpers in another project file are
+  followed: through `using static App.Net;` and through a project type named before the call (`Net.RunPing(h)`), from
+  controllers and minimal-API lambdas alike (they were silent); a project type whose files do not define the method is
+  listed (calls_unread). A class whose base sits in another file (PHP `extends` through a required file, JS `extends
+  Base` imported, JS `extends ns.Base`) runs the base's constructor and is followed there; a class of the handler's own
+  file (JS, PHP) is now followed too (it was silent), a store-only class stays quiet, a library / built-in base (`extends
+  Error`) is not listed, `extends mixin(Base)` is listed. The class lookups read one index per file (one pass) instead
+  of three whole-file regexes per name. Pulumi: `gcp:cloudrun:IamMember|IamBinding`, `gcp:serviceaccount:IAMMember|
+  IAMBinding`, `gcp:folder:IAMMember|IAMBinding` and `gcp:organizations:IAMBinding` are read (they were listed as
+  unmapped); folder and organization grants use the scope rule, so an invoker role to everyone there is flagged. A
+  Main.yaml / Main.json that cannot be parsed also lists the project (`pulumi_yaml_no_resources`) beside `yaml_unparsed`.
 - C# mapper (XW35): `@"""…"` and `$@"""…"` are verbatim strings, never raw (C# has no verbatim raw string): before,
   the lexer looked for a closing run of three or more quotes, missed the real end and silently swallowed the code
   after it (a sink, a route). Many unsure interpolated literals on one line (`$"{:"` repeated) now share one scan to

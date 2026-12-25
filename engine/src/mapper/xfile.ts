@@ -280,6 +280,26 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
     return null;
   };
   const goPkgFiles = (dir: string) => (dirFiles.get(dir) ?? []).filter((p) => p.endsWith(".go") && !p.endsWith("_test.go"));
+  /** XW37 (0.2.9 item 27): C# has no per-file imports of project code: a type is reached through its name (`Net.RunPing(h)`)
+   *  or a `using static App.Net;` line. Each project .cs file's declared type names are read once, on first use (the
+   *  read is charged to the work budget; at most MAX_XFILES files). */
+  let csTypes: Map<string, string[]> | null = null;
+  const CS_TYPE = /(?<![\w$.])(?:class|struct|record|interface|enum)(?=[ \t]+([A-Za-z_]\w*))/g;
+  const csTypeFiles = (name: string): string[] | undefined => {
+    if (!csTypes) {
+      csTypes = new Map();
+      let n = 0;
+      for (const p of paths) {
+        if (!p.endsWith(".cs")) continue;
+        if (++n > MAX_XFILES || work < 0) break;
+        const t = textOf(p);
+        if (t === undefined) continue;
+        work -= t.length;
+        for (const m of t.matchAll(CS_TYPE)) { let l = csTypes.get(m[1]); if (!l) csTypes.set(m[1], (l = [])); if (l[l.length - 1] !== p) l.push(p); }
+      }
+    }
+    return csTypes.get(name);
+  };
 
   function parse(hf: HelperFile, path: string, lang: SinkLang): Links {
     const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set(), unresolvedStar: false };
@@ -388,6 +408,22 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         // XW33 item 2: a project file that cannot be read (never Composer's vendor/ autoloader: a library)
         else if (!/(^|\/)vendor\/|autoload/.test(rel)) L.unresolvedStar = true;
       }
+    } else if (lang === "dotnet") {
+      // XW37 (item 27): `using static App.Net;` puts Net's members in scope like a wildcard; a project type named before
+      // a call (`Net.RunPing(h)`) is a namespace to its files. A type this file declares itself is left to the same-file
+      // reader (a partial class elsewhere is then not read: its calls stay with the same-file rules)
+      const own = new Set<string>();
+      for (const m of masked.matchAll(CS_TYPE)) own.add(m[1]);
+      for (const m of masked.matchAll(/\busing[ \t]+static[ \t]+(?:global::)?([A-Za-z_][\w.]*)[ \t]*;/g)) {
+        const t = m[1].split(".").pop()!;
+        const fs = own.has(t) ? undefined : csTypeFiles(t)?.filter((p) => p !== path);
+        if (fs?.length) L.star.push(...fs);
+      }
+      for (const m of masked.matchAll(/(?<![\w$.>:])([A-Za-z_]\w*)[ \t]*\.[ \t]*[A-Za-z_]\w*[ \t]*\(/g)) {
+        if (L.ns.has(m[1]) || own.has(m[1])) continue;
+        const fs = csTypeFiles(m[1])?.filter((p) => p !== path);
+        if (fs?.length) addNs(m[1], fs);
+      }
     } else if (lang === "ruby") {
       for (const m of code.matchAll(/\brequire_relative[ \t(]*(["'])([^"'\n]{1,300})\1/g)) {
         if (!live(masked, m.index!)) continue;
@@ -438,7 +474,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   };
   return {
     attach(hf, path, lang) {
-      if (linked.has(hf) || !["js", "python", "go", "php", "ruby"].includes(lang)) return;
+      if (linked.has(hf) || !["js", "python", "go", "php", "ruby", "dotnet"].includes(lang)) return;
       linked.add(hf);
       let L: Links | null = null;
       const get = () => (L ??= parse(hf, path, lang));
@@ -486,7 +522,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
             return out.length ? out : "unresolved";
           }
           if (t === "unresolved") return t;
-          if (lang === "go") { const d = definers(t, name); return typeof d === "string" ? d : d.length ? d.map((file) => ({ file, name })) : "unresolved"; }
+          if (lang === "go" || lang === "dotnet") { const d = definers(t, name); return typeof d === "string" ? d : d.length ? d.map((file) => ({ file, name })) : "unresolved"; }
           const f = open(t[0], lang);
           return typeof f === "string" ? f : [{ file: f, name }];
         }

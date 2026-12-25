@@ -66,6 +66,13 @@ const TOKENS: Record<string, string> = {
   "gcp:cloudrun:service": "google_cloud_run_service", "gcp:cloudfunctionsv2:function": "google_cloudfunctions2_function",
   "gcp:projects:iammember": "google_project_iam_member", "gcp:projects:iambinding": "google_project_iam_binding",
   "gcp:organizations:iammember": "google_organization_iam_member",
+  // XW37 (0.2.9 items 20 + 25): IAM types with nothing before `Iam` (the generic gcpIamToken needs a resource word), and
+  // the folder / organization grants that are not one resource: folder and organization map to the scope rule (an invoker
+  // role to everyone on a whole folder or organization IS flagged)
+  "gcp:cloudrun:iammember": "google_cloud_run_service_iam_member", "gcp:cloudrun:iambinding": "google_cloud_run_service_iam_binding",
+  "gcp:serviceaccount:iammember": "google_service_account_iam_member", "gcp:serviceaccount:iambinding": "google_service_account_iam_binding",
+  "gcp:folder:iammember": "google_folder_iam_member", "gcp:folder:iambinding": "google_folder_iam_binding",
+  "gcp:organizations:iambinding": "google_organization_iam_binding",
   "gcp:secretmanager:secretiammember": "google_secret_manager_secret_iam_member",
   // Azure (the classic `azure` provider; azure-native is listed)
   "azure:storage:account": "azurerm_storage_account", "azure:storage:container": "azurerm_storage_container",

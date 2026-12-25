@@ -100,7 +100,8 @@ test("XW34-15 quiet twins: a main: folder outside the scan root or with no Main 
   assert.deepEqual(reasons([{ path: "infra/Pulumi.yaml", text: proj("main: ./src\n") }, { path: "infra/Main.yaml", text: "resources:\n" + res("site", "aws:s3:Bucket", { acl: "public-read" }) }]), ["pulumi_yaml_no_resources"]);
   const broken = scan([{ path: "infra/Pulumi.yaml", text: proj("main: src\n") }, { path: "infra/src/Main.yaml", text: "resources: [\n" }]);
   assert.deepEqual(broken.findings, []);
-  assert.deepEqual(broken.notUnderstood.map((c) => `${c.reason}@${c.file}`), ["yaml_unparsed@infra/src/Main.yaml"]);
+  // XW37 (item 21): the project is listed too (its program was not read)
+  assert.deepEqual(broken.notUnderstood.map((c) => `${c.reason}@${c.file}`).sort(), ["pulumi_yaml_no_resources@infra/Pulumi.yaml", "yaml_unparsed@infra/src/Main.yaml"]);
 });
 
 test("XW34-15: ${name} to a literal config default or variable is checked (kind kept, inside a longer string, inside policy JSON)", () => {
@@ -232,7 +233,8 @@ test("XW34B-3: a Main.yaml shared by several projects is parsed once and reporte
   assert.equal(r.formats.pulumi, 3);
   // a broken shared Main is listed once, not once per project
   const broken = scan([p("a"), p("b"), { path: "shared/Main.yaml", text: "resources: [\n" }]);
-  assert.deepEqual(broken.notUnderstood.map((c) => `${c.reason}@${c.file}`), ["yaml_unparsed@shared/Main.yaml"]);
+  // (XW37 item 21: each project naming it is listed at its own Pulumi.yaml)
+  assert.deepEqual(broken.notUnderstood.map((c) => `${c.reason}@${c.file}`).sort(), ["pulumi_yaml_no_resources@a/Pulumi.yaml", "pulumi_yaml_no_resources@b/Pulumi.yaml", "yaml_unparsed@shared/Main.yaml"]);
   // past MAX_PROJECTS_PER_MAIN (8): the ninth project lists the cap at its main: line
   const nine = scan([...Array.from({ length: 9 }, (_, i) => p(`p${i}`)), main]);
   assert.equal(nine.findings.length, 1);

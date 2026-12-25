@@ -1265,6 +1265,28 @@ function skipBlanks(m: string, i: number, newlines: boolean, lim: number): numbe
   return i;
 }
 const JS_BOUND = /(?:\b(?:const|let|var)[ \t]+|(?<![\w$.])(?:module\.)?exports\.)([A-Za-z_$][\w$]*)[ \t]*=[ \t]*(?:async[ \t]+)?(?:function\b[ \t]*(?:\*[ \t]*)?(?:[A-Za-z_$][\w$]*[ \t]*)?)?\(/g;
+/** 0.2.9 item 16 (XW37): the `=>` of an arrow function whose parameter list closes at `close`, past an optional
+ *  TypeScript return-type annotation (`(x: string): Promise<Map<string, number>> =>`). The type is walked once (linear):
+ *  (…) […] {…} groups are jumped with the bracket table, `<` / `>` are counted (a function type's `=>` inside `<…>` is
+ *  part of the type). -1: not an arrow function (no `=>`, or `;` `,` `)` `]` `}` or a plain `=` at the top of the type);
+ *  -2: an annotation that cannot be lined up within the handler-size limit (indexed with no body: a tainted call to it
+ *  is listed, never silent). */
+function jsArrowAt(m: string, table: Int32Array, close: number): number {
+  let i = skipBlanks(m, close + 1, false, m.length);
+  if (m.startsWith("=>", i)) return i;
+  if (m[i] !== ":") return -1;
+  const lim = Math.min(m.length, i + 1 + MAX_HANDLER_BYTES);
+  let angle = 0;
+  for (i++; i < lim; i++) {
+    const c = m[i];
+    if ((c === "(" || c === "[" || c === "{") && table[i] > i) { i = table[i]; continue; }
+    if (c === "=" && m[i + 1] === ">") { if (angle === 0) return i; i++; continue; }
+    if (c === "<") angle++;
+    else if (c === ">") { if (angle > 0) angle--; }
+    else if (angle === 0 && (c === ";" || c === "," || c === ")" || c === "]" || c === "}" || c === "=" || c === "(" || c === "[" || c === "{")) return -1;
+  }
+  return lim < m.length ? -2 : -1;
+}
 
 function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
   if (file.code.length !== file.masked.length || file.masked.length > 4 * MAX_HANDLER_BYTES) return null;
@@ -1304,8 +1326,10 @@ function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
     const name = d[1], open = d.index! + d[0].length - 1, close = ix.table[open];
     if (NOT_NAME.has(name) || close < 0) continue;
     const arrow = !/\bfunction\b/.test(d[0].slice(d[0].indexOf("=")));
-    if (arrow && !m.startsWith("=>", skipBlanks(m, close + 1, false, m.length))) continue; // `const x = (a + b)`: not a function
-    const def: HelperDef = { name, at: d.index!, open, params: null, body: undefined, ...(arrow ? { arrow: true, headerCall: false } : {}) };
+    // `const x = (a + b)`: not a function; XW37 (item 16): a TS return type may stand before the `=>`
+    const ar = arrow ? jsArrowAt(m, ix.table, close) : 0;
+    if (ar === -1) continue;
+    const def: HelperDef = { name, at: d.index!, open, params: null, body: ar === -2 ? null : undefined, ...(arrow ? { arrow: true, headerCall: false } : {}) };
     let l = ix.byName.get(name); if (!l) ix.byName.set(name, (l = [])); l.push(def);
   }
   per.set(lang, ix);
@@ -1452,8 +1476,8 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
     const close = d.open >= 0 ? ix.table[d.open] : -1;
     // XW33C item 3: the `=>` and the body start are found by a linear scan (no fixed window): a body that does not
     // start within the handler-size limit cannot be lined up (null: a tainted call is listed)
-    const arAt = close > 0 ? skipBlanks(m, close + 1, false, m.length) : -1;
-    if (arAt >= 0 && m.startsWith("=>", arAt)) {
+    const arAt = close > 0 ? jsArrowAt(m, ix.table, close) : -1;
+    if (arAt >= 0) {
       const oLim = Math.min(m.length, arAt + 2 + MAX_HANDLER_BYTES);
       const o = skipBlanks(m, arAt + 2, true, oLim);
       if (o >= oLim) body = null;
@@ -1481,7 +1505,20 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
     d.decl = true;
   } else {
     const close = d.open >= 0 ? ix.table[d.open] : -1;
-    if (close > 0) {
+    // 0.2.9 item 26 (XW37): a C# expression-bodied member `static string Wrap(string h) => RunPing(h);` reads from its
+    // `=>` to the top-level `;` (balanced groups jumped with the bracket table: linear); `brace` is the `=>` so the
+    // header check reads nothing between `)` and `=>`. An unmatched closer or no `;` within the limit: null (listed)
+    const ea = lang === "dotnet" && close > 0 ? skipBlanks(m, close + 1, true, Math.min(m.length, close + 1 + 4000)) : -1;
+    if (ea >= 0 && m.startsWith("=>", ea)) {
+      const lim = Math.min(m.length, ea + 2 + MAX_HANDLER_BYTES);
+      let i = ea + 2;
+      for (; i < lim; i++) {
+        const c = m[i];
+        if ((c === "(" || c === "[" || c === "{") && ix.table[i] > i) { i = ix.table[i]; continue; }
+        if (c === ";" || c === ")" || c === "]" || c === "}") break;
+      }
+      if (i < lim && m[i] === ";") body = { start: d.at, end: i, brace: ea };
+    } else if (close > 0) {
       const o = bodyBrace(m, ix.table, close + 1, lang), e = o >= 0 ? ix.table[o] : -1;
       if (o === -2) d.decl = true;
       if (o >= 0 && e > o) body = { start: d.at, end: e + 1, brace: o };
@@ -1893,15 +1930,40 @@ function classBrace(m: string, table: Int32Array, from: number): { brace: number
   }
   return { brace: -1, heritage: "" };
 }
+/** 0.2.9 item 17 (XW37): what classTargetOnce asks of a file, for every name in ONE pass per file (it ran three whole-file
+ *  regexes per name: names x file). The same rules as before: a value binding (`const|let|var|function NAME`,
+ *  `exports.NAME =`, an indented `NAME =` that is not `==` / `=>`), the first `class NAME` (where `class` starts and where
+ *  the name ends) and `interface|type|struct NAME`. Zero-width keyword matches with the name in a lookahead, so one
+ *  match never hides another (`record struct S`). */
+interface ClassIx { values: Set<string>; classes: Map<string, { pos: number; afterName: number }>; types: Set<string> }
+const classIxCache = new WeakMap<HelperFile, ClassIx>();
+const CI_VALUE = /(?<![\w$.])(?:const|let|var|function)(?=[ \t]+([A-Za-z_$][\w$]*))|(?<![\w$.])exports\.([A-Za-z_$][\w$]*)[ \t]*=|^(?=[ \t]*([A-Za-z_$][\w$]*)[ \t]*=(?![=>]))/gm;
+const CI_CLASS = /(?<![\w$])class(?=([ \t]+)([A-Za-z_$][\w$]*))/g;
+const CI_TYPE = /(?<![\w$])(?:interface|type|struct)(?=[ \t]+([A-Za-z_$][\w$]*))/g;
+function classIndex(f: HelperFile): ClassIx {
+  let ci = classIxCache.get(f);
+  if (ci) return ci;
+  const m = f.masked;
+  ci = { values: new Set(), classes: new Map(), types: new Set() };
+  for (const v of m.matchAll(CI_VALUE)) ci.values.add(v[1] ?? v[2] ?? v[3]);
+  for (const c of m.matchAll(CI_CLASS)) if (!ci.classes.has(c[2])) ci.classes.set(c[2], { pos: c.index!, afterName: c.index! + 5 + c[1].length + c[2].length });
+  for (const t of m.matchAll(CI_TYPE)) ci.types.add(t[1]);
+  classIxCache.set(f, ci);
+  return ci;
+}
+/** XW37 (item 18): the file a constructor found through a base class in ANOTHER file belongs to (the follower reads it
+ *  there, with that file's own index and links) */
+const ctorHome = new WeakMap<HelperDef, { file: HelperFile; ix: HelperIndex; hops: number }>();
 function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: string, depth: number): HelperDef | "inert" | null {
-  const m = f.masked, n = name.replace(/\$/g, "\\$");
+  const m = f.masked, ci = classIndex(f);
   // a value of the same name (TS allows `type F` beside `const F`): never suppressed by the type
-  if (new RegExp(`(?:^|[^\\w$.])(?:const|let|var|function)[ \\t]+${n}(?![\\w$])|(?:^|[^\\w$.])exports\\.${n}[ \\t]*=|^[ \\t]*${n}[ \\t]*=(?![=>])`, "m").test(m)) return null;
-  const cls = new RegExp(`(?:^|[^\\w$])class[ \\t]+${n}(?![\\w$])`).exec(m);
-  if (!cls) return new RegExp(`(?:^|[^\\w$])(?:interface|type|struct)[ \\t]+${n}(?![\\w$])`).test(m) ? "inert" : null;
-  const pos = cls.index + cls[0].lastIndexOf("class"); // the match may start at the character before `class`
+  if (ci.values.has(name)) return null;
+  const cls = ci.classes.get(name);
+  if (!cls) return ci.types.has(name) ? "inert" : null;
+  const pos = cls.pos;
   let ctor: HelperDef | undefined, base: string | null | undefined; // undefined: no base; null: a base that cannot be followed
-  const afterName = cls.index + cls[0].length;
+  let baseNs: string | undefined;
+  const afterName = cls.afterName;
   if (lang === "python") {
     // XW33C item 2: `class F(Base):` with no __init__ of its own runs the base's: followed when the base is a class of
     // this file, else listed; `class F:`, `class F():` and `class F(object):` have no base
@@ -1932,7 +1994,9 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
       if (im) b = b.slice(0, im.index);
       if (b.includes("<")) b = b.slice(0, b.indexOf("<"));
       b = b.trim();
-      base = /^[A-Za-z_$][\w$]*$/.test(b) ? b : null;
+      const q = /^([A-Za-z_$][\w$]*)[ \t]*\.[ \t]*([A-Za-z_$][\w$]*)$/.exec(b); // XW37 (item 18): `extends ns.Base`
+      if (q && lang === "js") { baseNs = q[1]; base = q[2]; }
+      else base = /^[A-Za-z_$][\w$]*$/.test(b) ? b : null;
     }
     if (lang === "php" && /(?:^|[;{}])[ \t\r\n]*use[ \t]+[\\A-Za-z_]/.test(m.slice(brace, end))) base ??= null;
     if (lang === "php") ctor = ix.byName.get("__construct")?.find((d) => d.at > brace && d.at < end);
@@ -1947,8 +2011,20 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
   } else return "inert"; // Go has no classes; Ruby `Foo.new(..)` is not a call to `Foo(`
   if (!ctor) {
     if (base === undefined) return "inert"; // no constructor of its own and no base: nothing runs but field set-up
-    if (base === null || base === name) return null;
-    return classTarget(f, ix, lang, base, depth + 1); // the base's constructor runs (a base not in this file: null, listed)
+    if (base === null || (base === name && baseNs === undefined)) return null;
+    // the base's constructor runs: a class of this file is read here; XW37 (item 18) a base from another file is read
+    // there, through this file's own link (an import, a required / included file); a base the link names as a library
+    // or built-in (`extends Error`) runs library code (not followed, like a library call); a base that cannot be read: null
+    const bci = classIndex(f);
+    if (baseNs === undefined && (bci.classes.has(base) || bci.types.has(base) || bci.values.has(base) || !f.link)) return classTarget(f, ix, lang, base, depth + 1);
+    const ln = f.link?.(base, baseNs);
+    if (ln === undefined) return "inert";
+    if (typeof ln === "string" || ln.length !== 1) return null;
+    const t = ln[0], tix = indexOf(t.file, lang);
+    if (!tix || tix.byName.has(t.name)) return null;
+    const v = classTarget(t.file, tix, lang, t.name, depth + 1);
+    if (v && v !== "inert" && !ctorHome.has(v)) ctorHome.set(v, { file: t.file, ix: tix, hops: 1 });
+    return v;
   }
   const body = bodyOf(f, ix, ctor, lang), close = ctor.open >= 0 ? ix.table[ctor.open] : -1;
   if (!body || close < 0) return ctor; // cannot be lined up: the follower lists a tainted call
@@ -1989,7 +2065,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         // makes no call, is inert; a constructor that makes calls is followed like a helper (XW33 item 7)
         const ct = classTarget(t.file, tix, lang, t.name);
         if (ct === "inert") { types++; continue; }
-        if (ct) { found.push({ defs: [ct], sc: { file: t.file, ix: tix, x: x + 1 } }); continue; }
+        if (ct) { const h = ctorHome.get(ct); found.push({ defs: [ct], sc: { file: h?.file ?? t.file, ix: h?.ix ?? tix, x: x + 1 + (h ? h.hops : 0) } }); continue; }
         // not defined there: re-exported from yet another file (`export { f } from ./impl`), else unreadable here
         // (`export const f = () => ..`, `exports.f = ..`): listed
         const r = go(t.file, t.name, undefined, x + 1, seen);
@@ -2034,9 +2110,20 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       }
       let defs = ix.byName.get(m[1]);
       let groups: { defs: HelperDef[]; sc: Scope }[] | null = defs ? [{ defs, sc }] : null;
+      if (!defs && (lang === "js" || lang === "php") && classIndex(sc.file).classes.has(m[1]) && !/^(?:this\.|\$this->|self::|static::)/.test(m[0])) {
+        // XW37 (item 18): `new Pinger(h)` for a class of this file: its constructor (or its base's, here or in another
+        // file through this file's link) is followed like a helper; a class that only stores values is inert; one whose
+        // constructor cannot be told is listed when the call carries input
+        const ct = classTarget(sc.file, ix, lang, m[1]);
+        const open = m.index! + m[0].length - 1;
+        if (ct === "inert") continue;
+        if (!ct) { work -= 1; notFollowed("unresolved", ctx, bodyCode, bodyMasked, open, table[open]); continue; }
+        const h = ctorHome.get(ct);
+        defs = [ct]; groups = [{ defs, sc: h ? { file: h.file, ix: h.ix, x: sc.x + h.hops } : sc }];
+      }
       if (!defs) {
         // XW33: a name imported from another project file (never `this.x(` / `self.x(`: a method of this file's type)
-        if (!sc.file.link || /^(?:self\.|this\s*\.|\$this->|self::|static::|cls\.)/.test(m[0])) continue;
+        if (!sc.file.link ||/^(?:self\.|this\s*\.|\$this->|self::|static::|cls\.)/.test(m[0])) continue;
         const r = lookup(m[1], sc);
         if (r === undefined) continue;
         if (typeof r === "string") { const open = m.index! + m[0].length - 1; work -= 1; notFollowed(r, ctx, bodyCode, bodyMasked, open, table[open]); csCallAt?.add(at); continue; }
