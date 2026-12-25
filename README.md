@@ -87,8 +87,9 @@ Also tested:
 - **Request input handed to a helper function in the same file** (`run_ping(host)`, `fetchPreview(url)`,
   `$this->lookup($id)`): the helper is read with those parameters as input, on every pack, and its own helper calls are
   followed up to 3 deep and 8 helper bodies per handler. Past that budget the route is listed under "Not assessed"
-  with why, never passed. An allow-list check in the handler still makes a helper's SSRF finding Possible. Helpers in
-  other files, overloaded names and Ruby methods defined without parentheses are not followed.
+  with why, never passed. An allow-list check in the handler still makes a helper's SSRF finding Possible. Ruby methods
+  defined without parentheses are not followed. Helpers in other files of the project: see "What it doesn't cover yet"
+  below for the languages and import forms that are followed.
 - **Command injection (CWE-78), more forms:** an explicit shell with `-c` on every pack (`spawn("sh", ["-c", x])`,
   `subprocess.run(["sh", "-c", x])`, Ruby `system("sh", "-c", x)`), `require("child_process").exec(..)` and a
   promisified `execAsync(..)`; Kotlin `ProcessBuilder(..)`, `URL(x).readText()` and `File(..)` (no `new`) are read too;
@@ -306,9 +307,35 @@ NetworkPolicy is only reported when nothing that could hold it was left unread.
 
 XWatch is not the full engine: no hosted checks on every push, no live protection, and its findings output is redacted (no proof-of-concept, only a digest prefix). The harness behind the numbers above and the ledger verifier are not public yet. None of those results come from a customer's app. [All stated gaps](https://xtarwall.com/#not-yet).
 
-The app check (`xwatch check`) reads each route handler's own code and the helper functions in the same file that it
-hands request input to (a fixed budget). SQL built in a repository or helper in another file is not seen by its local
-SQL check.
+The app check (`xwatch check`) reads each route handler's own code and the helper functions it hands request input to
+(a fixed budget), including helpers in **other files of the same project**, up to 2 file hops from the handler, when
+the helper is reached through:
+- **JavaScript / TypeScript:** `import { f } from "./x"` (also `as`, default, `* as ns`), `require("./x")`, barrel
+  re-exports (`export { f } from`, `export * from`, barrels of barrels), tsconfig / jsconfig `paths` aliases such as
+  `@/lib/db` (comments, trailing commas and a relative `extends` are read), a `.js` specifier for a `.ts` file, and
+  helpers written as `export const f = (x) => ..`, `const f = function (x) {..}` or `exports.f = ..` (in the same file
+  too);
+- **JavaScript / TypeScript and Python, objects and classes:** a method called on an imported project object or class
+  (`userRepo.findById(id)`, `UserRepo.find(uid)`) is followed when that file defines it as a function or method, else
+  listed;
+- **Python:** relative imports (`from .x import f`, `from ..pkg.x import f`, `from . import x`), imports of a package
+  inside the project (`from pkg.x import f`, `import pkg.x as x`, `import pkg.x` called as `pkg.x.f(..)`) and
+  `from .x import *` (also through another wildcard);
+- **Go:** functions in the other files of the same package, and packages of the same module (`go.mod`), named by
+  their `package` clause, and `.` dot imports;
+- **PHP:** functions in a file pulled in with `require` / `include` (`_once` too) of a literal path;
+- **Ruby:** methods in a file pulled in with `require_relative`, with or without brackets (`run_ping h`).
+
+A project import that cannot be read (a missing file, a value or lambda the reader cannot line up, a `@/` alias no
+config resolves, a non-dependency package name when the tsconfig itself cannot be read) is listed under "Not assessed"
+(calls_unread) when the call carries request input; so is a call that a wildcard, a Go dot import, or a PHP / Ruby
+required file missing from the repository may define (language built-ins such as `len`, `trim` or `puts`, and the
+Composer autoloader, are not listed). A chain past 2 file hops, or past the scan's cross-file budget (256 files,
+16 MB), is listed as over_budget. A class from another file whose constructor (`constructor`, `__init__`,
+`__construct`) only stores values is inert; one whose constructor makes calls is followed like a helper. A type of the
+same name never hides a value. Library imports are not followed. Not followed across files yet: Java / Kotlin
+same-package classes, C# same-namespace classes, PHP classes autoloaded through composer.json PSR-4, Rust modules, and
+method calls on an instance created in the handler (`repo = new Repo(); repo.find(id)`).
 
 ## Add it to your coding agent
 

@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- Mapper (XW33 last review round): the JS definition patterns no longer have two blank runs side by side (`function`
+  or `const f = function` followed by a long run of blanks took over 10 s; now linear), and `function *gen(` is
+  indexed. A class with no constructor of its own that `extends` another (or a Python class with a base other than
+  `object`) runs the base's constructor: followed when the base is a class of the same file, else listed (before:
+  taken as inert); the class body brace is found after generics and heritage (`class Box<T extends { id: string }>`).
+  Arrow expression bodies read past blank runs of any length (no 200-character window), linearly. The cross-file
+  linker builds one declared-name set per file in a single pass and charges its lookups to a work budget (over_budget
+  once spent). PHP built-ins are the exact names of PHP 8.x's `get_defined_functions()` (a generated data file,
+  `scripts/gen-php-builtins.mjs`), plus PHP-owned extension prefixes (`mb_`, `preg_`, `curl_`, ...): a project's
+  `get_user()` behind a missing require is now listed, not taken for a built-in.
+- Mapper (XW33 review round): tsconfig / jsconfig are now read by the real repo scan (before, only tests saw them, so
+  `paths` aliases never resolved in production), as JSONC (string-aware comment and trailing-comma removal) with a
+  relative `extends` followed; a config that cannot be read lists a non-dependency, non-built-in specifier. A wildcard
+  import / re-export, Go dot import, or PHP / Ruby required file that is missing now lists a call it may define
+  (built-ins and the Composer autoloader excepted), and wildcards of wildcards are followed. Python `import a.b` called
+  as `a.b.f(x)` is followed. Go imports are named by the target's `package` clause; dot imports work like wildcards.
+  The JS import reader is a bounded scanner (the old regex took over 20 s on an `import` followed by 200 KB of blanks).
+  Ruby calls without brackets (`run_ping h`) and ambiguous ones (`run_ping -h`) reach methods in `require_relative`
+  files. A type of the same name no longer hides a value; a class whose constructor makes calls is followed (one that
+  only stores values stays inert). JS / TS helpers written as `const f = (x) => ..`, `const f = function (x) {..}` or
+  `exports.f = ..` are followed in the same file and across files.
+- Mapper (XW33): request input handed to a helper in **another file of the same project** is now followed, up to 2
+  file hops from the handler and within the existing helper budget (8 bodies, 3 deep per handler) plus a per-scan
+  cross-file budget (256 files, 16 MB). Resolved: JS / TS imports, `require`, barrel re-exports and tsconfig `paths`
+  aliases; Python relative and package-local imports; Go same-package files and same-module packages; PHP `require` /
+  `include` of a literal path; Ruby `require_relative`. Before, such a call was silently not read. A project import
+  that cannot be read (missing file, a value or lambda export, unresolved alias) lists the route as
+  calls_unread when the call carries input; past the hop limit or the scan budget it is over_budget. Library imports
+  are unchanged. A method on an imported project object or class (`userRepo.findById(id)`, `UserRepo.find(uid)`) is
+  followed when that file defines it, else listed. Not yet: Java / Kotlin, C#, PHP PSR-4 classes, Rust modules.
 - Infrastructure (last fix round, fail closed): a Pulumi password URL with an interpolated user and a literal password
   (`${user}:literalpw@host`) is a plain secret, while one whose password is only an interpolation stays quiet. The
   strings inside a parsed policy or container-definitions JSON get the same mixed-value secret check (a password URL
