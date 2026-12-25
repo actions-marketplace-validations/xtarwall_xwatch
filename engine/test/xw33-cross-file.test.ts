@@ -163,3 +163,19 @@ test("a class from another file is treated as a type, as in the same file (not f
   assert.deepEqual(at(mapFiles([req, py("from .forms import PingForm", "str(PingForm(h))"), init, { path: "app/forms.py", text: "class PingForm:\n    def __init__(self, data):\n        self.data = data\n" }])), { kinds: [], skipped: [] });
   assert.deepEqual(at(mapFiles([pkg, js(`import { User } from "./models/user";`, "String(new User(h))"), { path: "src/models/user.js", text: "export class User {\n  constructor(name) { this.name = name; }\n}\n" }])), { kinds: [], skipped: [] });
 });
+
+test("a method on an imported project object or class: followed when defined there, else listed", () => {
+  const repo: F = { path: "app/repo.py", text: "import subprocess\n\nclass UserRepo:\n    @classmethod\n    def ping(cls, host):\n        return subprocess.check_output(\"ping \" + host, shell=True)\n" };
+  assert.deepEqual(at(mapFiles([req, py("from .repo import UserRepo", "UserRepo.ping(h)"), init, repo])), { kinds: ["cmd_injection"], skipped: [] });
+  const lit: F = { path: "src/repo.js", text: "export const userRepo = {\n  findById(id) { return db.query(\"SELECT * FROM u WHERE id = \" + id); },\n};\n" };
+  assert.deepEqual(at(mapFiles([pkg, js(`import { userRepo } from "./repo";`, "userRepo.findById(h)"), lit])).skipped, ["calls_unread"]);
+  assert.deepEqual(at(mapFiles([pkg, js(`import { userRepo } from "./repo";`, `userRepo.findById("1")`), lit])), { kinds: [], skipped: [] });
+});
+
+test("many calls into a large imported file stay fast (each import resolved once)", { timeout: 30_000 }, () => {
+  const big: F = { path: "src/models/user.js", text: "export default class User {}\n" + "// x\nconst pad = 1;\n".repeat(20_000) };
+  const t0 = Date.now();
+  const r = mapFiles([pkg, js(`import User from "./models/user";`, "[" + "String(new User(h)), ".repeat(5_000) + "1]"), big]);
+  assert.ok(Date.now() - t0 < 10_000, `took ${Date.now() - t0} ms`);
+  assert.deepEqual(at(r).skipped, []);
+});

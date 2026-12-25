@@ -9,7 +9,9 @@
   `include` of a literal path; Ruby `require_relative`. Before, such a call was silently not read. A project import
   that cannot be read (missing file, arrow-function or lambda export, unresolved alias) lists the route as
   calls_unread when the call carries input; past the hop limit or the scan budget it is over_budget. Library imports
-  are unchanged. Not yet: Java / Kotlin, C#, PHP PSR-4 classes, Rust modules.
+  are unchanged. A method on an imported project object or class (`userRepo.findById(id)`, `UserRepo.find(uid)`) is
+  followed when that file defines it, else listed. PHP / Ruby: a required file missing from the repository is not listed
+  (built-ins cannot be told apart). Not yet: Java / Kotlin, C#, PHP PSR-4 classes, Rust modules.
 - Mapper: compound writes and the multi-statement SQL reading now share one rule for when a statement goes on past a
   line break. A ternary split over lines (`x ?\n a :\n b`, `x\n ? a\n : b`), `??`, and more trailing operators
   (`-`, `*`, `%`, `^`, `=`, `<`, `=>`) or a leading `&&` / `->` now keep reading; before, input on a later line was

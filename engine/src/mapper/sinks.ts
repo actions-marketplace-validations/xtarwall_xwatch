@@ -1501,6 +1501,15 @@ const fileIds = new WeakMap<HelperFile, number>();
 let nextFileId = 1;
 const fileId = (f: HelperFile) => { let n = fileIds.get(f); if (n === undefined) fileIds.set(f, (n = nextFileId++)); return n; };
 const EMPTY_IX: HelperIndex = { byName: new Map(), table: new Int32Array(0) };
+/** XW33: whether a file declares a class / type of this name (cached per file + name: linear per scan). */
+const typeCache = new WeakMap<HelperFile, Map<string, boolean>>();
+function isType(f: HelperFile, name: string): boolean {
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return false;
+  let m = typeCache.get(f); if (!m) typeCache.set(f, (m = new Map()));
+  let v = m.get(name);
+  if (v === undefined) m.set(name, (v = new RegExp(`(?:^|[^\\w$])(?:class|interface|type|struct)[ \\t]+${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(f.masked)));
+  return v;
+}
 /** XW33: a module-qualified call (`db.findUser(id)`, `repo.find(uid)`, Go `store.Get(id)`, `Helpers::run(x)`). */
 const QCALL = /(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*(?:\.|::)[ \t]*([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
 
@@ -1533,7 +1542,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         if (l) { found.push({ defs: l, sc: { file: t.file, ix: tix, x: x + 1 } }); continue; }
         // a class / type of that name (`MyForm(request.POST)`, `new User(body)`): treated as a type in the same file
         // is (a Python / JS constructor is not followed), so not listed either
-        if (/^[A-Za-z_$][\w$]*$/.test(t.name) && new RegExp(`(?:^|[^\\w$])(?:class|interface|type|struct)[ \\t]+${t.name.replace(/\$/g, "\\$")}(?![\\w$])`).test(t.file.masked)) { types++; continue; }
+        if (isType(t.file, t.name)) { types++; continue; }
         // not defined there: re-exported from yet another file (`export { f } from "./impl"`), else unreadable here
         // (`export const f = () => ..`, `exports.f = ..`): listed
         const r = go(t.file, t.name, undefined, x + 1, seen);

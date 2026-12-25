@@ -134,7 +134,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   function parse(hf: HelperFile, path: string, lang: SinkLang): Links {
     const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set() };
     const { code, masked } = hf;
-    const addBare = (local: string, t: Target[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*$/.test(local)) L.bare.set(local, t); };
+    const addBare = (local: string, t: Target[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*$/.test(local)) { L.bare.set(local, t); L.nsNames.add(local); } };
     const addNs = (local: string, t: string[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*$/.test(local)) { L.ns.set(local, t); L.nsNames.add(local); } };
     if (lang === "js") {
       const names = (clause: string, file: string | "unresolved") => {
@@ -254,11 +254,33 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         }
         return out;
       };
+      // cached per name: each import is resolved once per file (a handler with many calls stays linear)
+      const cache = new Map<string, XLink | undefined>();
       hf.link = (name: string, ns?: string): XLink | undefined => {
+        const k = `${ns ?? ""}\0${name}`;
+        if (cache.has(k)) return cache.get(k);
+        const v = resolve(name, ns);
+        cache.set(k, v);
+        return v;
+      };
+      const resolve = (name: string, ns?: string): XLink | undefined => {
         const l = get();
         if (ns !== undefined) {
           const t = l.ns.get(ns);
-          if (t === undefined) return undefined;
+          if (t === undefined) {
+            // a method on an imported project object or class (`userRepo.findById(id)`, `UserRepo.find(uid)`): followed
+            // when that file defines it, else listed (an object literal's method, an inherited ORM method)
+            const b = l.bare.get(ns);
+            if (b === undefined) return undefined;
+            if (b === "unresolved") return b;
+            const out: { file: HelperFile; name: string }[] = [];
+            for (const t2 of b) {
+              const f = open(t2.path, lang);
+              if (typeof f === "string") return f;
+              if (definesName(f, lang, name)) out.push({ file: f, name });
+            }
+            return out.length ? out : "unresolved";
+          }
           if (t === "unresolved") return t;
           if (lang === "go") { const d = definers(t, name); return typeof d === "string" ? d : d.length ? d.map((file) => ({ file, name })) : "unresolved"; }
           const f = open(t[0], lang);
@@ -275,6 +297,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
             if (n === "default") {
               const raw = textOf(t.path) ?? "";
               n = /\bexport\s+default\s+(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/.exec(raw)?.[1]
+                ?? /\bexport\s+default\s+(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/.exec(raw)?.[1]
                 ?? /\bexport\s+default\s+([A-Za-z_$][\w$]*)\s*;?\s*(?:$|\n)/.exec(raw)?.[1]
                 ?? /\bmodule\.exports\s*=\s*([A-Za-z_$][\w$]*)\s*;?\s*(?:$|\n)/.exec(raw)?.[1] ?? "default";
             }

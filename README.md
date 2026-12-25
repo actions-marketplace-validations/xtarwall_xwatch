@@ -87,8 +87,9 @@ Also tested:
 - **Request input handed to a helper function in the same file** (`run_ping(host)`, `fetchPreview(url)`,
   `$this->lookup($id)`): the helper is read with those parameters as input, on every pack, and its own helper calls are
   followed up to 3 deep and 8 helper bodies per handler. Past that budget the route is listed under "Not assessed"
-  with why, never passed. An allow-list check in the handler still makes a helper's SSRF finding Possible. Helpers in
-  other files, overloaded names and Ruby methods defined without parentheses are not followed.
+  with why, never passed. An allow-list check in the handler still makes a helper's SSRF finding Possible. Ruby methods
+  defined without parentheses are not followed. Helpers in other files of the project: see "What it doesn't cover yet"
+  below for the languages and import forms that are followed.
 - **Command injection (CWE-78), more forms:** an explicit shell with `-c` on every pack (`spawn("sh", ["-c", x])`,
   `subprocess.run(["sh", "-c", x])`, Ruby `system("sh", "-c", x)`), `require("child_process").exec(..)` and a
   promisified `execAsync(..)`; Kotlin `ProcessBuilder(..)`, `URL(x).readText()` and `File(..)` (no `new`) are read too;
@@ -294,24 +295,28 @@ wildcards (Google Cloud has no `*` permission), CloudFront, Pulumi YAML resource
 XWatch is not the full engine: no hosted checks on every push, no live protection, and its findings output is redacted (no proof-of-concept, only a digest prefix). The harness behind the numbers above and the ledger verifier are not public yet. None of those results come from a customer's app. [All stated gaps](https://xtarwall.com/#not-yet).
 
 The app check (`xwatch check`) reads each route handler's own code and the helper functions it hands request input to
-(a fixed budget). Since the next release (unreleased on main) that includes helpers in **other files of the same
-project**, up to 2 file hops from the handler, when the helper is reached through:
+(a fixed budget), including helpers in **other files of the same project**, up to 2 file hops from the handler, when
+the helper is reached through:
 - **JavaScript / TypeScript:** `import { f } from "./x"` (also `as`, default, `* as ns`), `require("./x")`, barrel
   re-exports (`export { f } from`, `export * from`), tsconfig / jsconfig `paths` aliases such as `@/lib/db`, and a
   `.js` specifier for a `.ts` file;
+- **JavaScript / TypeScript and Python, objects and classes:** a method called on an imported project object or class
+  (`userRepo.findById(id)`, `UserRepo.find(uid)`) is followed when that file defines it as a function or method, else
+  listed;
 - **Python:** relative imports (`from .x import f`, `from ..pkg.x import f`, `from . import x`), imports of a package
   inside the project (`from pkg.x import f`, `import pkg.x as x`) and `from .x import *`;
 - **Go:** functions in the other files of the same package, and packages of the same module (`go.mod`);
 - **PHP:** functions in a file pulled in with `require` / `include` (`_once` too) of a literal path;
 - **Ruby:** methods in a file pulled in with `require_relative`.
 
-A project import that cannot be read (a missing file, an `export const f = () => ..` arrow function or a lambda, a
+For JS / TS, Python and Go, a project import that cannot be read (a missing file, an `export const f = () => ..` arrow function or a lambda, a
 `@/` alias no config resolves) is listed under "Not assessed" (calls_unread) when the call carries request input; a
 chain past 2 file hops, or past the scan's cross-file budget (256 files, 16 MB), is listed as over_budget. A class
 from another file is treated like a class in the same file (its constructor is not followed). Library imports are not
-followed. Not followed across files yet: Java / Kotlin same-package classes, C# same-namespace classes, PHP classes
-autoloaded through composer.json PSR-4, Rust modules, Ruby bare calls without brackets, and method calls on objects
-(`repo.find(id)` where `repo` is an instance rather than an imported module).
+followed. For PHP and Ruby a required file that is not in the repository is not listed (a call to it cannot be told
+apart from a built-in function). Not followed across files yet: Java / Kotlin same-package classes, C# same-namespace classes, PHP classes
+autoloaded through composer.json PSR-4, Rust modules, Ruby bare calls without brackets, and method calls on an instance created in the handler
+(`repo = new Repo(); repo.find(id)`).
 
 ## Add it to your coding agent
 
