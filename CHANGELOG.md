@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Infrastructure (second fix round, fail closed): a Pulumi `get:` counts as a lookup only when it holds a non-empty
+  `id`; any other `get:` is checked as declared and listed. `fn::secret` around a policy or container-definitions JSON
+  string with `${...}` is unwrapped and parsed (a public policy or a literal key inside is found), and a string mixing
+  literal text with `${...}` is checked for a secret shape (a password URL around a resolved `${db.endpoint}` is a plain
+  secret; a part-literal value under a secret name is listed). Not-understood entries past the per-file cap are counted
+  in one `coverage_cap` entry, and unevaluated Pulumi values have their own share so they never push out a no-WAF or
+  unread-type entry. A Bicep `existing = if (...) { ... }` body is read like any resource; an `existing` loop is listed
+  and stops Front Door no-WAF. An explicit `null` (Terraform `= null`, CloudFormation `null`) counts as unset in every
+  check: `origin_access_control_id = null`, `kms_key_id = null`, `storage_encrypted = null`, `security_policy = null`
+  and a policy `Condition: null` no longer hide a finding.
 - Infrastructure (fix round on the Pulumi YAML and module reading, fail closed): a Pulumi policy written as a JSON
   string with `${...}` is parsed with a placeholder for each interpolation, so a public bucket policy or a wildcard IAM
   policy is found; `fn::secret` around a literal is unwrapped and checked (a literal key is plain text in the repo);

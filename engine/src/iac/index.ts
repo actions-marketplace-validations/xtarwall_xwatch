@@ -77,6 +77,9 @@ export const IAC_REASONS: Record<string, string> = {
   acl_blocked_by_public_access_block: "a public ACL that the bucket's public access block blocks and ignores (not flagged)",
   dynamic_block_not_read: "a dynamic block: its generated blocks are not read",
   bicep_stray_bracket: "a stray closing bracket was stepped over; the rest of the file was read",
+  bicep_existing_not_read: "an existing resource declared in a [for ...] loop or another form the reader does not walk: child resources in its body are not read, so no-WAF is not concluded for Front Door here or in a caller",
+  pulumi_get_not_lookup: "a Pulumi get: that is not an object with an id: the resource is checked as declared here, but it may be a lookup of a resource declared elsewhere",
+  coverage_cap: "more not-understood entries than the per-file cap (the number is the count left out); the entries that change a conclusion are always kept",
   findings_cap: "more findings than the per-file or total cap; the rest are not listed",
 };
 
@@ -267,10 +270,14 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
     if (p.endsWith(".bicep")) {
       const ctx = new Ctx(p, "bicep", budget);
       try {
-        const { resources, modules, moduleCalls, strays } = parseBicep(f.text, budget);
+        const { resources, modules, moduleCalls, strays, existingUnread } = parseBicep(f.text, budget);
         if (strays > 0) ctx.note(0, "bicep_stray_bracket");
+        for (const l of existingUnread) ctx.note(l, "bicep_existing_not_read");
         checkArm(resources, ctx);
-        bicepFiles.set(p, { ctx, types: new Set(resources.map((r) => r.type)), modules, calls: moduleCalls });
+        const types = new Set(resources.map((r) => r.type));
+        // an unread existing body may declare a Front Door security policy: no no-WAF here, nor in a caller
+        if (existingUnread.length > 0) { types.add(FD_POLICY); demoteFrontDoor(ctx); }
+        bicepFiles.set(p, { ctx, types, modules, calls: moduleCalls });
         ctxs.push(ctx); count("bicep"); filesRead++;
       } catch (e) { fail(p, e, "bicep_unparsed"); }
       continue;
@@ -346,6 +353,7 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
     for (const x of c.findings) { if (findings.length < MAX_IAC_FINDINGS) findings.push(x); else dropped++; }
     if (c.dropped > 0) notUnderstood.push({ file: c.file, line: c.dropped, reason: "findings_cap" });
     notUnderstood.push(...c.coverage);
+    if (c.notesDropped > 0) notUnderstood.push({ file: c.file, line: c.notesDropped, reason: "coverage_cap" });
   }
   if (dropped > 0) notUnderstood.push({ file: `${dropped} finding(s) past the total cap`, line: 0, reason: "findings_cap" });
   findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule));
@@ -398,10 +406,13 @@ function resolveTfModules(tfDirs: Map<string, TfDir>): void {
 interface BicepFile { ctx: Ctx; types: Set<string>; modules: number; calls: BicepModuleCall[] }
 const FD_POLICY = "microsoft.cdn/profiles/securitypolicies";
 
+/** a Front Door no-WAF finding becomes "not concluded" (a security policy may be declared where it was not read). */
+function demoteFrontDoor(ctx: Ctx): void {
+  ctx.findings = ctx.findings.filter((x) => { if (x.rule === "XW-IAC-PUBLIC-ENTRY-NO-WAF" && x.detail?.startsWith("Front Door with no security")) { ctx.note(x.line, "waf_not_concluded"); return false; } return true; });
+}
+
 function resolveBicepModules(files: Map<string, BicepFile>): void {
-  const demote = (ctx: Ctx) => {
-    ctx.findings = ctx.findings.filter((x) => { if (x.rule === "XW-IAC-PUBLIC-ENTRY-NO-WAF" && x.detail?.startsWith("Front Door with no security")) { ctx.note(x.line, "waf_not_concluded"); return false; } return true; });
-  };
+  const demote = demoteFrontDoor;
   const children: BicepFile[] = [];
   for (const [p, bf] of files) {
     if (bf.modules === 0) continue;

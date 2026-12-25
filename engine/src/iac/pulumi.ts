@@ -14,13 +14,17 @@
  *     `${name.attr}` naming a resource of this file becomes `<tf type>.<name>.<attr>`, so WAF associations, public access
  *     blocks and CloudFront S3 origins match the same way they do in Terraform. A policy / container-definitions JSON
  *     string with interpolations is parsed with an opaque placeholder for each, so its statements are still checked.
- *   - A resource with `get:` is a lookup: not checked, and a reference to it counts as a data source (never ours).
+ *   - A resource with `get:` holding a non-empty `id` is a lookup: not checked, and a reference to it counts as a data
+ *     source (never ours). Any other `get:` (a scalar, no id, an empty id) is checked as declared and listed.
+ *   - `fn::secret` is unwrapped before the policy / container-definitions JSON test, so a wrapped JSON string is parsed.
+ *     A string mixing literal text and `${...}` is checked for a secret shape with placeholders in (a password URL around
+ *     a resolved host is found); under a secret name, one that is not concluded either way is listed.
  *   - The finding label keeps Pulumi's own type token: `name (aws:s3:Bucket)`.
  * Programs in other runtimes (nodejs, python, go, dotnet, java) are not read here: listed as before.
  */
 import type { Ctx } from "./ctx.ts";
 import type { TfDir } from "./terraform.ts";
-import { BudgetExceeded, DepthExceeded, MAX_DEPTH, fromJson, get, str, type Value } from "./model.ts";
+import { BudgetExceeded, DepthExceeded, MAX_DEPTH, fromJson, get, secretName, secretShaped, str, type Value } from "./model.ts";
 
 /** normalized token (lowercase, `/sub` module segment dropped) → Terraform type. Only kinds with a positive test and a
  *  quiet twin in engine/test/iac-gaps.test.ts are rows; a WAF / Cloud Armor policy itself is a row with no check of its
@@ -128,15 +132,36 @@ function allResolved(text: string, refs: Map<string, string>): boolean {
 
 /** a string holding `${...}` → an unknown reference; `${name.attr}` on a resource of this file → its Terraform form.
  *  An interpolation that names nothing in this file (config, variables, an unmapped resource) is listed at its line. */
-function reference(text: string, refs: Map<string, string>, line: number, ctx: Ctx): Value {
+function reference(text: string, refs: Map<string, string>, line: number, ctx: Ctx, key: string | undefined): Value {
   const m = SIMPLE_REF.exec(text);
   if (m) {
     const parts = m[1]!.split(".");
     const type = refs.get(parts[0]!);
     if (type && parts.length >= 2 && parts.every((p) => p !== "")) return { k: "unknown", ref: `${type}.${parts[0]}${parts.slice(1).map((p) => "." + snake(p)).join("")}`, line };
   }
-  if (!allResolved(text, refs)) note(ctx, line);
+  const resolved = allResolved(text, refs);
+  if (!resolved) note(ctx, line);
+  // literal text around the interpolations is plain text in the repo: with a placeholder for each `${...}` it is checked
+  // for a secret shape (a password URL whose host is a resolved `${db.endpoint}`), and handed on as a plain string so the
+  // map checks report it. The placeholder holds a space, so only the value shapes match, never the name rule alone.
+  if (text.length <= MAX_JSON_STRING) {
+    INTERP.lastIndex = 0;
+    const sub = text.replace(INTERP, PLACEHOLDER);
+    if (!sub.includes("${") && secretShaped(key ?? "", sub)) return { k: "str", v: sub, line };
+    // under a secret name (DB_PASSWORD, API_TOKEN ...), a value that is part literal is not concluded: listed
+    if (resolved && key !== undefined && secretName(key)) note(ctx, line);
+  } else if (resolved) note(ctx, line);
   return { k: "unknown", ref: text.slice(0, 200), line };
+}
+
+/** `fn::secret` only marks its argument secret: its argument, unwrapped (bounded). */
+function unwrapSecret(v: Value): Value {
+  for (let i = 0; i < 8 && v.k === "obj" && v.entries.size === 1; i++) {
+    const [k, x] = [...v.entries][0]!;
+    if (k.toLowerCase() !== "fn::secret") break;
+    v = x;
+  }
+  return v;
 }
 
 /** a policy / container-definitions JSON string with interpolations: each `${...}` becomes an opaque placeholder and the
@@ -166,10 +191,11 @@ function note(ctx: Ctx, line: number): void {
   ctx.note(line, "pulumi_properties_unresolved");
 }
 
-function convert(v: Value, free: boolean, refs: Map<string, string>, ctx: Ctx, depth: number): Value {
+/** `key` = the setting's name for the secret checks (the map key, or the `name` of a { name, value } pair). */
+function convert(v: Value, free: boolean, refs: Map<string, string>, ctx: Ctx, depth: number, key?: string): Value {
   ctx.budget.spend();
   if (depth > MAX_DEPTH) throw new DepthExceeded("depth");
-  if (v.k === "str") return v.v.includes("${") ? reference(v.v, refs, v.line, ctx) : v;
+  if (v.k === "str") return v.v.includes("${") ? reference(v.v, refs, v.line, ctx, key) : v;
   if (v.k === "unknown") { note(ctx, v.line); return v; } // a YAML alias (*name) or a tag: never expanded, so listed
   if (v.k === "list") return { k: "list", items: v.items.map((x) => convert(x, free, refs, ctx, depth + 1)), line: v.line };
   if (v.k !== "obj") return v;
@@ -179,16 +205,20 @@ function convert(v: Value, free: boolean, refs: Map<string, string>, ctx: Ctx, d
       const fn = k.toLowerCase();
       if (fn === "fn::tojson") return convert(x, true, refs, ctx, depth + 1);
       // fn::secret only marks its argument secret: a literal argument sits in plain text in the repo, so it is checked
-      if (fn === "fn::secret") return convert(x, free, refs, ctx, depth + 1);
+      if (fn === "fn::secret") return convert(x, free, refs, ctx, depth + 1, key);
       note(ctx, v.line); // fn::invoke, fn::join, fn::select, fn::readFile ...: not evaluated, listed at its line
       return { k: "unknown", ref: k.slice(0, 32), line: v.line };
     }
   }
   const m = new Map<string, Value>();
+  const pairName = str(v.entries.get("name"));
   for (const [k, x] of v.entries) {
-    const json = JSON_STRING_KEYS.has(k) && x.k === "str" && x.v.includes("${") && /^\s*[[{]/.test(x.v);
-    if (free) { m.set(k, convert(x, true, refs, ctx, depth + 1)); continue; }
-    m.set(PLURAL[k] ?? snake(k), json && x.k === "str" ? jsonString(x, refs, ctx) : convert(x, FREE_FORM.has(k), refs, ctx, depth + 1));
+    const name = k === "value" && pairName !== undefined ? pairName : k;
+    if (free) { m.set(k, convert(x, true, refs, ctx, depth + 1, name)); continue; }
+    // fn::secret first: a wrapped policy / container-definitions JSON string is still parsed (never a silent unknown)
+    const inner = JSON_STRING_KEYS.has(k) ? unwrapSecret(x) : x;
+    const json = inner.k === "str" && JSON_STRING_KEYS.has(k) && inner.v.includes("${") && /^\s*[[{]/.test(inner.v);
+    m.set(PLURAL[k] ?? snake(k), json && inner.k === "str" ? jsonString(inner, refs, ctx) : convert(x, FREE_FORM.has(k), refs, ctx, depth + 1, name));
   }
   return { k: "obj", entries: m, line: v.line };
 }
@@ -216,7 +246,10 @@ export function collectPulumi(doc: Value, ctx: Ctx, dir: TfDir): boolean {
     if (type === undefined) { miss(r.line, "pulumi_type_not_read"); continue; }
     // a lookup of an existing resource (`get:`; its properties are state filters): declared elsewhere, never checked
     // here, and a reference to it reads like a Terraform data source (not one of ours, so it never settles a WAF)
-    const lookup = get(r, "get") !== undefined;
+    // only an object with a non-empty literal or `${...}` id is a lookup; any other `get:` is checked as declared, listed
+    const g = get(r, "get"), gid = get(g, "id");
+    const lookup = g !== undefined && g.k === "obj" && gid !== undefined && gid.k === "str" && gid.v.trim() !== "";
+    if (g !== undefined && !lookup) miss(g.line, "pulumi_get_not_lookup");
     if (NAME.test(name)) refs.set(name, lookup ? `data.${type}` : type);
     if (lookup) continue;
     todo.push({ name, token, type, r });

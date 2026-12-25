@@ -5,7 +5,7 @@
  * association points at a resource we can name; otherwise the coverage list says "not concluded".
  */
 import { Ctx, publicPrincipalLine, secretInMap, secretInPairs, wildcardStatementLine } from "./ctx.ts";
-import { Budget, adminPortIn, fromJson, get, isAnySource, isFalse, isTrue, items, lineOf, num, portRange, str, strs, type Value } from "./model.ts";
+import { Budget, adminPortIn, field, fromJson, isAnySource, isFalse, isTrue, items, lineOf, num, portRange, str, strs, type Value } from "./model.ts";
 
 /** `label` = the name findings show when it is not `type.name` (Pulumi YAML keeps its own type token there). */
 export interface TfResource { kind: "resource" | "data"; type: string; name: string; body: Value; line: number; ctx: Ctx; label?: string }
@@ -23,12 +23,12 @@ export function collectTf(root: Value, ctx: Ctx, dir: TfDir): void {
   if (root.k !== "obj") return;
   for (const m of items(root.entries.get("module"))) {
     ctx.budget.spend();
-    (dir.calls ??= []).push({ source: str(get(m, "source")), line: m.line, ctx });
+    (dir.calls ??= []).push({ source: str(field(m, "source")), line: m.line, ctx });
   }
   for (const kind of ["resource", "data"] as const) {
     for (const b of items(root.entries.get(kind))) {
       ctx.budget.spend();
-      const labels = strs(get(b, "__labels"));
+      const labels = strs(field(b, "__labels"));
       if (labels.length < 2) continue;
       dir.resources.push({ kind, type: labels[0]!, name: labels[1]!, body: b, line: b.line, ctx });
     }
@@ -59,16 +59,16 @@ const withLine = (v: Value, line: number): Value => {
 /** data "aws_iam_policy_document": statement blocks → the IAM JSON shape the shared checks read. */
 function policyDoc(body: Value): Value {
   const st: Value[] = [];
-  for (const s of items(get(body, "statement"))) {
+  for (const s of items(field(body, "statement"))) {
     const m = new Map<string, Value>();
-    m.set("Effect", get(s, "effect") ?? { k: "str", v: "Allow", line: s.line });
-    if (get(s, "actions")) m.set("Action", get(s, "actions")!);
-    if (get(s, "resources")) m.set("Resource", get(s, "resources")!);
-    for (const p of items(get(s, "principals"))) {
-      const type = str(get(p, "type"));
-      if (type === "*" || (type === "AWS" && strs(get(p, "identifiers")).includes("*"))) m.set("Principal", { k: "str", v: "*", line: p.line });
+    m.set("Effect", field(s, "effect") ?? { k: "str", v: "Allow", line: s.line });
+    if (field(s, "actions")) m.set("Action", field(s, "actions")!);
+    if (field(s, "resources")) m.set("Resource", field(s, "resources")!);
+    for (const p of items(field(s, "principals"))) {
+      const type = str(field(p, "type"));
+      if (type === "*" || (type === "AWS" && strs(field(p, "identifiers")).includes("*"))) m.set("Principal", { k: "str", v: "*", line: p.line });
     }
-    if (get(s, "condition")) m.set("Condition", get(s, "condition")!);
+    if (field(s, "condition")) m.set("Condition", field(s, "condition")!);
     st.push({ k: "obj", entries: m, line: s.line });
   }
   return { k: "obj", entries: new Map([["Statement", { k: "list", items: st, line: body.line }]]), line: body.line };
@@ -80,7 +80,7 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
   const linked = dir.linked ?? [];
   const noConclude = dir.hasModules || !!dir.wafElsewhere;
   const isAssoc = (r: TfResource) => r.type === "aws_wafv2_web_acl_association" || r.type === "aws_wafregional_web_acl_association";
-  const refsOf = (r: TfResource) => refText(get(r.body, "resource_arn")) + " " + refText(get(r.body, "resource_id"));
+  const refsOf = (r: TfResource) => refText(field(r.body, "resource_arn")) + " " + refText(field(r.body, "resource_id"));
   const assocRefs = dir.resources.filter(isAssoc).map(refsOf);
   // an association inside a followed module that names its own resources attaches those, never ours (same names in two
   // folders are different resources); one fed from an input (var.*) may target ours: not concluded
@@ -105,8 +105,8 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
     budget.spend();
     types.add(r.type);
     if (r.kind === "data" && r.type === "aws_iam_policy_document" && !docs.has(r.name)) docs.set(r.name, r.body);
-    if (r.kind === "resource" && r.type === "aws_s3_bucket_public_access_block" && isTrue(get(r.body, "block_public_acls")) && isTrue(get(r.body, "ignore_public_acls"))) {
-      const m = /^aws_s3_bucket\.([A-Za-z0-9_-]{1,128})\.(id|bucket)$/.exec(refText(get(r.body, "bucket")).trim());
+    if (r.kind === "resource" && r.type === "aws_s3_bucket_public_access_block" && isTrue(field(r.body, "block_public_acls")) && isTrue(field(r.body, "ignore_public_acls"))) {
+      const m = /^aws_s3_bucket\.([A-Za-z0-9_-]{1,128})\.(id|bucket)$/.exec(refText(field(r.body, "bucket")).trim());
       if (m) aclBlocked.add(m[1]!);
     }
   }
@@ -120,13 +120,13 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
   for (const r of dir.resources) {
     budget.spend();
     const b = r.body, ctx = r.ctx, id = r.label ?? `${r.type}.${r.name}`;
-    const a = (k: string) => get(b, k);
+    const a = (k: string) => field(b, k);
     if (r.kind === "data") {
       if (r.type === "aws_iam_policy_document") { const l = wildcardStatementLine(policyDoc(b)); if (l) ctx.hit("XW-IAC-WILDCARD-IAM", l, `data.${id}`); }
       if (r.type === "google_iam_policy") {
         // the policy document may be attached to anything: owner / editor to a broad member, or any role to everyone
         // except the invoker roles people grant on purpose to publish an endpoint
-        for (const bd of items(get(b, "binding"))) { const why = gcpGrant(str(get(bd, "role")), strs(get(bd, "members")), "doc"); if (why) { ctx.hit("XW-IAC-PUBLIC-IAM", lineOf(get(bd, "members"), bd.line), `data.${id}`, why); break; } }
+        for (const bd of items(field(b, "binding"))) { const why = gcpGrant(str(field(bd, "role")), strs(field(bd, "members")), "doc"); if (why) { ctx.hit("XW-IAC-PUBLIC-IAM", lineOf(field(bd, "members"), bd.line), `data.${id}`, why); break; } }
       }
       continue;
     }
@@ -141,19 +141,19 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
       case "aws_cloudfront_distribution": {
         if (isFalse(a("enabled"))) break;
         for (const cb of [...items(a("default_cache_behavior")), ...items(a("ordered_cache_behavior"))]) {
-          const vpp = get(cb, "viewer_protocol_policy");
+          const vpp = field(cb, "viewer_protocol_policy");
           if (str(vpp) === "allow-all") { ctx.hit("XW-IAC-PLAIN-TRANSPORT", vpp!.line, id, "viewer_protocol_policy allow-all"); break; }
         }
-        const mpv = get(items(a("viewer_certificate"))[0], "minimum_protocol_version");
+        const mpv = field(items(a("viewer_certificate"))[0], "minimum_protocol_version");
         if (OLD_CF_TLS.has(str(mpv) ?? "")) ctx.hit("XW-IAC-PLAIN-TRANSPORT", mpv!.line, id, `minimum_protocol_version ${str(mpv)}`);
         // CloudFront takes its WAF on the distribution itself (web_acl_id), never through an association resource
         const acl = a("web_acl_id");
-        if (!acl || acl.k === "null" || str(acl) === "") ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "CloudFront distribution with no web_acl_id"); // `= null` is an explicit none
+        if (!acl || str(acl) === "") ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "CloudFront distribution with no web_acl_id"); // `= null` is an explicit none
         for (const o of items(a("origin"))) {
-          const s3c = items(get(o, "s3_origin_config"))[0];
-          const dn = refText(get(o, "domain_name"));
+          const s3c = items(field(o, "s3_origin_config"))[0];
+          const dn = refText(field(o, "domain_name"));
           const isS3 = !!s3c || S3_DOMAIN.test(dn) || /aws_s3_bucket\.[A-Za-z0-9_-]{1,128}\.(bucket_regional_domain_name|bucket_domain_name|website_endpoint)/.test(dn);
-          const oac = get(o, "origin_access_control_id"), oai = get(s3c, "origin_access_identity");
+          const oac = field(o, "origin_access_control_id"), oai = field(s3c, "origin_access_identity");
           const website = /s3-website|\.website_endpoint/.test(dn);
           if (isS3 && (website || ((!oac || str(oac) === "") && (!oai || str(oai) === "")))) {
             ctx.hit("XW-IAC-PUBLIC-STORAGE", o.line, id, website ? "CloudFront origin is an S3 website endpoint (the bucket must be public)" : "CloudFront S3 origin with no origin access control (the bucket must be public)");
@@ -199,11 +199,11 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
         if (isFalse(a("at_rest_encryption_enabled"))) ctx.hit("XW-IAC-UNENCRYPTED-DATA", a("at_rest_encryption_enabled")!.line, id, "at_rest_encryption_enabled");
         break;
       case "aws_security_group":
-        for (const ing of items(a("ingress"))) awsRule(ing, [...strs(get(ing, "cidr_blocks")), ...strs(get(ing, "ipv6_cidr_blocks"))], str(get(ing, "protocol")), ctx, id);
+        for (const ing of items(a("ingress"))) awsRule(ing, [...strs(field(ing, "cidr_blocks")), ...strs(field(ing, "ipv6_cidr_blocks"))], str(field(ing, "protocol")), ctx, id);
         // L6: `dynamic "ingress" { content { ... } }` is read as one instance of the block (its literal values)
         for (const dyn of items(a("dynamic"))) {
-          if (strs(get(dyn, "__labels"))[0] !== "ingress") continue;
-          for (const ing of items(get(dyn, "content"))) awsRule(ing, [...strs(get(ing, "cidr_blocks")), ...strs(get(ing, "ipv6_cidr_blocks"))], str(get(ing, "protocol")), ctx, id);
+          if (strs(field(dyn, "__labels"))[0] !== "ingress") continue;
+          for (const ing of items(field(dyn, "content"))) awsRule(ing, [...strs(field(ing, "cidr_blocks")), ...strs(field(ing, "ipv6_cidr_blocks"))], str(field(ing, "protocol")), ctx, id);
         }
         break;
       case "aws_security_group_rule":
@@ -218,7 +218,7 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
         break;
       }
       case "aws_iam_role":
-        for (const ip of items(a("inline_policy"))) { const l = wildcardStatementLine(policyValue(get(ip, "policy"), docs, budget)); if (l) { ctx.hit("XW-IAC-WILDCARD-IAM", l, id); break; } }
+        for (const ip of items(a("inline_policy"))) { const l = wildcardStatementLine(policyValue(field(ip, "policy"), docs, budget)); if (l) { ctx.hit("XW-IAC-WILDCARD-IAM", l, id); break; } }
         break;
       case "aws_lb": case "aws_alb": {
         const internal = a("internal");
@@ -230,14 +230,14 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
         noWaf(r, "API Gateway stage");
         break;
       case "aws_lambda_function": {
-        const l = secretInMap(get(items(a("environment"))[0], "variables"));
+        const l = secretInMap(field(items(a("environment"))[0], "variables"));
         if (l) ctx.hit("XW-IAC-PLAIN-SECRET", l, id, "in aws_lambda_function.environment.variables");
         break;
       }
       case "aws_ecs_task_definition": {
         let defs = a("container_definitions");
         if (defs && defs.k === "str") { if (defs.v.length > MAX_POLICY_JSON) break; try { defs = withLine(fromJson(JSON.parse(defs.v), budget), defs.line); } catch { break; } }
-        for (const c of items(defs)) { const l = secretInPairs(get(c, "environment")); if (l) { ctx.hit("XW-IAC-PLAIN-SECRET", l, id, "in aws_ecs_task_definition.container_definitions.environment"); break; } }
+        for (const c of items(defs)) { const l = secretInPairs(field(c, "environment")); if (l) { ctx.hit("XW-IAC-PLAIN-SECRET", l, id, "in aws_ecs_task_definition.container_definitions.environment"); break; } }
         break;
       }
       // ---- Google Cloud ----
@@ -255,23 +255,23 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
         const dirn = (str(a("direction")) ?? "INGRESS").toUpperCase();
         if (dirn !== "INGRESS" || isTrue(a("disabled")) || !strs(a("source_ranges")).some(isAnySource)) break;
         for (const al of items(a("allow"))) {
-          const proto = (str(get(al, "protocol")) ?? "").toLowerCase();
+          const proto = (str(field(al, "protocol")) ?? "").toLowerCase();
           if (proto !== "tcp" && proto !== "all") continue;
-          const ports = strs(get(al, "ports"));
-          const ranges = proto === "all" || !get(al, "ports") ? [[0, 65535] as [number, number]] : ports.map(portRange).filter((x): x is [number, number] => !!x);
+          const ports = strs(field(al, "ports"));
+          const ranges = proto === "all" || !field(al, "ports") ? [[0, 65535] as [number, number]] : ports.map(portRange).filter((x): x is [number, number] => !!x);
           const port = ranges.map((rg) => adminPortIn(rg[0], rg[1])).find((p) => p !== undefined);
           if (port !== undefined) { ctx.hit("XW-IAC-OPEN-ADMIN-PORT", a("source_ranges")!.line, id, `port ${port}`); break; }
         }
         break;
       }
       case "google_sql_database_instance": {
-        const ipc = get(items(a("settings"))[0], "ip_configuration");
-        for (const n of items(get(items(ipc)[0], "authorized_networks"))) {
-          const v = str(get(n, "value"));
+        const ipc = field(items(a("settings"))[0], "ip_configuration");
+        for (const n of items(field(items(ipc)[0], "authorized_networks"))) {
+          const v = str(field(n, "value"));
           if (v && isAnySource(v)) {
             const ver = (str(a("database_version")) ?? "").toUpperCase();
             const port = ver.startsWith("POSTGRES") ? 5432 : ver.startsWith("SQLSERVER") ? 1433 : 3306;
-            ctx.hit("XW-IAC-OPEN-ADMIN-PORT", get(n, "value")!.line, id, `port ${port} (authorised network)`);
+            ctx.hit("XW-IAC-OPEN-ADMIN-PORT", field(n, "value")!.line, id, `port ${port} (authorised network)`);
             break;
           }
         }
@@ -287,8 +287,8 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
       }
       case "google_cloud_run_v2_service": case "google_cloud_run_service": {
         const tpl = items(a("template"))[0];
-        const containers = r.type === "google_cloud_run_service" ? items(get(items(get(tpl, "spec"))[0], "containers")) : items(get(tpl, "containers"));
-        for (const c of containers) { const l = secretInPairs(get(c, "env")); if (l) { ctx.hit("XW-IAC-PLAIN-SECRET", l, id, `in ${r.type}.template.containers.env`); break; } }
+        const containers = r.type === "google_cloud_run_service" ? items(field(items(field(tpl, "spec"))[0], "containers")) : items(field(tpl, "containers"));
+        for (const c of containers) { const l = secretInPairs(field(c, "env")); if (l) { ctx.hit("XW-IAC-PLAIN-SECRET", l, id, `in ${r.type}.template.containers.env`); break; } }
         break;
       }
       case "google_cloudfunctions_function": {
@@ -297,7 +297,7 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
         break;
       }
       case "google_cloudfunctions2_function": {
-        const l = secretInMap(get(items(a("service_config"))[0], "environment_variables"));
+        const l = secretInMap(field(items(a("service_config"))[0], "environment_variables"));
         if (l) ctx.hit("XW-IAC-PLAIN-SECRET", l, id, "in google_cloudfunctions2_function.service_config.environment_variables");
         break;
       }
@@ -313,15 +313,15 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
       case "azurerm_network_security_rule": azRule(b, ctx, id); break;
       case "azurerm_network_security_group": for (const sr of items(a("security_rule"))) azRule(sr, ctx, id); break;
       case "azurerm_role_definition":
-        for (const p of items(a("permissions"))) if (strs(get(p, "actions")).includes("*")) { ctx.hit("XW-IAC-WILDCARD-IAM", get(p, "actions")!.line, id, "actions *"); break; }
+        for (const p of items(a("permissions"))) if (strs(field(p, "actions")).includes("*")) { ctx.hit("XW-IAC-WILDCARD-IAM", field(p, "actions")!.line, id, "actions *"); break; }
         break;
       case "azurerm_mssql_database":
         if (isFalse(a("transparent_data_encryption_enabled"))) ctx.hit("XW-IAC-UNENCRYPTED-DATA", a("transparent_data_encryption_enabled")!.line, id, "transparent_data_encryption_enabled");
         break;
       case "azurerm_application_gateway": {
-        const tier = (str(get(items(a("sku"))[0], "tier")) ?? "").toLowerCase();
+        const tier = (str(field(items(a("sku"))[0], "tier")) ?? "").toLowerCase();
         const hasWaf = tier.startsWith("waf") || !!a("waf_configuration") || !!a("firewall_policy_id");
-        const isPublic = items(a("frontend_ip_configuration")).some((f) => !!get(f, "public_ip_address_id"));
+        const isPublic = items(a("frontend_ip_configuration")).some((f) => !!field(f, "public_ip_address_id"));
         if (isPublic && !hasWaf) ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "application gateway");
         break;
       }
@@ -339,7 +339,7 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
         break;
       }
       case "azurerm_container_app":
-        for (const c of items(get(items(a("template"))[0], "container"))) { const l = secretInPairs(get(c, "env")); if (l) { ctx.hit("XW-IAC-PLAIN-SECRET", l, id, "in azurerm_container_app.template.container.env"); break; } }
+        for (const c of items(field(items(a("template"))[0], "container"))) { const l = secretInPairs(field(c, "env")); if (l) { ctx.hit("XW-IAC-PLAIN-SECRET", l, id, "in azurerm_container_app.template.container.env"); break; } }
         break;
     }
   }
@@ -372,19 +372,19 @@ function awsRule(r: Value, cidrs: string[], protocol: string | undefined, ctx: C
   const p = (protocol ?? "").toLowerCase();
   let port: number | undefined;
   if (p === "-1" || p === "all") port = adminPortIn(0, 65535);
-  else if (p === "tcp" || p === "6") { const a = num(get(r, "from_port")), b = num(get(r, "to_port")); if (a !== undefined && b !== undefined) port = adminPortIn(a, b); }
-  if (port !== undefined) ctx.hit("XW-IAC-OPEN-ADMIN-PORT", (get(r, "cidr_blocks") ?? get(r, "cidr_ipv4") ?? get(r, "ipv6_cidr_blocks") ?? get(r, "cidr_ipv6") ?? r).line, id, `port ${port}${p === "-1" || p === "all" ? " (all ports)" : ""}`);
+  else if (p === "tcp" || p === "6") { const a = num(field(r, "from_port")), b = num(field(r, "to_port")); if (a !== undefined && b !== undefined) port = adminPortIn(a, b); }
+  if (port !== undefined) ctx.hit("XW-IAC-OPEN-ADMIN-PORT", (field(r, "cidr_blocks") ?? field(r, "cidr_ipv4") ?? field(r, "ipv6_cidr_blocks") ?? field(r, "cidr_ipv6") ?? r).line, id, `port ${port}${p === "-1" || p === "all" ? " (all ports)" : ""}`);
 }
 
 function azRule(r: Value, ctx: Ctx, id: string): void {
-  if ((str(get(r, "direction")) ?? "").toLowerCase() !== "inbound" || (str(get(r, "access")) ?? "").toLowerCase() !== "allow") return;
-  const src = [...strs(get(r, "source_address_prefix")), ...strs(get(r, "source_address_prefixes"))];
+  if ((str(field(r, "direction")) ?? "").toLowerCase() !== "inbound" || (str(field(r, "access")) ?? "").toLowerCase() !== "allow") return;
+  const src = [...strs(field(r, "source_address_prefix")), ...strs(field(r, "source_address_prefixes"))];
   if (!src.some(isAnySource)) return;
-  const proto = (str(get(r, "protocol")) ?? "*").toLowerCase();
+  const proto = (str(field(r, "protocol")) ?? "*").toLowerCase();
   if (proto !== "*" && proto !== "tcp") return;
-  for (const s of [...strs(get(r, "destination_port_range")), ...strs(get(r, "destination_port_ranges"))]) {
+  for (const s of [...strs(field(r, "destination_port_range")), ...strs(field(r, "destination_port_ranges"))]) {
     const rg = portRange(s);
     const port = rg ? adminPortIn(rg[0], rg[1]) : undefined;
-    if (port !== undefined) { ctx.hit("XW-IAC-OPEN-ADMIN-PORT", (get(r, "source_address_prefix") ?? r).line, id, `port ${port}`); return; }
+    if (port !== undefined) { ctx.hit("XW-IAC-OPEN-ADMIN-PORT", (field(r, "source_address_prefix") ?? r).line, id, `port ${port}`); return; }
   }
 }

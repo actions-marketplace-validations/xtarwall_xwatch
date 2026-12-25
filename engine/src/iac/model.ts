@@ -131,6 +131,13 @@ export function get(v: Value | undefined, ...path: string[]): Value | undefined 
   return cur;
 }
 /** case-insensitive key lookup (ARM / CloudFormation are case-insensitive in places). */
+/** null-aware lookups for the checks: an explicit null (Terraform `= null`, YAML `~` / `null`, JSON null) is UNSET, the
+ *  same as an absent key, so `kms_key_id = null` never counts as a key and `origin_access_control_id = null` never as an
+ *  access control. Readers (Pulumi, Kubernetes, Bicep) keep `get` / `getCI`. */
+const unsetNull = (x: Value | undefined): Value | undefined => (x && x.k === "null" ? undefined : x);
+export const field = (v: Value | undefined, ...path: string[]): Value | undefined => unsetNull(get(v, ...path));
+export const fieldCI = (v: Value | undefined, key: string): Value | undefined => unsetNull(getCI(v, key));
+
 export function getCI(v: Value | undefined, key: string): Value | undefined {
   if (!v || v.k !== "obj") return undefined;
   const hit = v.entries.get(key);
@@ -201,6 +208,9 @@ const KNOWN_SHAPES: RegExp[] = [
 const SECRET_NAME = /(pass(word|wd)?|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|client[_-]?secret|credential|auth[_-]?key|conn(ection)?[_-]?str(ing)?)$/i;
 /** values that point at a secret store or are clearly not a secret. */
 const NOT_SECRET = /^(\$\{|\{\{|@Microsoft\.KeyVault\(|arn:|projects\/|secretsmanager:|ssm:|vault:|https?:\/\/[^@]*$|true$|false$|null$|none$|\[parameters\(|\[variables\()/i;
+
+/** true when a setting's NAME says it holds a secret (password, token, api key, connection string ...). */
+export const secretName = (name: string): boolean => name.length <= 128 && SECRET_NAME.test(name);
 
 /** true when a plain value of a setting named `name` looks like a secret. The value is never returned or logged. */
 export function secretShaped(name: string, value: string): boolean {

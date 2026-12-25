@@ -89,6 +89,8 @@ class Parser {
   modules = 0;
   moduleCalls: BicepModuleCall[] = [];
   strays = 0;
+  /** lines of `existing` resources whose body was not read (a `[for ...]` loop or another form). */
+  existingUnread: number[] = [];
   readonly toks: Tok[];
   readonly src: string;
   readonly budget: Budget;
@@ -139,8 +141,15 @@ class Parser {
     if (this.peek()?.t === "id" && this.peek()!.v === "existing") {
       // a reference to something declared elsewhere: never checked itself, but the child resources declared in its body
       // (a Front Door security policy, a blob container) are ours, so the body is walked for them (REVIEW-XW-PR34 3)
+      // `existing = if (cond) { ... }` is walked like the normal path; a `[for ...]` loop or any other form is not read,
+      // so its line is returned for a coverage note (its children may hold a security policy)
       this.next();
-      if (this.isP(this.peek(), "=")) { this.next(); if (this.isP(this.peek(), "{")) this.object(1, type); }
+      if (this.isP(this.peek(), "=")) {
+        this.next();
+        if (this.peek()?.t === "id" && this.peek()!.v === "if") { this.next(); if (this.isP(this.peek(), "(")) this.balanced(); }
+        if (this.isP(this.peek(), "{")) { this.object(1, type); this.skipStatement(); return; }
+      }
+      if (this.existingUnread.length < 256) this.existingUnread.push(kw.line);
       this.skipStatement();
       return;
     }
@@ -244,9 +253,9 @@ class Parser {
 /** a `module` statement: its literal path ('./x.bicep', 'br:...', 'ts:...'), or null for an interpolated one. */
 export interface BicepModuleCall { path: string | null; line: number }
 
-export function parseBicep(src: string, budget: Budget): { resources: ArmResource[]; modules: number; moduleCalls: BicepModuleCall[]; strays: number } {
+export function parseBicep(src: string, budget: Budget): { resources: ArmResource[]; modules: number; moduleCalls: BicepModuleCall[]; strays: number; existingUnread: number[] } {
   if (bracketDepthOver(src, MAX_DEPTH * 4)) throw new DepthExceeded("depth"); // cheap, before any recursion (L1)
   const p = new Parser(tokenize(src, budget), src, budget);
   p.file();
-  return { resources: p.out, modules: p.modules, moduleCalls: p.moduleCalls, strays: p.strays };
+  return { resources: p.out, modules: p.modules, moduleCalls: p.moduleCalls, strays: p.strays, existingUnread: p.existingUnread };
 }
