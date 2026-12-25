@@ -5,7 +5,7 @@
  * association points at a resource we can name; otherwise the coverage list says "not concluded".
  */
 import { Ctx, publicPrincipalLine, secretInMap, secretInPairs, wildcardStatementLine } from "./ctx.ts";
-import { Budget, adminPortIn, fromJson, get, isAnySource, isFalse, isTrue, items, num, portRange, str, strs, type Value } from "./model.ts";
+import { Budget, adminPortIn, fromJson, get, isAnySource, isFalse, isTrue, items, lineOf, num, portRange, str, strs, type Value } from "./model.ts";
 
 export interface TfResource { kind: "resource" | "data"; type: string; name: string; body: Value; line: number; ctx: Ctx }
 export interface TfDir { resources: TfResource[]; hasModules: boolean; ctxs: Ctx[] }
@@ -101,10 +101,45 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
     const a = (k: string) => get(b, k);
     if (r.kind === "data") {
       if (r.type === "aws_iam_policy_document") { const l = wildcardStatementLine(policyDoc(b)); if (l) ctx.hit("XW-IAC-WILDCARD-IAM", l, `data.${id}`); }
+      if (r.type === "google_iam_policy") {
+        // the policy document may be attached to anything: owner / editor to a broad member, or any role to everyone
+        // except the invoker roles people grant on purpose to publish an endpoint
+        for (const bd of items(get(b, "binding"))) { const why = gcpGrant(str(get(bd, "role")), strs(get(bd, "members")), "doc"); if (why) { ctx.hit("XW-IAC-PUBLIC-IAM", lineOf(get(bd, "members"), bd.line), `data.${id}`, why); break; } }
+      }
       continue;
     }
     if (a("dynamic") && r.type !== "aws_security_group") ctx.note(r.line, "dynamic_block_not_read");
+    const gcpIam = GCP_IAM.exec(r.type);
+    if (gcpIam) {
+      const why = gcpGrant(str(a("role")), [...strs(a("member")), ...strs(a("members"))], gcpIam[1] === "project" || gcpIam[1] === "folder" || gcpIam[1] === "organization" ? "scope" : "data");
+      if (why) ctx.hit("XW-IAC-PUBLIC-IAM", lineOf(a("member") ?? a("members"), r.line), id, why);
+      continue;
+    }
     switch (r.type) {
+      case "aws_cloudfront_distribution": {
+        if (isFalse(a("enabled"))) break;
+        for (const cb of [...items(a("default_cache_behavior")), ...items(a("ordered_cache_behavior"))]) {
+          const vpp = get(cb, "viewer_protocol_policy");
+          if (str(vpp) === "allow-all") { ctx.hit("XW-IAC-PLAIN-TRANSPORT", vpp!.line, id, "viewer_protocol_policy allow-all"); break; }
+        }
+        const mpv = get(items(a("viewer_certificate"))[0], "minimum_protocol_version");
+        if (OLD_CF_TLS.has(str(mpv) ?? "")) ctx.hit("XW-IAC-PLAIN-TRANSPORT", mpv!.line, id, `minimum_protocol_version ${str(mpv)}`);
+        // CloudFront takes its WAF on the distribution itself (web_acl_id), never through an association resource
+        const acl = a("web_acl_id");
+        if (!acl || str(acl) === "") ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "CloudFront distribution with no web_acl_id");
+        for (const o of items(a("origin"))) {
+          const s3c = items(get(o, "s3_origin_config"))[0];
+          const dn = refText(get(o, "domain_name"));
+          const isS3 = !!s3c || S3_DOMAIN.test(dn) || /aws_s3_bucket\.[A-Za-z0-9_-]{1,128}\.(bucket_regional_domain_name|bucket_domain_name|website_endpoint)/.test(dn);
+          const oac = get(o, "origin_access_control_id"), oai = get(s3c, "origin_access_identity");
+          const website = /s3-website|\.website_endpoint/.test(dn);
+          if (isS3 && (website || ((!oac || str(oac) === "") && (!oai || str(oai) === "")))) {
+            ctx.hit("XW-IAC-PUBLIC-STORAGE", o.line, id, website ? "CloudFront origin is an S3 website endpoint (the bucket must be public)" : "CloudFront S3 origin with no origin access control (the bucket must be public)");
+            break;
+          }
+        }
+        break;
+      }
       // ---- AWS ----
       case "aws_s3_bucket": case "aws_s3_bucket_acl": {
         const acl = str(a("acl"));
@@ -286,6 +321,28 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
     }
   }
 }
+
+// ---- Google Cloud IAM (Google Cloud has no `*` permission: the wide grants are public members and basic roles) ----
+const GCP_IAM = /^google_(project|folder|organization|secret_manager_secret|bigquery_dataset|bigquery_table|pubsub_topic|pubsub_subscription|kms_crypto_key|kms_key_ring|service_account|spanner_instance|spanner_database|bigtable_instance|bigtable_table|healthcare_dataset)_iam_(member|binding)$/;
+const BASIC_ROLES = new Set(["roles/owner", "roles/editor"]);
+/** roles people grant to everyone on purpose to publish an endpoint: never a finding on their own. */
+const INVOKER_ROLES = new Set(["roles/run.invoker", "roles/cloudfunctions.invoker"]);
+const EVERYONE = new Set(["allUsers", "allAuthenticatedUsers"]);
+/** why a grant is too wide, in our words plus the role name, or "" when it is not.
+ *  scope = a project / folder / organization grant · data = a grant on a secret, dataset, topic, key or service account
+ *  · doc = a google_iam_policy document (its target is not known here). */
+export function gcpGrant(role: string | undefined, members: string[], mode: "scope" | "data" | "doc"): string {
+  const r = role === undefined ? "an unresolved role" : `role ${role.slice(0, 80)}`;
+  const everyone = members.find((m) => EVERYONE.has(m.trim()));
+  const domain = members.some((m) => m.trim().startsWith("domain:"));
+  const basic = role !== undefined && BASIC_ROLES.has(role);
+  if (everyone && (mode !== "doc" || role === undefined || !INVOKER_ROLES.has(role))) return `${r} granted to ${everyone.trim()}${mode === "scope" ? " on the whole project, folder or organization" : ""}`;
+  if (basic && domain && mode !== "data") return `${r} granted to a whole domain`;
+  return "";
+}
+
+const OLD_CF_TLS = new Set(["SSLv3", "TLSv1", "TLSv1_2016", "TLSv1.1_2016"]);
+const S3_DOMAIN = /\.s3[.-][a-z0-9.-]{0,40}amazonaws\.com/;
 
 function awsRule(r: Value, cidrs: string[], protocol: string | undefined, ctx: Ctx, id: string): void {
   if (!cidrs.some(isAnySource)) return;

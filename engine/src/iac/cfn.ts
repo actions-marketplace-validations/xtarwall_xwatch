@@ -108,6 +108,30 @@ export function checkCfn(root: Value, ctx: Ctx, text: string | null): void {
           else ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", line, name, "API Gateway stage");
         }
         break;
+      case "AWS::CloudFront::Distribution": {
+        const dc = getCI(p, "DistributionConfig");
+        if (isFalse(getCI(dc, "Enabled"))) break;
+        const at = (v: Value | undefined) => (text === null && v ? v.line : line);
+        for (const cb of [...items(getCI(dc, "DefaultCacheBehavior")), ...items(getCI(dc, "CacheBehaviors"))]) {
+          const vpp = getCI(cb, "ViewerProtocolPolicy");
+          if (str(vpp) === "allow-all") { ctx.hit("XW-IAC-PLAIN-TRANSPORT", at(vpp), name, "ViewerProtocolPolicy allow-all"); break; }
+        }
+        const mpv = getCI(getCI(dc, "ViewerCertificate"), "MinimumProtocolVersion");
+        if (OLD_CF_TLS.has(str(mpv) ?? "")) ctx.hit("XW-IAC-PLAIN-TRANSPORT", at(mpv), name, `MinimumProtocolVersion ${str(mpv)}`);
+        const acl = getCI(dc, "WebACLId");
+        if (!acl || str(acl) === "") ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", line, name, "CloudFront distribution with no WebACLId");
+        for (const o of items(getCI(dc, "Origins"))) {
+          const s3c = getCI(o, "S3OriginConfig");
+          const dn = str(getCI(o, "DomainName")) ?? "";
+          const website = dn.includes("s3-website");
+          const oac = getCI(o, "OriginAccessControlId"), oai = getCI(s3c, "OriginAccessIdentity");
+          if ((s3c || website || S3_DOMAIN.test(dn)) && (website || ((!oac || str(oac) === "") && (!oai || str(oai) === "")))) {
+            ctx.hit("XW-IAC-PUBLIC-STORAGE", at(o), name, website ? "CloudFront origin is an S3 website endpoint (the bucket must be public)" : "CloudFront S3 origin with no origin access control (the bucket must be public)");
+            break;
+          }
+        }
+        break;
+      }
       case "AWS::Lambda::Function": case "AWS::Serverless::Function": {
         const l = secretInMap(get(getCI(p, "Environment"), "Variables"));
         if (l) ctx.hit("XW-IAC-PLAIN-SECRET", text === null ? l : line, name, `in ${type}.Environment.Variables`);
@@ -122,6 +146,9 @@ export function checkCfn(root: Value, ctx: Ctx, text: string | null): void {
     }
   }
 }
+
+const OLD_CF_TLS = new Set(["SSLv3", "TLSv1", "TLSv1_2016", "TLSv1.1_2016"]);
+const S3_DOMAIN = /\.s3[.-][a-z0-9.-]{0,40}amazonaws\.com/;
 
 function sgRule(r: Value, ctx: Ctx, line: number, name: string): void {
   const src = [str(plain(getCI(r, "CidrIp"))), str(plain(getCI(r, "CidrIpv6")))].filter((s): s is string => s !== undefined);

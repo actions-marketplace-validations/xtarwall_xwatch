@@ -27,6 +27,8 @@ export type RuleId =
   | "XW-IAC-WILDCARD-IAM"
   | "XW-IAC-PUBLIC-ENTRY-NO-WAF"
   | "XW-IAC-PLAIN-SECRET"
+  | "XW-IAC-PUBLIC-IAM"
+  | "XW-IAC-PLAIN-TRANSPORT"
   | "XW-K8S-PRIVILEGED"
   | "XW-K8S-HOSTPATH"
   | "XW-K8S-RUN-AS-ROOT"
@@ -60,6 +62,14 @@ export const RULES: Record<RuleId, RuleInfo> = {
   "XW-IAC-PLAIN-SECRET": { cwe: "CWE-798", title: "A secret-shaped value is written in plain text in an environment setting.", fix: [
     "Move the value into the provider's secret store (Secrets Manager / Parameter Store, Key Vault, Secret Manager, a Kubernetes Secret) and reference it.",
     "Treat the value as leaked: rotate it, because it is in your repository history.",
+  ] },
+  "XW-IAC-PUBLIC-IAM": { cwe: "CWE-732", title: "A cloud permission is granted to everyone (allUsers / allAuthenticatedUsers), or a whole-project owner / editor role to a broad group.", fix: [
+    "Remove the allUsers / allAuthenticatedUsers member; grant the role to the named service accounts, users or groups that need it.",
+    "Replace basic roles (roles/owner, roles/editor) with the narrow predefined or custom roles the work needs, granted to named members.",
+  ] },
+  "XW-IAC-PLAIN-TRANSPORT": { cwe: "CWE-319", title: "A public endpoint accepts plain HTTP or an old TLS version.", fix: [
+    "Redirect HTTP to HTTPS or allow HTTPS only (CloudFront viewer_protocol_policy redirect-to-https or https-only).",
+    "Set the minimum TLS version to TLS 1.2 (CloudFront minimum_protocol_version TLSv1.2_2021).",
   ] },
   "XW-K8S-PRIVILEGED": { cwe: "CWE-250", title: "A container runs privileged (full access to the node).", fix: [
     "Set securityContext.privileged: false, and add only the single capability the container needs, if any.",
