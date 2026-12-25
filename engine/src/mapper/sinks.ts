@@ -1587,10 +1587,18 @@ const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case",
  *  too) around the `.` (fluent `Svc⏎    .RunPing(h)`), and with explicit generic arguments before `(` (`X.M<T>(`,
  *  `X.M<List<int>>(`). Every repetition is bounded and the lookahead runs first, so floods of white space, dots or `<`
  *  stay linear. */
-const CS_GENERIC = String.raw`(?:\s{0,16}<[\w\s,.?\[\]:<>]{0,200}>)?`;
+/** XW35 (0.2.9 items 11 + 24): generic arguments may hold tuple types in parentheses (`Gen<(string, int)>(t)`) */
+const CS_GEN_ARGS = String.raw`<[\w\s,.?\[\]:<>()]{0,200}>`;
+const CS_GENERIC = String.raw`(?:\s{0,16}` + CS_GEN_ARGS + ")?";
 const CALL_QUAL_CS = new RegExp(String.raw`(?=[A-Za-z_])(?<=[\w\])>][\s!]{0,64}\??\.\s{0,64})(?<!\bthis\.)([A-Za-z_]\w*)` + CS_GENERIC + String.raw`\s{0,16}\(`, "g");
-/** XW25: a bare C# call with explicit generic arguments (`RunPing<string>(h)`); CALL reads only `name(` */
-const CALL_GEN_CS = new RegExp(String.raw`(?<![\w$.>:])(?=[A-Za-z_])([A-Za-z_]\w*)\s{0,16}<[\w\s,.?\[\]:<>]{0,200}>\s{0,16}\(`, "g");
+/** XW25: a bare C# call with explicit generic arguments (`RunPing<string>(h)`); CALL reads only `name(`.
+ *  XW35 (0.2.9 items 11 + 24): also after `this.` with white space or line breaks anywhere (`this.Gen<string>(h)`,
+ *  `this.RunPing⏎    (h)`, `this . RunPing(h)`); the plain `this.name(` form stays CALL's (never matched twice). A
+ *  same-file helper name followed by `<` that no pattern lines up is listed when its statement carries input
+ *  (unalignedGeneric in visit). */
+const CALL_GEN_CS = new RegExp(String.raw`(?<![\w$.>:])(?=this\s*\.|[A-Za-z_]\w*\s{0,16}<)(?!this\.[A-Za-z_]\w*[ \t]*\()(?:this\s*\.\s*)?(?=[A-Za-z_])([A-Za-z_]\w*)` + CS_GENERIC + String.raw`\s{0,16}\(`, "g");
+/** XW35: a C# name followed by `<` (candidate generic call); linear: one start per name, the lookbehind blocks the rest */
+const NAME_LT_CS = /(?<![\w$])([A-Za-z_]\w*)\s*</g;
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
 /** PHP: any white space (line breaks, a blanked comment) may stand between a name and its `(` (XW14 fix 3). */
 const CALL_PHP = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
@@ -1775,13 +1783,21 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     // `global::Svc.RunPing(h)`) to a same-file name are followed like bare ones (CALL skips a name after a `.`); an
     // unrelated `obj.Ping()` that shares the name is followed too (fail closed)
     const callMatches = lang === "dotnet" ? [...bodyMasked.matchAll(CALL), ...bodyMasked.matchAll(CALL_QUAL_CS), ...bodyMasked.matchAll(CALL_GEN_CS)] : bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL);
+    /** XW35: where each lined-up C# call's name starts (past a `this .` prefix) */
+    const named = lang === "dotnet" ? new Set<number>() : null;
     for (const m of callMatches) {
       if (work < 0) return;
+      if (named) {
+        // one visit per call site: `this. RunPing(h)` lines up under CALL, CALL_QUAL_CS and CALL_GEN_CS alike
+        const at = m.index! + (/^(?:this\s*\.\s*|self\.|\$this->|self::|static::|cls\.)/.exec(m[0])?.[0].length ?? 0);
+        if (named.has(at)) continue;
+        named.add(at);
+      }
       let defs = ix.byName.get(m[1]);
       let groups: { defs: HelperDef[]; sc: Scope }[] | null = defs ? [{ defs, sc }] : null;
       if (!defs) {
         // XW33: a name imported from another project file (never `this.x(` / `self.x(`: a method of this file's type)
-        if (!sc.file.link || /^(?:self\.|this\.|\$this->|self::|static::|cls\.)/.test(m[0])) continue;
+        if (!sc.file.link || /^(?:self\.|this\s*\.|\$this->|self::|static::|cls\.)/.test(m[0])) continue;
         const r = lookup(m[1], sc);
         if (r === undefined) continue;
         if (typeof r === "string") { const open = m.index! + m[0].length - 1; work -= 1; notFollowed(r, ctx, bodyCode, bodyMasked, open, table[open]); continue; }
@@ -1805,6 +1821,20 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         continue;
       }
       for (const g of groups!) if (site(g.defs, args, ctx, depth, g.sc)) return;
+    }
+    // XW35 (0.2.9 items 11 + 24): a same-file helper name followed by `<` that no call pattern lined up (a comparison
+    // before a generic call `n < Gen<string>(h)`, white space or generic arguments past the patterns' bounds): its
+    // statement (up to `;`, `{` or `}`) is listed when it carries input, never silent
+    if (named && !over) for (const m of bodyMasked.matchAll(NAME_LT_CS)) {
+      if (work < 0) return;
+      if (named.has(m.index!) || !ix.byName.has(m[1])) continue;
+      const from = m.index! + m[0].length;
+      let e = from;
+      const cap = Math.min(bodyMasked.length, from + 4000);
+      while (e < cap && bodyMasked[e] !== ";" && bodyMasked[e] !== "{" && bodyMasked[e] !== "}") e++;
+      work -= 1 + (e - from);
+      if (work < 0) { over = true; return; }
+      if (ctx.carries({ code: bodyCode.slice(m.index!, e), masked: bodyMasked.slice(m.index!, e) })) { over = true; break; }
     }
     // XW33: a module-qualified call into another project file (`db.findUser(id)`, `from . import repo; repo.find(uid)`)
     if (sc.file.link && sc.file.nsNames?.size) for (const m of bodyMasked.matchAll(QCALL)) {
