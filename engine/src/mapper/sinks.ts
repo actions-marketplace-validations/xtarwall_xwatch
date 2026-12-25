@@ -1057,7 +1057,9 @@ const DEFS: Record<SinkLang, RegExp> = {
   // XW35B (review item 4): the name only; indexOf lines up its type parameters with the balanced scan (csAngleEnd) and
   // needs `(` right after the matching `>`, so `List<string>? Find<T>(`, `Task<string>[] Run<T>(` index the method, and
   // a return type on its own line (`Task<string>⏎    RunAsync<T>(`) too
-  dotnet: /(?<=[\w>\]?](?:[ \t]{1,8}|[ \t]{0,8}\r?\n[ \t]{0,64}))([A-Za-z_]\w*)(?=[ \t]{0,16}[(<])/g,
+  // XW35C (review item 6): no blank cap after the name: csDefOpen finds the `<` / `(` with a linear scan (a long blank
+  // run, a masked comment or a line break before them, or after the `>`, as main allowed any blank run)
+  dotnet: /(?<=[\w>\]?](?:[ \t]{1,8}|[ \t]{0,8}\r?\n[ \t]{0,64}))([A-Za-z_]\w*)(?!\w)/g,
 };
 /** XW35B (review items 1, 2, 4): the `>` that closes the C# generic argument list opened at `lt`, or -1. One linear,
  *  bounded pass (200 characters): names, white space, `,` `.` `?` `[` `]` `:`, nested `<…>`, and parentheses only as
@@ -1087,6 +1089,24 @@ function csOpenAfter(m: string, i: number, gap: number, nl: boolean): number {
     const gt = csAngleEnd(m, i);
     if (gt < 0) return -1;
     i = skipBlanks(m, gt + 1, nl, Math.min(m.length, gt + 1 + gap));
+  }
+  return m[i] === "(" ? i : -1;
+}
+/** XW35C (review item 6): the `(` of a C# definition whose name ends at `i`. Blanks, masked comments and line breaks are
+ *  skipped with no cap (linear: each blank run is read from the one name or `>` before it), up to the handler-size limit;
+ *  optional type parameters close at their first balanced `>`. -1: not a method (no `(` follows, or the file ends);
+ *  -2: it cannot be lined up (type parameters the balanced scan refuses, or the limit reached), so the caller indexes the
+ *  name with no parameter list and a tainted call to it is listed, never silent. */
+function csDefOpen(m: string, i: number): number {
+  let lim = Math.min(m.length, i + MAX_HANDLER_BYTES);
+  i = skipBlanks(m, i, true, lim);
+  if (i >= lim) return lim < m.length ? -2 : -1;
+  if (m[i] === "<") {
+    const gt = csAngleEnd(m, i);
+    if (gt < 0) return -2;
+    lim = Math.min(m.length, gt + 1 + MAX_HANDLER_BYTES);
+    i = skipBlanks(m, gt + 1, true, lim);
+    if (i >= lim) return lim < m.length ? -2 : -1;
   }
   return m[i] === "(" ? i : -1;
 }
@@ -1125,8 +1145,8 @@ function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
       // a call inside a lambda (`x => RunPing(x)`, `() -> runPing(h)`) is not a definition
       if (/[=-]>[ \t]*$/.test(m.slice(Math.max(0, d.index! - 12), d.index!))) continue;
     }
-    const open = lang === "dotnet" ? csOpenAfter(m, d.index! + d[0].length, 16, false) : d.index! + d[0].length - 1;
-    if (lang === "dotnet" && open < 0) continue; // `List<string>? Find<T>(`: `List` is no method; `Find` is matched next
+    const open = lang === "dotnet" ? csDefOpen(m, d.index! + d[0].length) : d.index! + d[0].length - 1;
+    if (lang === "dotnet" && open === -1) continue; // `List<string>? Find<T>(`: `List` is no method; `Find` is matched next
     const def: HelperDef = { name, at: d.index!, open: m[open] === "(" ? open : -1, params: null, body: undefined };
     // a primary constructor on a type header: Kotlin `class Svc(..)` / `data class D(..)`, Java `record R(..)`, C#
     // `record R(..)` / `class C(..)` / `record struct S(..)`
@@ -1515,7 +1535,8 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
       : triple ? (/\$\$$/.test(pre) ? "unknown" : /\$$/.test(pre) ? "read" : "plain")
       : /(?:\$@?|@\$)$/.test(pre) ? "read" : "plain";
     if (kind === "plain") continue;
-    if (kind === "read" && (lang === "python" || lang === "dotnet") && code[i + 1] === "{") { after = i + 2; continue; }
+    // (C# never reaches here: its holes are read by csTemplates above, `{{` escapes included, so only Python is checked)
+    if (kind === "read" && lang === "python" && code[i + 1] === "{") { after = i + 2; continue; }
     // PHP (one-character openers, so an escaped `\{` before `${` still lets the `${` open: XW14 fix 1): `{$expr}` keeps
     // its `$` (the expression is `$this->f($h)`); `${expr}` is the text after the brace
     const from = lang === "php" ? (m[0] === "{" ? i + 1 : i + 2) : i + m[0].length, lim = Math.min(code.length, from + 2000);
@@ -1902,6 +1923,15 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     if (csCallAt && !over) for (const m of bodyMasked.matchAll(NAME_CALLISH_CS)) {
       if (work < 0) return;
       if (csCallAt.has(m.index!) || !ix.byName.has(m[1])) continue;
+      // XW35C (review item 6): a definition's own header that no call pattern lines up (`string Run⏎    (string host)`,
+      // a long blank run or a comment before `(` / `<`): a type word before it, `(` lined up by csDefOpen and a body
+      // after it is a confirmed declaration, never a statement (a misread call such as `ok? Run⏎(h) : ""` has no body).
+      // A followed helper's text starts at its own name (index 0, no type word in view): the same body check applies
+      const w = /([A-Za-z_]\w*[>\]?]?)[ \t]+$/.exec(bodyMasked.slice(Math.max(0, m.index! - 40), m.index!))?.[1];
+      if (w ? !CALL_WORDS.has(w) && !NOT_NAME.has(w) && !CS_QUERY_WORDS.has(w) : m.index === 0) {
+        const o = csDefOpen(bodyMasked, m.index! + m[1].length);
+        if (o >= 0 && csDeclared(bodyMasked, table, o)) continue;
+      }
       const from = m.index! + m[0].length - 1;
       const cap = Math.min(bodyMasked.length, from + 4000);
       let e = from;

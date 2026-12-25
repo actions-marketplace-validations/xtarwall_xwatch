@@ -18,7 +18,10 @@
   longer cuts it short) and lists a statement longer than its cap. Methods whose return type ends in `?` or `[]`
   (`List<string>? Find<T>(`, `Task<string>[] Run<T>(`) or sits on its own line are indexed. A call after a query
   keyword (`select RunPing(h)`, `where`, `orderby`, `by`, `on`, `equals`, `group`) is followed, and a call misread as a
-  declaration (`ok? RunPing(h) : ""`, no body after it) is listed instead of counted as handled.
+  declaration (`ok? RunPing(h) : ""`, no body after it) is listed instead of counted as handled. A method definition
+  with any blank run, a comment or a line break between its name and `(` / `<`, or between its `>` and `(`, is indexed
+  and followed (XW35C: the 16-blank cap of the previous round left calls to it silent); a definition whose type
+  parameters cannot be lined up is indexed without a parameter list, so a tainted call to it is listed.
 - Infrastructure (final fix round on the Pulumi YAML and IAM reading, fail closed): an invoker role
   (`roles/run.invoker`, `roles/cloudfunctions.invoker`) granted to `allUsers` / `allAuthenticatedUsers` on a whole
   project, folder or organization is a public-IAM finding again (it opens every service there); on one service or
