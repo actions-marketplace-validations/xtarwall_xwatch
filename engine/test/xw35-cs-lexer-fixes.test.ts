@@ -154,7 +154,8 @@ test("24: generic-call scanning stays bounded on `this`, white space and `<` flo
 const svc2 = svc.replace(/\n}\n\n$/, "") +
   `    public static List<string>? Find<T>(T host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return null;\n    }\n` +
   `    public static Task<string>[] Many<T>(T host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return null;\n    }\n` +
-  `    public static Task<string>\n        OnLine<T>(T host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return null;\n    }\n}\n\n`;
+  `    public static Task<string>\n        OnLine<T>(T host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return null;\n    }\n` +
+  `    public static string Wrap(string host) =>\n        RunPing(host);\n    public static string Wrap2(string host) =>\n${" ".repeat(50)}RunPing(host);\n}\n\n`;
 const body2 = (stmts: string) => body(stmts).replace(svc, svc2);
 
 test("XW35B 1+2 (HIGH): a generic call's `(` follows its first balanced `>`; later calls are still visited (hit)", () => {
@@ -187,6 +188,13 @@ test("XW35B 4: a method whose return type ends in `?`, `[]` or sits on its own l
   NONE(body2(`var s = Find<string>("8.8.8.8");`));
   NONE(body2(`var s = Svc.Many<int>("8.8.8.8");`));
   NONE(body2(`var s = OnLine("8.8.8.8");`));
+  // an expression body on the next line (`=>⏎    RunPing(host);`, deep indent too) is a call, never a second definition
+  // of RunPing (which made every tainted RunPing call over_budget with no hit)
+  assert.deepEqual(run(body2(`var s = Svc.RunPing(h);`), MK), { kinds: ["cmd_injection"], skipped: undefined });
+  assert.deepEqual(run(body2(`var f = (string x) =>\n            RunPing(x);\n        var s = Svc.RunPing(h);`), MK), { kinds: ["cmd_injection"], skipped: undefined });
+  NONE(body2(`var s = Svc.RunPing("8.8.8.8");`));
+  // `return⏎<deep indent>RunPing(h)` is a call too
+  assert.deepEqual(run(body2(`return\n${" ".repeat(50)}Svc.RunPing(h);`), MK).kinds, ["cmd_injection"]);
 });
 
 test("XW35B 5: a call after a C# query keyword is followed; a skipped call that is no declaration is listed", () => {

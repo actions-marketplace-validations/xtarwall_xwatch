@@ -1114,8 +1114,13 @@ function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
     const name = indented ? d[2] : (d[1] ?? d[2]);
     if (!name || NOT_NAME.has(name)) continue;
     if ((lang === "jvm" && !d[1]) || lang === "dotnet") {
+      // XW35B: the last character before the name past blanks and line breaks (bounded like the pattern's lookbehind):
+      // an arrow ending the line before (`=>⏎    RunPing(h);`, `(x) ->⏎ run(x)`) makes this a call, never a definition
+      let k = d.index! - 1;
+      for (const stop = Math.max(0, d.index! - 80); k > stop && (m[k] === " " || m[k] === "\t" || m[k] === "\r" || m[k] === "\n"); k--);
+      if (m[k] === ">" && (m[k - 1] === "=" || m[k - 1] === "-")) continue;
       // the word before the name must be a type, not `new` / `return` / `else` (a call or an expression)
-      const before = /([A-Za-z_]\w*)[^\w]*$/.exec(m.slice(Math.max(0, d.index! - 40), d.index!))?.[1];
+      const before = /([A-Za-z_]\w*)[^\w]*$/.exec(m.slice(Math.max(0, k - 40), k + 1))?.[1];
       if (before && (NOT_NAME.has(before) || (lang === "dotnet" && CS_QUERY_WORDS.has(before)))) continue;
       // a call inside a lambda (`x => RunPing(x)`, `() -> runPing(h)`) is not a definition
       if (/[=-]>[ \t]*$/.test(m.slice(Math.max(0, d.index! - 12), d.index!))) continue;
