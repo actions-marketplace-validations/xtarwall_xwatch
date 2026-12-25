@@ -27,6 +27,7 @@ import { CODE_EXT, PY_ONLY, JVM_ONLY, GO_ONLY, PHP_ONLY, RS_ONLY, NET_ONLY, RB_O
 import { mapPhp } from "./lang/php/index.ts";
 import { runPack } from "./lang/pack.ts";
 import { handlerSinks, type SinkKind, type HelperFile, type SinkLang } from "./sinks.ts";
+import { makeLinker } from "./xfile.ts";
 import { preparePy } from "./lang/python/source.ts";
 import { prepareJvm } from "./lang/jvm/source.ts";
 import { prepareGo } from "./lang/go/source.ts";
@@ -233,6 +234,7 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
   const byPathText = (p: string): string | undefined => { try { return byPathFile.get(p)?.text; } catch { return undefined; } };
   // the handler's own file, prepared once with its pack's rules, so same-file helper calls can be followed (XW8)
   const helperFiles = new Map<string, HelperFile | null>();
+  const linker = makeLinker(new Set(byPathFile.keys()), byPathText, (p, l) => helperFile(p, l));
   const helperFile = (path: string, lang: SinkLang): HelperFile | undefined => {
     const key = `${lang}:${path}`;
     if (!helperFiles.has(key)) {
@@ -246,6 +248,8 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
         }
       } catch { hf = null; }
       helperFiles.set(key, hf);
+      // XW33: helpers imported from other project files are followed too (bounded; unresolved ones are listed)
+      if (hf) { try { linker.attach(hf, path, lang); } catch { /* the file is still read on its own */ } }
     }
     return helperFiles.get(key) ?? undefined;
   };
