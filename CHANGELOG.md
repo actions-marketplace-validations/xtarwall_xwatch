@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.9 (25 December 2026)
+## Unreleased
 
 - Silent-gap sweep (XW37, 0.2.9 list items 16, 17, 18, 20, 21, 25, 26, 27). TypeScript arrow helpers with a return-type
   annotation (`const f = (x: string): Promise<void> => ..`) are indexed, same file and across files (a call to one was
@@ -19,6 +19,9 @@
   IAMBinding`, `gcp:folder:IAMMember|IAMBinding` and `gcp:organizations:IAMBinding` are read (they were listed as
   unmapped); folder and organization grants use the scope rule, so an invoker role to everyone there is flagged. A
   Main.yaml / Main.json that cannot be parsed also lists the project (`pulumi_yaml_no_resources`) beside `yaml_unparsed`.
+
+## 0.2.9 (25 December 2026)
+
 - C# mapper (XW35): `@"""…"` and `$@"""…"` are verbatim strings, never raw (C# has no verbatim raw string): before,
   the lexer looked for a closing run of three or more quotes, missed the real end and silently swallowed the code
   after it (a sink, a route). Many unsure interpolated literals on one line (`$"{:"` repeated) now share one scan to
