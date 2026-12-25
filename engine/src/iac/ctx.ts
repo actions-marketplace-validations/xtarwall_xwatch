@@ -9,7 +9,7 @@ const BULK_NOTES = new Set(["pulumi_properties_unresolved"]);
 const RESERVED_NOTES = new Set(["waf_not_concluded", "networkpolicy_not_concluded"]);
 const CONCLUSION_NOTES = new Set([
   "pulumi_type_not_read", "pulumi_azure_native_not_read",
-  "pulumi_yaml_no_resources", "pulumi_get_not_lookup", "bicep_existing_not_read", "tf_dir_partial", "dynamic_block_not_read",
+  "pulumi_yaml_no_resources", "pulumi_main_shared_cap", "pulumi_get_not_lookup", "bicep_existing_not_read", "tf_dir_partial", "dynamic_block_not_read",
 ]);
 
 export class Ctx {

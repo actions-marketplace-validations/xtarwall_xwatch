@@ -13,10 +13,11 @@ export interface TfResource { kind: "resource" | "data"; type: string; name: str
 export interface TfModuleCall { source: string | undefined; line: number; ctx: Ctx }
 /** One Terraform folder. `hasModules` means "do not draw cross-file conclusions here" (a partial folder, a file that
  *  could not be parsed, or a module call that was not followed); module calls themselves are in `calls` and are
- *  resolved by index.ts before the checks run. `linked` = the resources of local modules followed one level, used only
- *  for cross-resource matching (their own findings are reported in their own files). `wafElsewhere` = a caller of this
+ *  resolved by index.ts before the checks run. `linked` = the local module folders followed one level, used only for
+ *  cross-resource matching (their own findings are reported in their own files); each child is summarised once
+ *  (linkSummary), never copied into its callers (XW34: 1,998 callers of a 20k-resource module copied 40M entries). `wafElsewhere` = a caller of this
  *  folder (as a module) declares WAF associations or security policies that may target resources here. */
-export interface TfDir { resources: TfResource[]; hasModules: boolean; ctxs: Ctx[]; calls?: TfModuleCall[]; linked?: TfResource[]; wafElsewhere?: boolean }
+export interface TfDir { resources: TfResource[]; hasModules: boolean; ctxs: Ctx[]; calls?: TfModuleCall[]; linked?: TfDir[]; wafElsewhere?: boolean }
 
 /** collect resource / data blocks of one parsed file into the directory. */
 export function collectTf(root: Value, ctx: Ctx, dir: TfDir): void {
@@ -75,22 +76,38 @@ function policyDoc(body: Value): Value {
 }
 
 const refText = (v: Value | undefined): string => (v && v.k === "unknown" ? v.ref : v && v.k === "str" ? v.v : "");
+const isAssoc = (r: TfResource) => r.type === "aws_wafv2_web_acl_association" || r.type === "aws_wafregional_web_acl_association";
+const refsOf = (r: TfResource) => refText(field(r.body, "resource_arn")) + " " + refText(field(r.body, "resource_id"));
+// an association inside a followed module that names its own resources attaches those, never ours (same names in two
+// folders are different resources); one fed from an input (var.*) may target ours: not concluded
+// a managed resource only: `data.aws_lb.x` (a lookup, which may be the caller's or another stack's) and an input,
+// local or module output anywhere in the reference leave the association unresolved (REVIEW-XW-PR34 finding 6)
+const DIRECT = /(?<![.\w])(aws_lb|aws_alb|aws_api_gateway_stage)\./;
+const INDIRECT = /(?<![.\w])(data|var|local|module)\./;
+const resolvedRef = (t: string) => DIRECT.test(t) && !INDIRECT.test(t);
+
+/** what a caller needs from a followed module folder, computed once per folder however many callers follow it. */
+interface LinkSummary { assocUnresolved: boolean; frontDoorPolicy: boolean }
+const summaries = new WeakMap<TfDir, LinkSummary>();
+export function linkSummary(child: TfDir): LinkSummary {
+  let s = summaries.get(child);
+  if (!s) {
+    s = { assocUnresolved: false, frontDoorPolicy: false };
+    for (const r of child.resources) {
+      if (isAssoc(r) && !s.assocUnresolved && !resolvedRef(refsOf(r))) s.assocUnresolved = true;
+      if (r.type === "azurerm_cdn_frontdoor_security_policy") s.frontDoorPolicy = true;
+    }
+    summaries.set(child, s);
+  }
+  return s;
+}
 
 export function checkTfDir(dir: TfDir, budget: Budget): void {
-  const linked = dir.linked ?? [];
+  const linked = (dir.linked ?? []).map(linkSummary);
   const noConclude = dir.hasModules || !!dir.wafElsewhere;
-  const isAssoc = (r: TfResource) => r.type === "aws_wafv2_web_acl_association" || r.type === "aws_wafregional_web_acl_association";
-  const refsOf = (r: TfResource) => refText(field(r.body, "resource_arn")) + " " + refText(field(r.body, "resource_id"));
   const assocRefs = dir.resources.filter(isAssoc).map(refsOf);
-  // an association inside a followed module that names its own resources attaches those, never ours (same names in two
-  // folders are different resources); one fed from an input (var.*) may target ours: not concluded
-  // a managed resource only: `data.aws_lb.x` (a lookup, which may be the caller's or another stack's) and an input,
-  // local or module output anywhere in the reference leave the association unresolved (REVIEW-XW-PR34 finding 6)
-  const DIRECT = /(?<![.\w])(aws_lb|aws_alb|aws_api_gateway_stage)\./;
-  const INDIRECT = /(?<![.\w])(data|var|local|module)\./;
-  const resolvedRef = (t: string) => DIRECT.test(t) && !INDIRECT.test(t);
-  const wafUnresolved = noConclude || assocRefs.some((t) => !resolvedRef(t)) || linked.filter(isAssoc).some((r) => !resolvedRef(refsOf(r)));
-  const linkedTypes = new Set(linked.map((r) => r.type));
+  const wafUnresolved = noConclude || assocRefs.some((t) => !resolvedRef(t)) || linked.some((l) => l.assocUnresolved);
+  const linkedFrontDoorPolicy = linked.some((l) => l.frontDoorPolicy);
   // Everything the per-resource checks look up is indexed ONCE here, so the loop below stays linear in the directory
   // (REVIEW-XWIAC H2: a .some / .find per resource was quadratic across a directory's files).
   const attachedIds = new Set<string>();
@@ -131,9 +148,9 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
       continue;
     }
     if (a("dynamic") && r.type !== "aws_security_group") ctx.note(r.line, "dynamic_block_not_read");
-    const gcpIam = GCP_IAM.exec(r.type);
-    if (gcpIam) {
-      const why = gcpGrant(str(a("role")), [...strs(a("member")), ...strs(a("members"))], gcpIam[1] === "project" || gcpIam[1] === "folder" || gcpIam[1] === "organization" ? "scope" : "data");
+    const gcpIam = gcpIamTarget(r.type);
+    if (gcpIam !== undefined) {
+      const why = gcpGrant(str(a("role")), [...strs(a("member")), ...strs(a("members"))], gcpIam === "project" || gcpIam === "folder" || gcpIam === "organization" ? "scope" : "data");
       if (why) ctx.hit("XW-IAC-PUBLIC-IAM", lineOf(a("member") ?? a("members"), r.line), id, why);
       continue;
     }
@@ -328,7 +345,7 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
       case "azurerm_cdn_frontdoor_profile":
         if (!has("azurerm_cdn_frontdoor_security_policy")) {
           // a security policy in a followed module may target this profile: listed, never concluded either way
-          if (noConclude || linkedTypes.has("azurerm_cdn_frontdoor_security_policy")) ctx.note(r.line, "waf_not_concluded");
+          if (noConclude || linkedFrontDoorPolicy) ctx.note(r.line, "waf_not_concluded");
           else ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "Front Door with no security policy");
         }
         break;
@@ -346,9 +363,12 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
 }
 
 // ---- Google Cloud IAM (Google Cloud has no `*` permission: the wide grants are public members and basic roles) ----
-const GCP_IAM = /^google_(project|folder|organization|secret_manager_secret|bigquery_dataset|bigquery_table|pubsub_topic|pubsub_subscription|kms_crypto_key|kms_key_ring|service_account|spanner_instance|spanner_database|bigtable_instance|bigtable_table|healthcare_dataset)_iam_(member|binding)$/;
+// every `google_<thing>_iam_member` / `_iam_binding` (XW34, REVIEW-XW-PR34 finding 8: a fixed list missed Artifact
+// Registry, Cloud Run and many more); a bucket grant keeps its own public-storage check below
+const GCP_IAM_ANY = /^google_([a-z0-9_]{1,80})_iam_(member|binding)$/;
+const gcpIamTarget = (t: string): string | undefined => { const m = GCP_IAM_ANY.exec(t); return m && m[1] !== "storage_bucket" ? m[1] : undefined; };
 const BASIC_ROLES = new Set(["roles/owner", "roles/editor"]);
-/** roles people grant to everyone on purpose to publish an endpoint: never a finding on their own. */
+/** roles people grant to everyone on purpose to publish an endpoint: not a finding on a resource or in a policy document. */
 const INVOKER_ROLES = new Set(["roles/run.invoker", "roles/cloudfunctions.invoker"]);
 const EVERYONE = new Set(["allUsers", "allAuthenticatedUsers"]);
 /** why a grant is too wide, in our words plus the role name, or "" when it is not.
@@ -359,7 +379,9 @@ export function gcpGrant(role: string | undefined, members: string[], mode: "sco
   const everyone = members.find((m) => EVERYONE.has(m.trim()));
   const domain = members.some((m) => m.trim().startsWith("domain:"));
   const basic = role !== undefined && BASIC_ROLES.has(role);
-  if (everyone && (mode !== "doc" || role === undefined || !INVOKER_ROLES.has(role))) return `${r} granted to ${everyone.trim()}${mode === "scope" ? " on the whole project, folder or organization" : ""}`;
+  // the invoker exception holds for a resource grant and a policy document only (a public Cloud Run service / function
+  // is granted exactly this way); on a project, folder or organization it opens every service there: flagged (XW34B)
+  if (everyone && (mode === "scope" || role === undefined || !INVOKER_ROLES.has(role))) return `${r} granted to ${everyone.trim()}${mode === "scope" ? " on the whole project, folder or organization" : ""}`;
   if (basic && domain && mode !== "data") return `${r} granted to a whole domain`;
   return "";
 }
