@@ -7,7 +7,8 @@
 import { Ctx, publicPrincipalLine, secretInMap, secretInPairs, wildcardStatementLine } from "./ctx.ts";
 import { Budget, adminPortIn, fromJson, get, isAnySource, isFalse, isTrue, items, lineOf, num, portRange, str, strs, type Value } from "./model.ts";
 
-export interface TfResource { kind: "resource" | "data"; type: string; name: string; body: Value; line: number; ctx: Ctx }
+/** `label` = the name findings show when it is not `type.name` (Pulumi YAML keeps its own type token there). */
+export interface TfResource { kind: "resource" | "data"; type: string; name: string; body: Value; line: number; ctx: Ctx; label?: string }
 /** a `module` call: its literal source, or undefined when the source is an expression. */
 export interface TfModuleCall { source: string | undefined; line: number; ctx: Ctx }
 /** One Terraform folder. `hasModules` means "do not draw cross-file conclusions here" (a partial folder, a file that
@@ -109,12 +110,12 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
   const noWaf = (r: TfResource, detail: string) => {
     if (attached(r)) return;
     if (wafUnresolved) r.ctx.note(r.line, "waf_not_concluded");
-    else r.ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, `${r.type}.${r.name}`, detail);
+    else r.ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, r.label ?? `${r.type}.${r.name}`, detail);
   };
 
   for (const r of dir.resources) {
     budget.spend();
-    const b = r.body, ctx = r.ctx, id = `${r.type}.${r.name}`;
+    const b = r.body, ctx = r.ctx, id = r.label ?? `${r.type}.${r.name}`;
     const a = (k: string) => get(b, k);
     if (r.kind === "data") {
       if (r.type === "aws_iam_policy_document") { const l = wildcardStatementLine(policyDoc(b)); if (l) ctx.hit("XW-IAC-WILDCARD-IAM", l, `data.${id}`); }

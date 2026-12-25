@@ -171,3 +171,135 @@ test("Bicep modules quiet twin: a policy in the module, a registry module and a 
     assert.ok(r.notUnderstood.some((c) => c.reason === why), path);
   }
 });
+
+// ---- 4. Pulumi YAML (XW26B): resources: of a Pulumi.yaml with runtime yaml, through the Terraform checks ----
+const pulumi = (resources: string, runtime = "yaml", path = "infra/Pulumi.yaml"): F[] => [{ path, text: `name: app\nruntime: ${runtime}\nresources:\n${resources}` }];
+const res = (name: string, type: string, props?: unknown) => `  ${name}:\n    type: ${type}\n` + (props === undefined ? "" : `    properties: ${JSON.stringify(props)}\n`);
+const SECRET = "Sup3r-Secret-Value-91";
+const DOC = (action: string, extra: Record<string, unknown> = {}) => ({ Version: "2012-10-17", Statement: [{ Effect: "Allow", Action: action, Resource: "*", ...extra }] });
+const ING = (port: number, cidr: string) => ({ ingress: [{ protocol: "tcp", fromPort: port, toPort: port, cidrBlocks: [cidr] }] });
+const NSR = (port: number) => ({ name: "r", priority: 100, direction: "Inbound", access: "Allow", protocol: "Tcp", sourcePortRange: "*", destinationPortRange: String(port), sourceAddressPrefix: "*", destinationAddressPrefix: "*" });
+const PAB = (v: boolean) => ({ bucket: "b", blockPublicAcls: v, blockPublicPolicy: true, ignorePublicAcls: true, restrictPublicBuckets: true });
+const PULUMI_CASES: [string, unknown, unknown, string][] = [
+  ["aws:s3:Bucket", { acl: "public-read" }, { acl: "private" }, "XW-IAC-PUBLIC-STORAGE"],
+  ["aws:s3/bucketV2:BucketV2", { acl: "public-read" }, {}, "XW-IAC-PUBLIC-STORAGE"],
+  ["aws:s3/bucketAclV2:BucketAclV2", { bucket: "b", acl: "public-read-write" }, { bucket: "b", acl: "private" }, "XW-IAC-PUBLIC-STORAGE"],
+  ["aws:s3:BucketPublicAccessBlock", PAB(false), PAB(true), "XW-IAC-PUBLIC-STORAGE"],
+  ["aws:s3:BucketPolicy", { bucket: "b", policy: { "fn::toJSON": DOC("s3:GetObject", { Principal: { AWS: "*" } }) } }, { bucket: "b", policy: { "fn::toJSON": DOC("s3:GetObject", { Principal: { AWS: "arn:aws:iam::1:root" } }) } }, "XW-IAC-PUBLIC-STORAGE"],
+  ["aws:rds:Instance", { engine: "postgres", storageEncrypted: false }, { engine: "postgres", storageEncrypted: true }, "XW-IAC-UNENCRYPTED-DATA"],
+  ["aws:rds:Cluster", { engine: "aurora-postgresql", storageEncrypted: false }, { engine: "aurora-postgresql", storageEncrypted: true }, "XW-IAC-UNENCRYPTED-DATA"],
+  ["aws:ebs:Volume", { size: 8, encrypted: false }, { size: 8, encrypted: true }, "XW-IAC-UNENCRYPTED-DATA"],
+  ["aws:efs:FileSystem", { encrypted: false }, { encrypted: true }, "XW-IAC-UNENCRYPTED-DATA"],
+  ["aws:redshift:Cluster", { encrypted: false }, { encrypted: true }, "XW-IAC-UNENCRYPTED-DATA"],
+  ["aws:elasticache:ReplicationGroup", { atRestEncryptionEnabled: false }, { atRestEncryptionEnabled: true }, "XW-IAC-UNENCRYPTED-DATA"],
+  ["aws:ec2:SecurityGroup", ING(22, "0.0.0.0/0"), ING(22, "10.0.0.0/8"), "XW-IAC-OPEN-ADMIN-PORT"],
+  ["aws:ec2/securityGroupRule:SecurityGroupRule", { type: "ingress", protocol: "tcp", fromPort: 3389, toPort: 3389, cidrBlocks: ["0.0.0.0/0"] }, { type: "ingress", protocol: "tcp", fromPort: 3389, toPort: 3389, cidrBlocks: ["10.0.0.0/8"] }, "XW-IAC-OPEN-ADMIN-PORT"],
+  ["aws:vpc:SecurityGroupIngressRule", { ipProtocol: "tcp", fromPort: 5432, toPort: 5432, cidrIpv4: "0.0.0.0/0" }, { ipProtocol: "tcp", fromPort: 443, toPort: 443, cidrIpv4: "0.0.0.0/0" }, "XW-IAC-OPEN-ADMIN-PORT"],
+  ["aws:iam:Policy", { policy: { "fn::toJSON": DOC("*") } }, { policy: { "fn::toJSON": DOC("s3:GetObject") } }, "XW-IAC-WILDCARD-IAM"],
+  ["aws:iam:RolePolicy", { role: "r", policy: JSON.stringify(DOC("*")) }, { role: "r", policy: JSON.stringify(DOC("s3:GetObject")) }, "XW-IAC-WILDCARD-IAM"],
+  ["aws:iam:Role", { assumeRolePolicy: "{}", inlinePolicies: [{ name: "p", policy: JSON.stringify(DOC("*")) }] }, { assumeRolePolicy: "{}", inlinePolicies: [{ name: "p", policy: JSON.stringify(DOC("s3:GetObject")) }] }, "XW-IAC-WILDCARD-IAM"],
+  ["aws:lambda:Function", { runtime: "nodejs20.x", environment: { variables: { DB_PASSWORD: SECRET } } }, { runtime: "nodejs20.x", environment: { variables: { DB_PASSWORD: "${dbPassword}" } } }, "XW-IAC-PLAIN-SECRET"],
+  ["aws:ecs:TaskDefinition", { family: "f", containerDefinitions: { "fn::toJSON": [{ name: "web", environment: [{ name: "API_TOKEN", value: SECRET }] }] } }, { family: "f", containerDefinitions: { "fn::toJSON": [{ name: "web", environment: [{ name: "API_TOKEN", value: "${token}" }] }] } }, "XW-IAC-PLAIN-SECRET"],
+  ["gcp:storage:BucketIAMMember", { bucket: "b", role: "roles/storage.objectViewer", member: "allUsers" }, { bucket: "b", role: "roles/storage.objectViewer", member: "user:a@example.com" }, "XW-IAC-PUBLIC-STORAGE"],
+  ["gcp:storage/bucketIAMBinding:BucketIAMBinding", { bucket: "b", role: "roles/storage.objectViewer", members: ["allAuthenticatedUsers"] }, { bucket: "b", role: "roles/storage.objectViewer", members: ["group:g@example.com"] }, "XW-IAC-PUBLIC-STORAGE"],
+  ["gcp:compute:Firewall", { network: "n", sourceRanges: ["0.0.0.0/0"], allows: [{ protocol: "tcp", ports: ["22"] }] }, { network: "n", sourceRanges: ["0.0.0.0/0"], allows: [{ protocol: "tcp", ports: ["443"] }] }, "XW-IAC-OPEN-ADMIN-PORT"],
+  ["gcp:sql:DatabaseInstance", { databaseVersion: "POSTGRES_15", settings: { tier: "t", ipConfiguration: { authorizedNetworks: [{ value: "0.0.0.0/0" }] } } }, { databaseVersion: "POSTGRES_15", settings: { tier: "t", ipConfiguration: { authorizedNetworks: [{ value: "10.0.0.0/8" }] } } }, "XW-IAC-OPEN-ADMIN-PORT"],
+  ["gcp:compute:BackendService", { loadBalancingScheme: "EXTERNAL_MANAGED" }, { loadBalancingScheme: "EXTERNAL_MANAGED", securityPolicy: "projects/p/global/securityPolicies/armor" }, "XW-IAC-PUBLIC-ENTRY-NO-WAF"],
+  ["gcp:cloudrunv2:Service", { location: "l", template: { containers: [{ image: "i", envs: [{ name: "API_KEY", value: SECRET }] }] } }, { location: "l", template: { containers: [{ image: "i", envs: [{ name: "API_KEY", value: "${apiKey}" }] }] } }, "XW-IAC-PLAIN-SECRET"],
+  ["gcp:cloudfunctions:Function", { runtime: "nodejs20", environmentVariables: { DB_PASSWORD: SECRET } }, { runtime: "nodejs20", environmentVariables: { DB_PASSWORD: "${pw}" } }, "XW-IAC-PLAIN-SECRET"],
+  ["gcp:projects:IAMMember", { project: "p", role: "roles/viewer", member: "allUsers" }, { project: "p", role: "roles/viewer", member: "user:a@example.com" }, "XW-IAC-PUBLIC-IAM"],
+  ["gcp:projects/iAMBinding:IAMBinding", { project: "p", role: "roles/editor", members: ["allAuthenticatedUsers"] }, { project: "p", role: "roles/editor", members: ["group:g@example.com"] }, "XW-IAC-PUBLIC-IAM"],
+  ["gcp:organizations:IAMMember", { orgId: "1", role: "roles/owner", member: "domain:example.com" }, { orgId: "1", role: "roles/owner", member: "user:a@example.com" }, "XW-IAC-PUBLIC-IAM"],
+  ["gcp:secretmanager:SecretIamMember", { secretId: "s", role: "roles/secretmanager.secretAccessor", member: "allUsers" }, { secretId: "s", role: "roles/secretmanager.secretAccessor", member: "serviceAccount:x@p.iam.gserviceaccount.com" }, "XW-IAC-PUBLIC-IAM"],
+  ["azure:storage:Account", { accountTier: "Standard", allowNestedItemsToBePublic: true }, { accountTier: "Standard", allowNestedItemsToBePublic: false }, "XW-IAC-PUBLIC-STORAGE"],
+  ["azure:storage:Container", { storageAccountName: "s", containerAccessType: "blob" }, { storageAccountName: "s", containerAccessType: "private" }, "XW-IAC-PUBLIC-STORAGE"],
+  ["azure:network:NetworkSecurityGroup", { securityRules: [NSR(22)] }, { securityRules: [NSR(443)] }, "XW-IAC-OPEN-ADMIN-PORT"],
+  ["azure:network:NetworkSecurityRule", NSR(3389), NSR(443), "XW-IAC-OPEN-ADMIN-PORT"],
+  ["azure:authorization:RoleDefinition", { scope: "/", permissions: [{ actions: ["*"] }] }, { scope: "/", permissions: [{ actions: ["Microsoft.Storage/*/read"] }] }, "XW-IAC-WILDCARD-IAM"],
+  ["azure:mssql:Database", { serverId: "s", transparentDataEncryptionEnabled: false }, { serverId: "s", transparentDataEncryptionEnabled: true }, "XW-IAC-UNENCRYPTED-DATA"],
+  ["azure:appservice:LinuxWebApp", { appSettings: { DB_PASSWORD: SECRET } }, { appSettings: { DB_PASSWORD: "${pw}" } }, "XW-IAC-PLAIN-SECRET"],
+  ["azure:appservice:WindowsFunctionApp", { appSettings: { DB_PASSWORD: SECRET } }, { appSettings: { DB_PASSWORD: "@Microsoft.KeyVault(SecretUri=https://v.vault.azure.net/secrets/db)" } }, "XW-IAC-PLAIN-SECRET"],
+];
+
+test("Pulumi YAML: every mapped resource kind is found, and its quiet twin is silent", () => {
+  for (const [type, bad, good, rule] of PULUMI_CASES) {
+    assert.deepEqual(rules(pulumi(res("r", type, bad))), [rule], `${type} positive`);
+    const q = scanIacFiles(pulumi(res("r", type, good)));
+    assert.deepEqual(q.findings, [], `${type} twin`);
+    assert.ok(!q.notUnderstood.some((c) => c.reason.startsWith("pulumi_")), `${type} twin read`);
+  }
+});
+
+test("Pulumi YAML: short and long type tokens are the same; the finding keeps Pulumi's token, the line and the format", () => {
+  for (const t of ["aws:s3:Bucket", "aws:s3/bucket:Bucket"]) {
+    const r = scanIacFiles(pulumi(res("site", t, { acl: "public-read" })));
+    assert.equal(r.findings.length, 1, t);
+    const f = r.findings[0]!;
+    assert.equal(f.resource, `site (${t})`);
+    assert.equal(f.line, 6);
+    assert.equal(f.format, "pulumi");
+    assert.equal(r.formats.pulumi, 1);
+    assert.equal(r.filesRead, 1);
+  }
+});
+
+test("Pulumi YAML: load balancer and API stage with no WAF are found; a WAF association by ${name.arn} attaches", () => {
+  for (const [t, props] of [["aws:lb:LoadBalancer", { loadBalancerType: "application" }], ["aws:alb:LoadBalancer", {}], ["aws:apigateway:Stage", { restApi: "a", stageName: "prod", deployment: "d" }]] as const) {
+    assert.deepEqual(rules(pulumi(res("front", t, props))), ["XW-IAC-PUBLIC-ENTRY-NO-WAF"], t);
+    const q = scanIacFiles(pulumi(res("front", t, props) + res("assoc", "aws:wafv2:WebAclAssociation", { resourceArn: "${front.arn}", webAclArn: "${acl.arn}" }) + res("acl", "aws:wafv2:WebAcl", { scope: "REGIONAL" })));
+    assert.deepEqual(q.findings, [], t);
+    assert.ok(!q.notUnderstood.some((c) => c.reason === "waf_not_concluded"), t);
+  }
+  const internal = scanIacFiles(pulumi(res("front", "aws:lb:LoadBalancer", { internal: true })));
+  assert.deepEqual(internal.findings, []);
+});
+
+test("Pulumi YAML: an unknown or azure-native resource is listed at its line and stops the no-WAF conclusion", () => {
+  const r = scanIacFiles(pulumi(res("front", "aws:lb:LoadBalancer", {}) + res("obj", "aws:s3:BucketObject", { bucket: "b" }) + res("vm", "azure-native:compute:VirtualMachine", {})));
+  assert.deepEqual(r.findings, []);
+  const at = (reason: string) => r.notUnderstood.filter((c) => c.reason === reason).map((c) => c.line);
+  assert.deepEqual(at("pulumi_type_not_read"), [8]);
+  assert.deepEqual(at("pulumi_azure_native_not_read"), [11]);
+  assert.ok(r.notUnderstood.some((c) => c.reason === "waf_not_concluded"));
+  // a provider resource is settings, not a resource: never listed, never stops a conclusion
+  const p = scanIacFiles(pulumi(res("front", "aws:lb:LoadBalancer", {}) + res("east", "pulumi:providers:aws", { region: "us-east-1" })));
+  assert.deepEqual([...new Set(p.findings.map((f) => f.rule))], ["XW-IAC-PUBLIC-ENTRY-NO-WAF"]);
+});
+
+test("Pulumi YAML: a public access block named by ${bucket.id} blocks the bucket's public ACL (listed, not flagged)", () => {
+  const r = scanIacFiles(pulumi(res("site", "aws:s3:Bucket", { acl: "public-read" }) + res("pab", "aws:s3:BucketPublicAccessBlock", { ...PAB(true), bucket: "${site.id}" })));
+  assert.deepEqual(r.findings, []);
+  assert.ok(r.notUnderstood.some((c) => c.reason === "acl_blocked_by_public_access_block"));
+});
+
+test("Pulumi YAML: CloudFront plain HTTP, old TLS, no WAF and an open S3 origin are found; the safe twin is silent", () => {
+  const site = res("site", "aws:s3:Bucket", {});
+  const bad = { enabled: true, origins: [{ domainName: "${site.bucketRegionalDomainName}", originId: "s3" }], defaultCacheBehavior: { targetOriginId: "s3", viewerProtocolPolicy: "allow-all" }, viewerCertificate: { acmCertificateArn: "arn:aws:acm:us-east-1:1:certificate/x", minimumProtocolVersion: "TLSv1" } };
+  assert.deepEqual(rules(pulumi(site + res("cdn", "aws:cloudfront:Distribution", bad))), ["XW-IAC-PLAIN-TRANSPORT", "XW-IAC-PUBLIC-ENTRY-NO-WAF", "XW-IAC-PUBLIC-STORAGE"]);
+  const ordered = { ...bad, webAclId: "arn:aws:wafv2:us-east-1:1:global/webacl/w/1", origins: [{ domainName: "app.example.com", originId: "app" }], defaultCacheBehavior: { targetOriginId: "app", viewerProtocolPolicy: "redirect-to-https" }, orderedCacheBehaviors: [{ pathPattern: "/old/*", targetOriginId: "app", viewerProtocolPolicy: "allow-all" }], viewerCertificate: { cloudfrontDefaultCertificate: true } };
+  assert.deepEqual(rules(pulumi(res("cdn", "aws:cloudfront:Distribution", ordered))), ["XW-IAC-PLAIN-TRANSPORT"]);
+  const good = { enabled: true, webAclId: "arn:aws:wafv2:us-east-1:1:global/webacl/w/1", origins: [{ domainName: "${site.bucketRegionalDomainName}", originId: "s3", originAccessControlId: "E2ABC" }], defaultCacheBehavior: { targetOriginId: "s3", viewerProtocolPolicy: "redirect-to-https" }, viewerCertificate: { acmCertificateArn: "arn:aws:acm:us-east-1:1:certificate/x", minimumProtocolVersion: "TLSv1.2_2021" } };
+  assert.deepEqual(scanIacFiles(pulumi(site + res("cdn", "aws:cloudfront:Distribution", good))).findings, []);
+});
+
+test("Pulumi YAML: other runtimes, stack settings, no resources map and fn:: properties are listed, never read as clean", () => {
+  const bucket = res("site", "aws:s3:Bucket", { acl: "public-read" });
+  const node = scanIacFiles(pulumi(bucket, "nodejs"));
+  assert.deepEqual(node.findings, []);
+  assert.deepEqual(node.notUnderstood.map((c) => c.reason), ["pulumi_program_not_read"]);
+  assert.deepEqual(rules(pulumi(bucket, "\n  name: yaml\n  options: {}")), ["XW-IAC-PUBLIC-STORAGE"]);
+  assert.deepEqual(reasons(pulumi(bucket, "yaml", "infra/Pulumi.dev.yaml")), ["pulumi_program_not_read"]);
+  assert.deepEqual(reasons([{ path: "Pulumi.yml", text: "name: app\nruntime: yaml\nmain: ./src\n" }]), ["pulumi_yaml_no_resources"]);
+  const fn = scanIacFiles(pulumi(`  db:\n    type: aws:rds:Instance\n    properties:\n      fn::invoke:\n        function: x\n`));
+  assert.deepEqual(fn.findings, []);
+  assert.ok(fn.notUnderstood.some((c) => c.reason === "pulumi_properties_unresolved" && c.line === 5));
+  const broken = scanIacFiles([{ path: "Pulumi.yaml", text: "name: app\nruntime: yaml\nresources: [\n" }]);
+  assert.deepEqual(broken.notUnderstood.map((c) => c.reason), ["yaml_unparsed"]);
+});
+
+test("Pulumi YAML: camelCase keys become Terraform's snake_case", async () => {
+  const { snake, normalizeToken } = await import("../src/iac/pulumi.ts");
+  assert.deepEqual(["cidrIpv4", "webAclId", "ipv6CidrBlocks", "HTTPPort", "s3OriginConfig", "acl"].map(snake), ["cidr_ipv4", "web_acl_id", "ipv6_cidr_blocks", "http_port", "s3_origin_config", "acl"]);
+  assert.equal(normalizeToken("aws:s3/bucket:Bucket"), "aws:s3:bucket");
+  assert.equal(normalizeToken("aws:s3"), null);
+});

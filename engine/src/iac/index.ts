@@ -2,7 +2,8 @@
  * XW-IAC: read infrastructure as code on this machine and report what looks exposed, "detected, not proven".
  *
  *   Terraform (.tf) · CloudFormation (YAML / JSON) and SAM · CDK output (cdk.out/*.template.json) · ARM JSON · Bicep ·
- *   Kubernetes manifests · Helm values.yaml (templates/ are not rendered: listed) · Pulumi.yaml (program code: noted).
+ *   Kubernetes manifests · Helm values.yaml (templates/ are not rendered: listed) · Pulumi YAML resources (Pulumi.yaml with runtime yaml, through
+ *   pulumi.ts; programs in other runtimes and stack settings files: noted).
  *
  * Local only: this module is never imported by the payload builder or the mapper, so nothing about infrastructure
  * enters the coded summary sent to the brain (schema v1 untouched; engine/test/iac.test.ts proves the payload is byte
@@ -20,6 +21,7 @@ import { armNormalize, armResources, checkArm, looksLikeArm } from "./arm.ts";
 import { parseBicep, type BicepModuleCall } from "./bicep.ts";
 import { parseHcl } from "./hcl.ts";
 import { checkTfDir, collectTf, type TfDir } from "./terraform.ts";
+import { collectPulumi, pulumiRuntime } from "./pulumi.ts";
 import { checkHelmValues, checkK8sDoc, looksLikeK8s, newNamespaces } from "./k8s.ts";
 import { loadYamlLib, readYaml, YamlUnreadable } from "./yaml.ts";
 export { loadYamlLib } from "./yaml.ts";
@@ -54,6 +56,10 @@ export const IAC_REASONS: Record<string, string> = {
   yaml_reader_unavailable: "the YAML reader is not installed here (run XWatch from npm or after npm ci to read YAML)",
   helm_template_not_rendered: "Helm templates are not rendered (values.yaml is read)",
   pulumi_program_not_read: "Pulumi resources are built by program code; that code is read by the language packs, not as infrastructure",
+  pulumi_yaml_no_resources: "a Pulumi YAML project with no resources map in Pulumi.yaml (resources in another file or a compiled program are not read)",
+  pulumi_type_not_read: "a Pulumi resource type the reader has no mapping for: not checked, so cross-resource conclusions (no WAF) are not drawn for this file",
+  pulumi_azure_native_not_read: "an azure-native Pulumi resource: not read yet (the classic azure provider is), so cross-resource conclusions are not drawn for this file",
+  pulumi_properties_unresolved: "the resource's properties are a function call (fn::...) that is not evaluated: not checked",
   terraform_json_not_read: "Terraform JSON syntax (.tf.json) is not read yet",
   module_not_followed: "a module call: the module's resources are not followed",
   module_remote_not_read: "a remote module (Terraform registry, git, URL, or a Bicep registry / template spec): its resources are not read, so cross-file conclusions (no WAF) are not drawn",
@@ -228,6 +234,7 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
   if (kustomize) { k8sComplete = false; notUnderstood.push({ file: kustomize.path, line: 0, reason: "kustomize_overlays_not_applied" }); }
   let filesRead = 0;
   const bicepFiles = new Map<string, BicepFile>();
+  const pulumiDirs: TfDir[] = [];
 
   for (const f of files) {
     const p = f.path;
@@ -258,7 +265,19 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
     }
     const kind = sniff(p, f.text, chartDirs);
     if (kind === null || kind === "helm-template") continue;
-    if (kind === "pulumi") { notUnderstood.push({ file: p, line: 0, reason: "pulumi_program_not_read" }); count("pulumi"); continue; }
+    if (kind === "pulumi") {
+      // stack settings (Pulumi.<stack>.yaml) and programs in other runtimes are noted; a YAML program's resources are read
+      if (!/^Pulumi\.ya?ml$/.test(basename(p))) { notUnderstood.push({ file: p, line: 0, reason: "pulumi_program_not_read" }); count("pulumi"); continue; }
+      const ctx = new Ctx(p, "pulumi", budget);
+      try {
+        const doc = readYaml(f.text, budget)[0];
+        if (pulumiRuntime(doc) !== "yaml") { notUnderstood.push({ file: p, line: 0, reason: "pulumi_program_not_read" }); count("pulumi"); continue; }
+        const dir: TfDir = { resources: [], hasModules: false, ctxs: [ctx] };
+        if (!collectPulumi(doc!, ctx, dir)) { notUnderstood.push({ file: p, line: 0, reason: "pulumi_yaml_no_resources" }); count("pulumi"); continue; }
+        pulumiDirs.push(dir); ctxs.push(ctx); count("pulumi"); filesRead++;
+      } catch (e) { fail(p, e, "yaml_unparsed"); }
+      continue;
+    }
     const ctx = new Ctx(p, kind, budget);
     try {
       if (p.endsWith(".json")) {
@@ -289,6 +308,11 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
   for (const dir of tfDirs.values()) {
     try { checkTfDir(dir, new Budget(200_000 + (dir.resources.length + (dir.linked?.length ?? 0)) * 200)); }
     catch (e) { fail(dir.ctxs[0]?.file ?? "?", e, "hcl_unparsed"); }
+  }
+  // one Pulumi YAML project = one folder of its own (never merged with Terraform in the same folder: a different stack)
+  for (const dir of pulumiDirs) {
+    try { checkTfDir(dir, new Budget(200_000 + dir.resources.length * 200)); }
+    catch (e) { fail(dir.ctxs[0]?.file ?? "?", e, "yaml_unparsed"); }
   }
 
   // NetworkPolicy: per namespace, across every manifest, only when the set is complete

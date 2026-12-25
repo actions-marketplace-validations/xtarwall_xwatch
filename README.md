@@ -249,10 +249,12 @@ its fix, free. Nothing about your infrastructure is sent anywhere: the summary s
 same with or without these files.
 
 **What is read:** Terraform (`.tf`), CloudFormation (YAML / JSON, SAM included), CDK output (`cdk.out/*.template.json`),
-ARM JSON, Bicep, Kubernetes manifests and Helm `values.yaml`. Folders named `test`, `tests`, `fixtures`, `testdata`,
+ARM JSON, Bicep, Kubernetes manifests, Helm `values.yaml` and Pulumi YAML (the `resources:` of a `Pulumi.yaml` whose
+runtime is `yaml`, checked by the same rules as Terraform; the finding names Pulumi's own type, for example
+`site (aws:s3:Bucket)`). Folders named `test`, `tests`, `fixtures`, `testdata`,
 `node_modules`, `vendor`, `.terraform` and `.github` are skipped.
 
-**What is found.** Each kind below has a planted fixture and a safe twin in the tests for every format it applies to (Terraform on AWS, Google Cloud and Azure; CloudFormation; CDK output; ARM; Bicep; Kubernetes; Helm values). Some resource types in the examples are checked by the same code but not yet planted in a fixture of their own: EFS, Redshift and ElastiCache encryption, `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule`, Cloud Functions, App Service settings, classic Front Door and CloudFormation API Gateway stages.
+**What is found.** Each kind below has a planted example and a safe twin in the tests for every format it applies to: fixture files for Terraform on AWS, Google Cloud and Azure, CloudFormation, CDK output, ARM, Bicep, Kubernetes and Helm values, and inline cases (`engine/test/iac-gaps.test.ts`) for the newer rows: Google Cloud IAM, CloudFront, local modules and every Pulumi YAML resource type that is read. Some resource types in the examples are checked by the same code but not yet planted in a fixture of their own: EFS, Redshift and ElastiCache encryption, `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule`, Cloud Functions, App Service settings, classic Front Door and CloudFormation API Gateway stages.
 
 | Finding | Examples of what triggers it |
 |---|---|
@@ -284,13 +286,15 @@ infrastructure); fixture, generated and build-output folders (`fixtures`, `__fix
 `dist`, `build`, `coverage`) are skipped and listed as not read, one line per folder. Every cap (files, listing,
 size, findings) is listed, never silent.
 
-**Listed as not understood, never guessed:** Helm `templates/` (not rendered), Pulumi programs (`Pulumi.yaml` is noted;
-the program code is read by the language packs, not as infrastructure), Terraform JSON (`.tf.json`), remote modules
+**Listed as not understood, never guessed:** Helm `templates/` (not rendered), Pulumi programs in a general-purpose
+language and stack settings files (`Pulumi.<stack>.yaml`) (noted; the program code is read by the language packs, not as
+infrastructure), Pulumi YAML resource types with no mapping yet (`azure-native` included; the classic `azure` provider is
+read) and `fn::` calls other than `fn::toJSON`, each listed at its line, Terraform JSON (`.tf.json`), remote modules
 (Terraform registry, git and URL sources, Bicep `br:` / `ts:` modules) and local modules past one level (local Terraform
 module folders and local Bicep module files are followed one level, in memory: their resources are checked in their own
 files and count for cross-file conclusions such as no-WAF; a module that calls further modules stops those conclusions), expressions and references (variables, functions, `!Ref`, ARM
 `[parameters()]`) which are never evaluated, and files too large, too deep or unparsable. A missing WAF or
-NetworkPolicy is only reported when nothing that could hold it was left unread. Not yet read: Pulumi YAML resources.
+NetworkPolicy is only reported when nothing that could hold it was left unread.
 
 ## What it doesn't cover yet
 

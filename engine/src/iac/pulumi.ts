@@ -1,0 +1,167 @@
+/**
+ * Pulumi YAML (XW26B): the `resources:` map of a `Pulumi.yaml` whose runtime is `yaml`, read into the same TfDir shape
+ * the Terraform checks use, so every check is the one already tested on Terraform.
+ *
+ *   - Type tokens go through an explicit table (short `aws:s3:Bucket` and long `aws:s3/bucket:Bucket` forms, any case)
+ *     to Terraform types checkTfDir already checks. A token with no row (azure-native included) is listed at its line,
+ *     never guessed, and stops the file's cross-resource conclusions (an unread resource may attach a WAF).
+ *   - Property keys: camelCase → snake_case, plus the plural keys Pulumi uses for repeated blocks (allows, securityRules,
+ *     inlinePolicies, envs, origins, orderedCacheBehaviors). Keys inside free-form maps (environment variables, app
+ *     settings, policy JSON, tags) are never rewritten.
+ *   - `fn::toJSON` is unwrapped (its value is free-form); any other `fn::` call is an unknown value; a string holding
+ *     `${...}` is an unknown reference. `${name.attr}` naming a resource of this file becomes `<tf type>.<name>.<attr>`,
+ *     so WAF associations, public access blocks and CloudFront S3 origins match the same way they do in Terraform.
+ *   - The finding label keeps Pulumi's own type token: `name (aws:s3:Bucket)`.
+ * Programs in other runtimes (nodejs, python, go, dotnet, java) are not read here: listed as before.
+ */
+import type { Ctx } from "./ctx.ts";
+import type { TfDir } from "./terraform.ts";
+import { DepthExceeded, MAX_DEPTH, get, str, type Value } from "./model.ts";
+
+/** normalized token (lowercase, `/sub` module segment dropped) → Terraform type. Only kinds with a positive test and a
+ *  quiet twin in engine/test/iac-gaps.test.ts are rows; a WAF / Cloud Armor policy itself is a row with no check of its
+ *  own, so it does not stop the conclusions for the resources it protects. */
+const TOKENS: Record<string, string> = {
+  // AWS
+  "aws:s3:bucket": "aws_s3_bucket", "aws:s3:bucketv2": "aws_s3_bucket",
+  "aws:s3:bucketacl": "aws_s3_bucket_acl", "aws:s3:bucketaclv2": "aws_s3_bucket_acl",
+  "aws:s3:bucketpublicaccessblock": "aws_s3_bucket_public_access_block",
+  "aws:s3:bucketpolicy": "aws_s3_bucket_policy",
+  "aws:rds:instance": "aws_db_instance", "aws:rds:cluster": "aws_rds_cluster",
+  "aws:ebs:volume": "aws_ebs_volume", "aws:efs:filesystem": "aws_efs_file_system", "aws:redshift:cluster": "aws_redshift_cluster",
+  "aws:elasticache:replicationgroup": "aws_elasticache_replication_group",
+  "aws:ec2:securitygroup": "aws_security_group", "aws:ec2:securitygrouprule": "aws_security_group_rule",
+  "aws:vpc:securitygroupingressrule": "aws_vpc_security_group_ingress_rule",
+  "aws:iam:policy": "aws_iam_policy", "aws:iam:rolepolicy": "aws_iam_role_policy", "aws:iam:role": "aws_iam_role",
+  "aws:lb:loadbalancer": "aws_lb", "aws:alb:loadbalancer": "aws_lb",
+  "aws:apigateway:stage": "aws_api_gateway_stage",
+  "aws:wafv2:webaclassociation": "aws_wafv2_web_acl_association", "aws:wafv2:webacl": "aws_wafv2_web_acl",
+  "aws:lambda:function": "aws_lambda_function", "aws:ecs:taskdefinition": "aws_ecs_task_definition",
+  "aws:cloudfront:distribution": "aws_cloudfront_distribution",
+  // Google Cloud
+  "gcp:storage:bucketiammember": "google_storage_bucket_iam_member", "gcp:storage:bucketiambinding": "google_storage_bucket_iam_binding",
+  "gcp:compute:firewall": "google_compute_firewall",
+  "gcp:sql:databaseinstance": "google_sql_database_instance",
+  "gcp:compute:backendservice": "google_compute_backend_service", "gcp:compute:securitypolicy": "google_compute_security_policy",
+  "gcp:cloudrunv2:service": "google_cloud_run_v2_service",
+  "gcp:cloudfunctions:function": "google_cloudfunctions_function",
+  "gcp:projects:iammember": "google_project_iam_member", "gcp:projects:iambinding": "google_project_iam_binding",
+  "gcp:organizations:iammember": "google_organization_iam_member",
+  "gcp:secretmanager:secretiammember": "google_secret_manager_secret_iam_member",
+  // Azure (the classic `azure` provider; azure-native is listed)
+  "azure:storage:account": "azurerm_storage_account", "azure:storage:container": "azurerm_storage_container",
+  "azure:network:networksecuritygroup": "azurerm_network_security_group", "azure:network:networksecurityrule": "azurerm_network_security_rule",
+  "azure:authorization:roledefinition": "azurerm_role_definition",
+  "azure:mssql:database": "azurerm_mssql_database",
+  "azure:appservice:linuxwebapp": "azurerm_linux_web_app", "azure:appservice:windowswebapp": "azurerm_windows_web_app",
+  "azure:appservice:linuxfunctionapp": "azurerm_linux_function_app", "azure:appservice:windowsfunctionapp": "azurerm_windows_function_app",
+};
+
+const PLURAL: Record<string, string> = {
+  allows: "allow", securityRules: "security_rule", inlinePolicies: "inline_policy", envs: "env", origins: "origin",
+  orderedCacheBehaviors: "ordered_cache_behavior",
+};
+/** maps whose keys are the user's own names or JSON (env vars, settings, policy documents, tags): copied verbatim. */
+const FREE_FORM = new Set(["variables", "appSettings", "environmentVariables", "policy", "assumeRolePolicy", "containerDefinitions", "tags", "tagsAll", "labels"]);
+
+/** `aws:s3/bucket:Bucket` / `aws:s3:Bucket` → `aws:s3:bucket`; null when the token has no package:module:Type shape. */
+export function normalizeToken(token: string): string | null {
+  if (token.length > 200) return null;
+  const parts = token.split(":");
+  if (parts.length !== 3 || parts.some((p) => p === "")) return null;
+  const mod = parts[1]!.split("/")[0]!;
+  return `${parts[0]}:${mod}:${parts[2]}`.toLowerCase();
+}
+
+/** camelCase → snake_case (a loop, no RegExp): `cidrIpv4` → `cidr_ipv4`, `webAclId` → `web_acl_id`, `ipv6CidrBlocks` →
+ *  `ipv6_cidr_blocks`, `HTTPPort` → `http_port`. Long keys are left as they are. */
+export function snake(k: string): string {
+  if (k.length > 128) return k;
+  let out = "";
+  for (let i = 0; i < k.length; i++) {
+    const c = k[i]!;
+    const up = c >= "A" && c <= "Z";
+    if (up && i > 0) {
+      const p = k[i - 1]!, n = k[i + 1];
+      const pLow = (p >= "a" && p <= "z") || (p >= "0" && p <= "9");
+      const pUp = p >= "A" && p <= "Z";
+      if (pLow || (pUp && n !== undefined && n >= "a" && n <= "z")) out += "_";
+    }
+    out += up ? c.toLowerCase() : c;
+  }
+  return out;
+}
+
+export const pulumiRuntime = (doc: Value | undefined): string | undefined => {
+  const r = get(doc, "runtime");
+  return (str(r) ?? str(get(r, "name")))?.trim().toLowerCase();
+};
+
+const SIMPLE_REF = /^\$\{([A-Za-z0-9_.-]{1,200})\}$/;
+const NAME = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** a string holding `${...}` → an unknown reference; `${name.attr}` on a resource of this file → its Terraform form. */
+function reference(text: string, refs: Map<string, string>, line: number): Value {
+  const m = SIMPLE_REF.exec(text);
+  if (m) {
+    const parts = m[1]!.split(".");
+    const type = refs.get(parts[0]!);
+    if (type && parts.length >= 2 && parts.every((p) => p !== "")) return { k: "unknown", ref: `${type}.${parts[0]}${parts.slice(1).map((p) => "." + snake(p)).join("")}`, line };
+  }
+  return { k: "unknown", ref: text.slice(0, 200), line };
+}
+
+function convert(v: Value, free: boolean, refs: Map<string, string>, ctx: Ctx, depth: number): Value {
+  ctx.budget.spend();
+  if (depth > MAX_DEPTH) throw new DepthExceeded("depth");
+  if (v.k === "str") return v.v.includes("${") ? reference(v.v, refs, v.line) : v;
+  if (v.k === "list") return { k: "list", items: v.items.map((x) => convert(x, free, refs, ctx, depth + 1)), line: v.line };
+  if (v.k !== "obj") return v;
+  if (v.entries.size === 1) {
+    const [k, x] = [...v.entries][0]!;
+    if (/^fn::/i.test(k)) {
+      if (k.toLowerCase() === "fn::tojson") return convert(x, true, refs, ctx, depth + 1);
+      return { k: "unknown", ref: k.slice(0, 32), line: v.line }; // fn::invoke, fn::join, fn::secret ...: not evaluated
+    }
+  }
+  const m = new Map<string, Value>();
+  for (const [k, x] of v.entries) {
+    if (free) { m.set(k, convert(x, true, refs, ctx, depth + 1)); continue; }
+    m.set(PLURAL[k] ?? snake(k), convert(x, FREE_FORM.has(k), refs, ctx, depth + 1));
+  }
+  return { k: "obj", entries: m, line: v.line };
+}
+
+/** Read a Pulumi YAML project's `resources:` map into `dir` (false when there is no such map). Every resource that is
+ *  not read is a coverage note at its line, and sets `dir.hasModules` (no cross-resource conclusions for the file). */
+export function collectPulumi(doc: Value, ctx: Ctx, dir: TfDir): boolean {
+  const res = get(doc, "resources");
+  if (!res || res.k !== "obj") return false;
+  const refs = new Map<string, string>();
+  const todo: { name: string; token: string; type: string; r: Value }[] = [];
+  const miss = (line: number, reason: string) => { ctx.note(line, reason); dir.hasModules = true; };
+  for (const [name, r] of res.entries) {
+    ctx.budget.spend();
+    const token = str(get(r, "type"))?.trim();
+    if (r.k !== "obj" || token === undefined) { miss(r.line, "pulumi_type_not_read"); continue; }
+    if (/^pulumi:providers:/i.test(token)) continue; // provider settings, not resources (Terraform provider blocks are not read either)
+    if (/^azure-native:/i.test(token)) { miss(r.line, "pulumi_azure_native_not_read"); continue; }
+    const norm = normalizeToken(token);
+    const type = norm === null ? undefined : TOKENS[norm];
+    if (type === undefined) { miss(r.line, "pulumi_type_not_read"); continue; }
+    if (NAME.test(name)) refs.set(name, type);
+    todo.push({ name, token, type, r });
+  }
+  for (const { name, token, type, r } of todo) {
+    const props = get(r, "properties");
+    if (!props) {
+      if (get(r, "get")) continue; // a lookup of an existing resource: nothing is declared here
+      dir.resources.push({ kind: "resource", type, name, body: { k: "obj", entries: new Map(), line: r.line }, line: r.line, ctx, label: `${name} (${token})` });
+      continue;
+    }
+    const body = convert(props, false, refs, ctx, 0);
+    if (body.k !== "obj") { miss(r.line, "pulumi_properties_unresolved"); continue; }
+    dir.resources.push({ kind: "resource", type, name, body, line: r.line, ctx, label: `${name} (${token})` });
+  }
+  return true;
+}

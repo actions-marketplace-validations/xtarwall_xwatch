@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Infrastructure: Pulumi YAML is read. The `resources:` of a `Pulumi.yaml` whose runtime is `yaml` go through an
+  explicit type table (short `aws:s3:Bucket` and long `aws:s3/bucket:Bucket` forms) to the same checks as Terraform, for
+  AWS, Google Cloud and the classic Azure provider; findings keep Pulumi's type in their label. `${name.attr}` naming a
+  resource of the same file is matched like a Terraform reference (WAF associations, public access blocks, CloudFront
+  S3 origins); any other `${...}` and `fn::` call except `fn::toJSON` is never evaluated. A type with no mapping
+  (`azure-native` included) is listed at its line and stops the file's no-WAF conclusions; programs in other runtimes,
+  stack settings files and a project with no `resources:` map are listed, never read as clean.
 - Infrastructure: Google Cloud IAM is read (new finding `XW-IAC-PUBLIC-IAM`): any role granted to `allUsers` /
   `allAuthenticatedUsers` on a project, folder, organization, secret, dataset, topic, key or service account, and
   `roles/owner` / `roles/editor` granted to a whole domain; a public Cloud Run / Cloud Functions invoker stays quiet.
