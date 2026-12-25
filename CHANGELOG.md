@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+- Infrastructure (last fix round, fail closed): a Pulumi password URL with an interpolated user and a literal password
+  (`${user}:literalpw@host`) is a plain secret, while one whose password is only an interpolation stays quiet. The
+  strings inside a parsed policy or container-definitions JSON get the same mixed-value secret check (a password URL
+  around a resolved host in an ECS environment is found; a part-literal value under a secret name is listed). No-WAF and
+  NetworkPolicy not-concluded entries each have their own share, so unread types never push them out. ARM and Bicep
+  checks treat an explicit `null` as unset: `firewallPolicy`, `webApplicationFirewallConfiguration` or
+  `webApplicationFirewallPolicyLink: null` is no WAF, and `publicIPAddress: null` is not a public front end.
+- Infrastructure (second fix round, fail closed): a Pulumi `get:` counts as a lookup only when it holds a non-empty
+  `id`; any other `get:` is checked as declared and listed. `fn::secret` around a policy or container-definitions JSON
+  string with `${...}` is unwrapped and parsed (a public policy or a literal key inside is found), and a string mixing
+  literal text with `${...}` is checked for a secret shape (a password URL around a resolved `${db.endpoint}` is a plain
+  secret; a part-literal value under a secret name is listed). Not-understood entries past the per-file cap are counted
+  in one `coverage_cap` entry, and unevaluated Pulumi values have their own share so they never push out a no-WAF or
+  unread-type entry. A Bicep `existing = if (...) { ... }` body is read like any resource; an `existing` loop is listed
+  and stops Front Door no-WAF. An explicit `null` (Terraform `= null`, CloudFormation `null`) counts as unset in every
+  check: `origin_access_control_id = null`, `kms_key_id = null`, `storage_encrypted = null`, `security_policy = null`
+  and a policy `Condition: null` no longer hide a finding.
+- Infrastructure (fix round on the Pulumi YAML and module reading, fail closed): a Pulumi policy written as a JSON
+  string with `${...}` is parsed with a placeholder for each interpolation, so a public bucket policy or a wildcard IAM
+  policy is found; `fn::secret` around a literal is unwrapped and checked (a literal key is plain text in the repo);
+  every other `fn::` call, a YAML alias and a `${...}` naming config, a variable or anything not in the file is listed
+  at its line instead of being dropped silently. A Pulumi YAML project with `resources: {}`, a `main:` folder or a
+  `Main.yaml` beside it is listed and never concluded no-WAF. A Pulumi resource with `get:` is a lookup (not checked).
+  Bicep child resources nested in an `existing` resource's body are read (a Front Door security policy there stops the
+  caller's no-WAF; a public blob container there is found). A folder with a `.tf.json` file (now listed by the real
+  scan, not dropped at the content sniff) counts as partial: no no-WAF conclusion there, and a module call into it is not
+  followed. A WAF association on `data.aws_lb...` (or fed from an input, local or module output) leaves no-WAF
+  unconcluded. CloudFront `web_acl_id = null` / `WebACLId: null` is reported as no WAF.
+- Infrastructure: Pulumi YAML is read. The `resources:` of a `Pulumi.yaml` whose runtime is `yaml` go through an
+  explicit type table (short `aws:s3:Bucket` and long `aws:s3/bucket:Bucket` forms) to the same checks as Terraform, for
+  AWS, Google Cloud and the classic Azure provider; findings keep Pulumi's type in their label. `${name.attr}` naming a
+  resource of the same file is matched like a Terraform reference (WAF associations, public access blocks, CloudFront
+  S3 origins); any other `${...}` and `fn::` call except `fn::toJSON` is never evaluated. A type with no mapping
+  (`azure-native` included) is listed at its line and stops the file's no-WAF conclusions; programs in other runtimes,
+  stack settings files and a project with no `resources:` map are listed, never read as clean.
+- Infrastructure: Google Cloud IAM is read (new finding `XW-IAC-PUBLIC-IAM`): any role granted to `allUsers` /
+  `allAuthenticatedUsers` on a project, folder, organization, secret, dataset, topic, key or service account, and
+  `roles/owner` / `roles/editor` granted to a whole domain; a public Cloud Run / Cloud Functions invoker stays quiet.
+- Infrastructure: CloudFront is read in Terraform and CloudFormation: plain HTTP allowed or a TLS minimum older than 1.2
+  (new finding `XW-IAC-PLAIN-TRANSPORT`), no WAF (`web_acl_id` / `WebACLId`), and an S3 origin with no origin access
+  control or identity, or an S3 website endpoint (public storage).
+- Infrastructure: local Terraform module folders and local Bicep module files are followed one level (in memory, no new
+  file reads): they count for cross-file conclusions such as no-WAF. Remote modules (registry, git, URL, Bicep `br:` /
+  `ts:`), missing or unread local ones, expression sources, nested modules and the follow cap are each listed with their
+  own reason, never silent. Before, every module call stopped the no-WAF conclusion with one generic line.
 - Mapper: compound writes and the multi-statement SQL reading now share one rule for when a statement goes on past a
   line break. A ternary split over lines (`x ?\n a :\n b`, `x\n ? a\n : b`), `??`, and more trailing operators
   (`-`, `*`, `%`, `^`, `=`, `<`, `=>`) or a leading `&&` / `->` now keep reading; before, input on a later line was

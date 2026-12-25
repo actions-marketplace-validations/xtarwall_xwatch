@@ -2,7 +2,8 @@
  * XW-IAC: read infrastructure as code on this machine and report what looks exposed, "detected, not proven".
  *
  *   Terraform (.tf) · CloudFormation (YAML / JSON) and SAM · CDK output (cdk.out/*.template.json) · ARM JSON · Bicep ·
- *   Kubernetes manifests · Helm values.yaml (templates/ are not rendered: listed) · Pulumi.yaml (program code: noted).
+ *   Kubernetes manifests · Helm values.yaml (templates/ are not rendered: listed) · Pulumi YAML resources (Pulumi.yaml with runtime yaml, through
+ *   pulumi.ts; programs in other runtimes and stack settings files: noted).
  *
  * Local only: this module is never imported by the payload builder or the mapper, so nothing about infrastructure
  * enters the coded summary sent to the brain (schema v1 untouched; engine/test/iac.test.ts proves the payload is byte
@@ -12,14 +13,15 @@
  */
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, posix } from "node:path";
 import { git, within, MAX_PATH_LEN, type ResolvedRepo } from "../mcp/repo.ts";
 import { Ctx } from "./ctx.ts";
 import { checkCfn, looksLikeCfn } from "./cfn.ts";
 import { armNormalize, armResources, checkArm, looksLikeArm } from "./arm.ts";
-import { parseBicep } from "./bicep.ts";
+import { parseBicep, type BicepModuleCall } from "./bicep.ts";
 import { parseHcl } from "./hcl.ts";
 import { checkTfDir, collectTf, type TfDir } from "./terraform.ts";
+import { collectPulumi, pulumiRuntime } from "./pulumi.ts";
 import { checkHelmValues, checkK8sDoc, looksLikeK8s, newNamespaces } from "./k8s.ts";
 import { loadYamlLib, readYaml, YamlUnreadable } from "./yaml.ts";
 export { loadYamlLib } from "./yaml.ts";
@@ -54,8 +56,17 @@ export const IAC_REASONS: Record<string, string> = {
   yaml_reader_unavailable: "the YAML reader is not installed here (run XWatch from npm or after npm ci to read YAML)",
   helm_template_not_rendered: "Helm templates are not rendered (values.yaml is read)",
   pulumi_program_not_read: "Pulumi resources are built by program code; that code is read by the language packs, not as infrastructure",
-  terraform_json_not_read: "Terraform JSON syntax (.tf.json) is not read yet",
+  pulumi_yaml_no_resources: "a Pulumi YAML project whose program is not (all) in Pulumi.yaml's resources map (no map, an empty map, a main: folder or a Main.yaml / Main.json): that part is not read, so cross-resource conclusions (no WAF) are not drawn",
+  pulumi_type_not_read: "a Pulumi resource type the reader has no mapping for: not checked, so cross-resource conclusions (no WAF) are not drawn for this file",
+  pulumi_azure_native_not_read: "an azure-native Pulumi resource: not read yet (the classic azure provider is), so cross-resource conclusions are not drawn for this file",
+  pulumi_properties_unresolved: "a Pulumi value that is not evaluated (a fn:: call, a ${...} naming config, a variable or something not in this file, a YAML alias, or a JSON string that does not parse): that value is not checked",
+  terraform_json_not_read: "Terraform JSON syntax (.tf.json) is not read yet, so its folder is partial (no cross-file conclusions such as no WAF, and a module call into it is not followed)",
   module_not_followed: "a module call: the module's resources are not followed",
+  module_remote_not_read: "a remote module (Terraform registry, git, URL, or a Bicep registry / template spec): its resources are not read, so cross-file conclusions (no WAF) are not drawn",
+  module_local_not_read: "a local module that was not read here (outside the scanned folder, skipped, capped, unparsable or missing): its resources are not followed",
+  module_source_unresolved: "a module whose source is an expression: not followed",
+  module_nested_not_followed: "the module calls further modules; modules are followed one level only, so cross-file conclusions (no WAF) are not drawn",
+  module_follow_cap: "more module calls (or module resources) than the reader follows for one folder or file; the rest are not followed",
   waf_not_concluded: "a firewall may be attached from somewhere not read here (module, other stack or unresolved reference), so no-WAF is not concluded",
   networkpolicy_not_concluded: "not every manifest could be read (or Helm templates hold some), so a missing NetworkPolicy is not concluded",
   iac_skipped_path: "a fixture, generated or build-output folder (fixtures, testdata, __tests__, dist, build, coverage): not read as infrastructure",
@@ -66,6 +77,9 @@ export const IAC_REASONS: Record<string, string> = {
   acl_blocked_by_public_access_block: "a public ACL that the bucket's public access block blocks and ignores (not flagged)",
   dynamic_block_not_read: "a dynamic block: its generated blocks are not read",
   bicep_stray_bracket: "a stray closing bracket was stepped over; the rest of the file was read",
+  bicep_existing_not_read: "an existing resource declared in a [for ...] loop or another form the reader does not walk: child resources in its body are not read, so no-WAF is not concluded for Front Door here or in a caller",
+  pulumi_get_not_lookup: "a Pulumi get: that is not an object with an id: the resource is checked as declared here, but it may be a lookup of a resource declared elsewhere",
+  coverage_cap: "more not-understood entries of one kind than its per-file share (the number is the count left out); no-WAF and NetworkPolicy entries each have their own share, so other kinds never push them out",
   findings_cap: "more findings than the per-file or total cap; the rest are not listed",
 };
 
@@ -118,6 +132,8 @@ const MAX_SNIFF_TOTAL = 64 * 1024 * 1024;
 export function headLooksIac(path: string, head: string): boolean {
   const base = basename(path);
   if (/^(Chart|kustomization)\.ya?ml$/.test(base) || /^Pulumi(\.[^/]+)?\.ya?ml$/.test(base) || /^values[^/]*\.ya?ml$/.test(base)) return true;
+  // .tf.json is listed (and makes its folder partial); a Main.yaml / Main.json next to a Pulumi.yaml holds its program
+  if (path.endsWith(".tf.json") || /^Main\.(ya?ml|json)$/.test(base)) return true;
   if (/(^|\/)cdk\.out\/[^/]+\.template\.json$/.test(path)) return true;
   if (head.includes("AWSTemplateFormatVersion") || head.includes("AWS::") || head.includes("deploymentTemplate.json")) return true;
   return /^apiVersion:/m.test(head) && /^kind:/m.test(head);
@@ -210,7 +226,7 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
   };
   const ctxs: Ctx[] = [];
   const tfDirs = new Map<string, TfDir>();
-  for (const sk of skipped) if (sk.reason === "tf_dir_partial" || sk.file.endsWith(".tf")) {
+  for (const sk of skipped) if (sk.reason === "tf_dir_partial" || sk.file.endsWith(".tf") || sk.file.endsWith(".tf.json")) {
     const d = sk.reason === "tf_dir_partial" ? sk.file : dirname(sk.file);
     tfDirs.set(d, tfDirs.get(d) ?? { resources: [], hasModules: true, ctxs: [] }); // never conclude no-WAF on a partial folder
   }
@@ -222,10 +238,22 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
   const kustomize = files.find((f) => /(^|\/)kustomization\.ya?ml$/.test(f.path));
   if (kustomize) { k8sComplete = false; notUnderstood.push({ file: kustomize.path, line: 0, reason: "kustomize_overlays_not_applied" }); }
   let filesRead = 0;
+  const bicepFiles = new Map<string, BicepFile>();
+  const pulumiDirs: TfDir[] = [];
+  // folders with a Main.yaml / Main.json: a Pulumi YAML project there keeps (part of) its program in that file
+  const mainDirs = new Set(files.filter((f) => /^Main\.(ya?ml|json)$/.test(basename(f.path))).map((f) => dirname(f.path)));
 
   for (const f of files) {
     const p = f.path;
-    if (p.endsWith(".tf.json")) { notUnderstood.push({ file: p, line: 0, reason: "terraform_json_not_read" }); continue; }
+    if (p.endsWith(".tf.json")) {
+      notUnderstood.push({ file: p, line: 0, reason: "terraform_json_not_read" });
+      // an unread file of the folder: never conclude no-WAF there, and a caller never follows it as complete (M3)
+      const d = dirname(p);
+      const dir = tfDirs.get(d) ?? { resources: [], hasModules: true, ctxs: [] };
+      dir.hasModules = true;
+      tfDirs.set(d, dir);
+      continue;
+    }
     const budget = budgetFor(f.text.length);
     if (p.endsWith(".tf")) {
       const d = dirname(p);
@@ -234,8 +262,7 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
       const ctx = new Ctx(p, "terraform", budget);
       try {
         const root = parseHcl(f.text, budget);
-        if (root.k === "obj" && root.entries.has("module")) for (const m of (root.entries.get("module") as { items?: { line: number }[] }).items ?? []) ctx.note(m.line, "module_not_followed");
-        collectTf(root, ctx, dir);
+        collectTf(root, ctx, dir); // module calls are resolved after every file is read (resolveTfModules)
         dir.ctxs.push(ctx); ctxs.push(ctx); count("terraform"); filesRead++;
       } catch (e) { dir.hasModules = true; fail(p, e, "hcl_unparsed"); }
       continue;
@@ -243,20 +270,35 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
     if (p.endsWith(".bicep")) {
       const ctx = new Ctx(p, "bicep", budget);
       try {
-        const { resources, modules, strays } = parseBicep(f.text, budget);
+        const { resources, modules, moduleCalls, strays, existingUnread } = parseBicep(f.text, budget);
         if (strays > 0) ctx.note(0, "bicep_stray_bracket");
+        for (const l of existingUnread) ctx.note(l, "bicep_existing_not_read");
         checkArm(resources, ctx);
-        if (modules > 0) {
-          ctx.findings = ctx.findings.filter((x) => { if (x.rule === "XW-IAC-PUBLIC-ENTRY-NO-WAF" && x.detail?.startsWith("Front Door with no security")) { ctx.note(x.line, "waf_not_concluded"); return false; } return true; });
-          ctx.note(0, "module_not_followed");
-        }
+        const types = new Set(resources.map((r) => r.type));
+        // an unread existing body may declare a Front Door security policy: no no-WAF here, nor in a caller
+        if (existingUnread.length > 0) { types.add(FD_POLICY); demoteFrontDoor(ctx); }
+        bicepFiles.set(p, { ctx, types, modules, calls: moduleCalls });
         ctxs.push(ctx); count("bicep"); filesRead++;
       } catch (e) { fail(p, e, "bicep_unparsed"); }
       continue;
     }
     const kind = sniff(p, f.text, chartDirs);
     if (kind === null || kind === "helm-template") continue;
-    if (kind === "pulumi") { notUnderstood.push({ file: p, line: 0, reason: "pulumi_program_not_read" }); count("pulumi"); continue; }
+    if (kind === "pulumi") {
+      // stack settings (Pulumi.<stack>.yaml) and programs in other runtimes are noted; a YAML program's resources are read
+      if (!/^Pulumi\.ya?ml$/.test(basename(p))) { notUnderstood.push({ file: p, line: 0, reason: "pulumi_program_not_read" }); count("pulumi"); continue; }
+      const ctx = new Ctx(p, "pulumi", budget);
+      try {
+        const doc = readYaml(f.text, budget)[0];
+        if (pulumiRuntime(doc) !== "yaml") { notUnderstood.push({ file: p, line: 0, reason: "pulumi_program_not_read" }); count("pulumi"); continue; }
+        const dir: TfDir = { resources: [], hasModules: false, ctxs: [ctx] };
+        const hasMain = mainDirs.has(dirname(p));
+        if (hasMain) { notUnderstood.push({ file: p, line: 0, reason: "pulumi_yaml_no_resources" }); dir.hasModules = true; }
+        if (!collectPulumi(doc!, ctx, dir)) { if (!hasMain) notUnderstood.push({ file: p, line: 0, reason: "pulumi_yaml_no_resources" }); count("pulumi"); continue; }
+        pulumiDirs.push(dir); ctxs.push(ctx); count("pulumi"); filesRead++;
+      } catch (e) { fail(p, e, "yaml_unparsed"); }
+      continue;
+    }
     const ctx = new Ctx(p, kind, budget);
     try {
       if (p.endsWith(".json")) {
@@ -282,9 +324,16 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
     }
   }
 
+  resolveTfModules(tfDirs);
+  resolveBicepModules(bicepFiles);
   for (const dir of tfDirs.values()) {
-    try { checkTfDir(dir, new Budget(200_000 + dir.resources.length * 200)); }
+    try { checkTfDir(dir, new Budget(200_000 + (dir.resources.length + (dir.linked?.length ?? 0)) * 200)); }
     catch (e) { fail(dir.ctxs[0]?.file ?? "?", e, "hcl_unparsed"); }
+  }
+  // one Pulumi YAML project = one folder of its own (never merged with Terraform in the same folder: a different stack)
+  for (const dir of pulumiDirs) {
+    try { checkTfDir(dir, new Budget(200_000 + dir.resources.length * 200)); }
+    catch (e) { fail(dir.ctxs[0]?.file ?? "?", e, "yaml_unparsed"); }
   }
 
   // NetworkPolicy: per namespace, across every manifest, only when the set is complete
@@ -304,6 +353,7 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
     for (const x of c.findings) { if (findings.length < MAX_IAC_FINDINGS) findings.push(x); else dropped++; }
     if (c.dropped > 0) notUnderstood.push({ file: c.file, line: c.dropped, reason: "findings_cap" });
     notUnderstood.push(...c.coverage);
+    if (c.notesDropped > 0) notUnderstood.push({ file: c.file, line: c.notesDropped, reason: "coverage_cap" });
   }
   if (dropped > 0) notUnderstood.push({ file: `${dropped} finding(s) past the total cap`, line: 0, reason: "findings_cap" });
   findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule));
@@ -311,6 +361,80 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
 }
 
 class JsonUnreadable extends Error {}
+
+// ---- modules: local sources followed one level (in memory: every local module folder / .bicep file is already read
+// on its own, so no extra file is opened and containment is unchanged); everything else is listed, never silent ----
+const MAX_MODULES_FOLLOWED = 32;
+const MAX_LINKED_RESOURCES = 20_000;
+
+/** a module source relative to the caller's folder → a repo-relative path, or null when it leaves the scan root. */
+export function localModuleTarget(fromDir: string, src: string): string | null {
+  if (src.length > MAX_PATH_LEN || src.includes("\0")) return null;
+  const t = posix.normalize(posix.join(fromDir, src)).replace(/\/+$/, "");
+  if (t === ".." || t.startsWith("../") || posix.isAbsolute(t)) return null;
+  return t === "" ? "." : t;
+}
+
+const TF_WAF_TYPES = new Set(["aws_wafv2_web_acl_association", "aws_wafregional_web_acl_association", "azurerm_cdn_frontdoor_security_policy"]);
+
+function resolveTfModules(tfDirs: Map<string, TfDir>): void {
+  // decided on what each folder was as read (partial / unparsed), before any caller marks itself unresolved below
+  const partial = new Map([...tfDirs].map(([d, x]) => [d, x.hasModules] as const));
+  for (const [d, dir] of tfDirs) {
+    const calls = dir.calls ?? [];
+    if (calls.length === 0) continue;
+    const callerMayAttach = !!partial.get(d) || dir.resources.some((r) => TF_WAF_TYPES.has(r.type));
+    let followed = 0, linkedN = 0;
+    for (const c of calls) {
+      const miss = (reason: string) => { c.ctx.note(c.line, reason); dir.hasModules = true; };
+      if (c.source === undefined) { miss("module_source_unresolved"); continue; }
+      if (!/^\.\.?\//.test(c.source)) { miss("module_remote_not_read"); continue; } // registry, git::, github.com/, https://, s3::
+      const t = localModuleTarget(d, c.source);
+      const child = t === null ? undefined : tfDirs.get(t);
+      if (!child || child === dir || child.ctxs.length === 0 || partial.get(t!)) { miss("module_local_not_read"); continue; }
+      if (followed >= MAX_MODULES_FOLLOWED || linkedN + child.resources.length > MAX_LINKED_RESOURCES) { miss("module_follow_cap"); continue; }
+      followed++;
+      if ((child.calls?.length ?? 0) > 0) { c.ctx.note(c.line, "module_nested_not_followed"); dir.hasModules = true; }
+      const linked = (dir.linked ??= []);
+      for (const r of child.resources) linked.push(r);
+      linkedN += child.resources.length;
+      if (callerMayAttach) child.wafElsewhere = true; // the caller may attach a WAF to the module's outputs
+    }
+  }
+}
+
+interface BicepFile { ctx: Ctx; types: Set<string>; modules: number; calls: BicepModuleCall[] }
+const FD_POLICY = "microsoft.cdn/profiles/securitypolicies";
+
+/** a Front Door no-WAF finding becomes "not concluded" (a security policy may be declared where it was not read). */
+function demoteFrontDoor(ctx: Ctx): void {
+  ctx.findings = ctx.findings.filter((x) => { if (x.rule === "XW-IAC-PUBLIC-ENTRY-NO-WAF" && x.detail?.startsWith("Front Door with no security")) { ctx.note(x.line, "waf_not_concluded"); return false; } return true; });
+}
+
+function resolveBicepModules(files: Map<string, BicepFile>): void {
+  const demote = demoteFrontDoor;
+  const children: BicepFile[] = [];
+  for (const [p, bf] of files) {
+    if (bf.modules === 0) continue;
+    let unresolved = false, followed = 0;
+    if (bf.modules > bf.calls.length) { bf.ctx.note(0, "module_follow_cap"); unresolved = true; }
+    for (const c of bf.calls) {
+      const miss = (reason: string) => { bf.ctx.note(c.line, reason); unresolved = true; };
+      if (c.path === null) { miss("module_source_unresolved"); continue; }
+      if (/^(br|ts)[:/]/.test(c.path)) { miss("module_remote_not_read"); continue; } // Bicep registry / template spec
+      const t = localModuleTarget(dirname(p), c.path);
+      const child = t === null ? undefined : files.get(t);
+      if (!child || child === bf) { miss("module_local_not_read"); continue; }
+      if (followed++ >= MAX_MODULES_FOLLOWED) { miss("module_follow_cap"); continue; }
+      if (child.modules > 0) { bf.ctx.note(c.line, "module_nested_not_followed"); unresolved = true; }
+      // a security policy in the module may target our profile (and ours may target the module's)
+      if (child.types.has(FD_POLICY)) unresolved = true;
+      if (bf.types.has(FD_POLICY)) children.push(child);
+    }
+    if (unresolved) demote(bf.ctx);
+  }
+  for (const c of children) demote(c.ctx);
+}
 
 /** One line per finding, OUR words plus repo names (the caller escapes repo text for its medium). */
 export function findingText(f: IacFinding): string {
