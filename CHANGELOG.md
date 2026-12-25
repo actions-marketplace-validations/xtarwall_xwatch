@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- C# mapper (XW35): `@"""…"` and `$@"""…"` are verbatim strings, never raw (C# has no verbatim raw string): before,
+  the lexer looked for a closing run of three or more quotes, missed the real end and silently swallowed the code
+  after it (a sink, a route). Many unsure interpolated literals on one line (`$"{:"` repeated) now share one scan to
+  the line's end (was quadratic). Generic calls after `this.` (`this.Gen<string>(h)`), `this.` calls with white space
+  or a line break before `(` or around the `.`, and tuple type arguments (`Gen<(string, int)>(h)`) are followed. A
+  generic method with a generic return type (`Task<string> RunAsync<T>(`) is indexed (before, `Task` was taken for
+  the method and `RunAsync` hidden). A same-file helper name followed by `(` or `<` that no call pattern lines up
+  (white space, line breaks or generic arguments past the patterns' bounds, `RunPing⏎(h)`) lists the route when its
+  statement carries input, never silent. Final review round (XW35B): generic arguments are lined up by a bounded,
+  balanced scan (parentheses only as tuple types) and the call's `(` must follow the first balanced `>`, so
+  `Foo(Gen<string>(h), Gen<int>(3))`, `Svc.Gen<string>(h).Cast<int>()` and `n < Gen<string>(h)` follow the tainted
+  call (before, a greedy match read `(3)` or `()` as the call and hid it); nested calls after an unknown generic name
+  are still visited. The listing fallback reads the statement across balanced `(…)`, `[…]`, `{…}` (a lambda body no
+  longer cuts it short) and lists a statement longer than its cap. Methods whose return type ends in `?` or `[]`
+  (`List<string>? Find<T>(`, `Task<string>[] Run<T>(`) or sits on its own line are indexed. A call after a query
+  keyword (`select RunPing(h)`, `where`, `orderby`, `by`, `on`, `equals`, `group`) is followed, and a call misread as a
+  declaration (`ok? RunPing(h) : ""`, no body after it) is listed instead of counted as handled. A method definition
+  with any blank run, a comment or a line break between its name and `(` / `<`, or between its `>` and `(`, is indexed
+  and followed (XW35C: the 16-blank cap of the previous round left calls to it silent); a definition whose type
+  parameters cannot be lined up is indexed without a parameter list, so a tainted call to it is listed.
 - Mapper (one statement walker, 0.2.9 list items 1-8): the compound-write reader, the multi-statement SQL walk and the
   check on each use of an argv variable now share one statement walker and one line-continuation rule (each keeps its
   own bounds). A use of an argv variable is read to the end of its statement across continued lines

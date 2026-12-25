@@ -85,8 +85,12 @@ export function prepareCs(text: string): CsSource {
     const dollars = (pre.match(/\$/g) ?? []).length;
     let quotes = 0;
     while (q + quotes < n && text[q + quotes] === '"') quotes++;
-    if (quotes >= 3) return { ctx: { kind: "str", verbatim: false, raw: quotes, dollars }, len: q - p + quotes, bad: false };
-    return { ctx: { kind: "str", verbatim: pre.includes("@"), raw: 0, dollars }, len: q - p + 1, bad: dollars > 1 };
+    const verbatim = pre.includes("@");
+    // XW35 (0.2.9 item 23, HIGH): `@` makes a literal verbatim even before three or more quotes (`@"""a"`, `$@"""{x}"""`:
+    // C# has no verbatim raw string). Only a prefix WITHOUT `@` opens a raw string; a verbatim one opens with one quote
+    // and its `""` escapes find the real end (read as raw, the end was missed and the code after it swallowed silently)
+    if (quotes >= 3 && !verbatim) return { ctx: { kind: "str", verbatim: false, raw: quotes, dollars }, len: q - p + quotes, bad: false };
+    return { ctx: { kind: "str", verbatim, raw: 0, dollars }, len: q - p + 1, bad: dollars > 1 };
   };
   const prefixStart = (q: number) => {
     let p = q;
@@ -102,6 +106,15 @@ export function prepareCs(text: string): CsSource {
   // XW25 (review item 3): a preprocessor line ends at any C# line terminator, like a `//` comment (code after a bare CR
   // or U+2028 is code, never blanked as part of the directive)
   const lineEnd = (k: number) => { let e = k; while (e < n && !isCsNl(text[e])) e++; return e; };
+  /** XW35 (0.2.9 item 22): the end of the line holding k, cached across literals: many unsure literals on one line
+   *  (a `$"{:"` flood) share one scan to the line's end instead of one rescan each (quadratic). The cache holds
+   *  [eolFrom, eolAt]: no line terminator stands in [eolFrom, eolAt), so any k in that range ends at eolAt too. */
+  let eolFrom = -1, eolAt = -1;
+  const lineEndAt = (k: number) => {
+    if (k >= eolFrom && k <= eolAt) return eolAt;
+    eolFrom = k; eolAt = lineEnd(k);
+    return eolAt;
+  };
   const atLineStart = (k: number) => { let b = k - 1; while (b >= 0 && (text[b] === " " || text[b] === "\t")) b--; return b < 0 || isCsNl(text[b]); };
   const keyword = (k: number) => /^#\s{0,16}(\w{1,16})/.exec(text.slice(k, k + 40))?.[1] ?? "";
   /** a preprocessor line at k (outside strings and comments): blanked in code and masked; inactive #elif / #else
@@ -256,7 +269,7 @@ export function prepareCs(text: string): CsSource {
           // only an unescaped quote ends the string (rejected): unsure, and the rest of its line is listed too, since
           // the text after this false end is read with code and text swapped (fail closed)
           unsure = true; stack.pop(); j++; endStr(j - 1);
-          let e = j; while (e < n && !isCsNl(text[e])) e++;
+          const e = lineEndAt(j);
           if (e > listTo) listTo = e;
           continue;
         }
