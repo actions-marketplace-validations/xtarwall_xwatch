@@ -1168,6 +1168,8 @@ export interface HelperFile {
   nsNames?: ReadonlySet<string>;
   /** XW37B: a base class this file names that is library code (a built-in, an *Error / *Exception, a library import) */
   libBase?: (name: string, ns?: string) => boolean;
+  /** XW37C: the file was too large to prepare (code / masked are empty): its same-file helpers cannot be read */
+  blind?: boolean;
 }
 export type XLink = { file: HelperFile; name: string }[] | "unresolved" | "over_budget";
 /** cross-file hops followed from the handler's file (handler file -> helper file -> its helper file); a tainted call
@@ -2053,8 +2055,20 @@ const QCALL_CS = /(?<![\w$.>:])(?:this[ \t]*\.[ \t]*)?([A-Za-z_$][\w$]*)[ \t]*(?
 
 function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, masked: string, lang: SinkLang, file: HelperFile): SinkResult {
   const ix0 = indexOf(file, lang);
-  if (!ix0 && !file.link) return own.res;
-  if ((!ix0 || ix0.byName.size === 0) && !file.link) return own.res;
+  // XW37C: a file that cannot be indexed (over 4 x MAX_HANDLER_BYTES, or its texts do not line up) hides its same-file
+  // helpers: a bare call in the handler whose arguments carry input is then listed (over_budget), never silent
+  let blind = false;
+  if (!ix0 || file.blind) {
+    const t = own.ctx.table;
+    for (const m of masked.matchAll(/(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*\(/g)) {
+      if (NOT_NAME.has(m[1])) continue;
+      const o = m.index! + m[0].length - 1, e = t && t[o] > o ? t[o] : Math.min(masked.length, o + 4000);
+      if (own.ctx.carries({ code: code.slice(o, e), masked: masked.slice(o, e) })) { blind = true; break; }
+    }
+  }
+  const blindRes = (r: SinkResult): SinkResult => (blind && !r.skipped ? { ...r, skipped: "over_budget" } : r);
+  if (!ix0 && !file.link) return blindRes(own.res);
+  if ((!ix0 || ix0.byName.size === 0) && !file.link) return blindRes(own.res);
   const root: Scope = { file, ix: ix0 ?? EMPTY_IX, x: 0 };
   const R = RULES[lang];
   const out = new Map<SinkKind, SinkHit>(own.res.hits.map((h) => [h.kind, h]));
@@ -2420,6 +2434,6 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
   };
   visit(code, masked, own.ctx, 0, own.ctx.table, root);
   if (unread && !skipped) skipped = "calls_unread";
-  if (over && !skipped) skipped = "over_budget";
+  if ((over || blind) && !skipped) skipped = "over_budget";
   return { hits: [...out.values()], ...(skipped ? { skipped } : {}) };
 }

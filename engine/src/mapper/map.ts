@@ -258,7 +258,10 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     // a handler whose body was not read (in another file, over a pack's read cap, unresolved) is listed, never passed
     const code = x.r.bodyKnown ? x.r.code : x.r.sinkCode, masked = x.r.bodyKnown ? x.r.masked : x.r.sinkMasked;
     if (code === undefined || masked === undefined || (!x.r.bodyKnown && !code)) { local.skipped.push({ ...at, reason: "body_not_read" }); continue; }
-    const s = handlerSinks(code, masked, x.r.lang ?? "js", helperFile(x.r.sinkFile ?? x.r.file, x.r.lang ?? "js"));
+    // XW37C: a handler file too large to prepare for helper following is passed as a blind file: a bare call in the
+    // handler that carries input is listed (its same-file helpers cannot be read), never silent
+    const hp = x.r.sinkFile ?? x.r.file;
+    const s = handlerSinks(code, masked, x.r.lang ?? "js", helperFile(hp, x.r.lang ?? "js") ?? ((byPathText(hp)?.length ?? 0) > 4 * 256 * 1024 ? { code: "", masked: "", blind: true } : undefined));
     if (s.skipped) local.skipped.push({ ...at, reason: s.skipped });
     const kinds = new Map<SinkKind, { weak: boolean; guardAt?: number }>(s.hits.map((h) => [h.kind, { weak: h.weak === true, guardAt: h.guardAt }]));
     if (!x.r.lang && buildsSqlFromInput(code, masked)) kinds.set("sql_concat", { weak: false });

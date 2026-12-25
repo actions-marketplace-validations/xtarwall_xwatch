@@ -23,7 +23,7 @@
  */
 import { builtinModules } from "node:module";
 import { definesName, type HelperFile, type SinkLang, type XLink } from "./sinks.ts";
-import { PHP_BUILTIN_NAMES } from "./php-builtins.gen.ts";
+import { PHP_BUILTIN_CLASSES, PHP_BUILTIN_NAMES } from "./php-builtins.gen.ts";
 
 /** foreign files one scan may prepare for cross-file following, and their total size: past either, listed. */
 export const MAX_XFILES = 256, MAX_XBYTES = 16 * 1024 * 1024;
@@ -104,6 +104,18 @@ export function isBuiltin(lang: SinkLang, name: string): boolean {
   if (lang === "php") { const n = name.toLowerCase(); return PHP_BUILTIN_NAMES.has(n) || PHP_CONSTRUCTS.has(n) || PHP_OWNED_PREFIX.test(n); }
   if (BUILTIN[lang]?.has(name)) return true;
   return lang === "js" && name in globalThis;
+}
+
+/** XW37C (review items 6, 10): Python's built-in classes and exceptions (exact names: a base class is checked against
+ *  these, never against a name suffix such as *Error). */
+const PY_CLASSES = new Set("object dict list set frozenset tuple str bytes bytearray int float complex bool type property classmethod staticmethod memoryview range slice enumerate zip map filter reversed super BaseException BaseExceptionGroup Exception ExceptionGroup ArithmeticError AssertionError AttributeError BlockingIOError BrokenPipeError BufferError ChildProcessError ConnectionAbortedError ConnectionError ConnectionRefusedError ConnectionResetError EOFError EnvironmentError FileExistsError FileNotFoundError FloatingPointError GeneratorExit IOError ImportError IndentationError IndexError InterruptedError IsADirectoryError KeyError KeyboardInterrupt LookupError MemoryError ModuleNotFoundError NameError NotADirectoryError NotImplementedError OSError OverflowError PermissionError ProcessLookupError PythonFinalizationError RecursionError ReferenceError RuntimeError StopAsyncIteration StopIteration SyntaxError SystemError SystemExit TabError TimeoutError TypeError UnboundLocalError UnicodeDecodeError UnicodeEncodeError UnicodeError UnicodeTranslateError ValueError ZeroDivisionError Warning UserWarning DeprecationWarning PendingDeprecationWarning SyntaxWarning RuntimeWarning FutureWarning ImportWarning UnicodeWarning BytesWarning ResourceWarning EncodingWarning".split(" "));
+/** XW37C (review items 6, 10): a CLASS the language itself provides (a base that runs no project code). Never the function
+ *  list (a PHP base named `Count` or `Date` is not a built-in class) and never a name suffix (`*Error`, `*Exception`). */
+export function isBuiltinClass(lang: SinkLang, name: string): boolean {
+  if (lang === "php") return PHP_BUILTIN_CLASSES.has(name.toLowerCase());
+  if (lang === "python") return PY_CLASSES.has(name);
+  if (lang === "js") return /^[A-Z]/.test(name) && Object.hasOwn(globalThis, name) && typeof (globalThis as Record<string, unknown>)[name] === "function";
+  return false;
 }
 
 /** JSONC (tsconfig / jsconfig): line and block comments and trailing commas removed, string-aware (a `"@/*"` key or a
@@ -340,20 +352,53 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   };
   /** framework / BCL types a C# file names without declaring them (never taken for a project type the table missed) */
   const CS_FRAMEWORK = new Set("Console Math Convert String Int16 Int32 Int64 UInt32 UInt64 Byte Char Boolean Decimal Double Single Object Guid DateTime DateTimeOffset DateOnly TimeOnly TimeSpan Path File Directory FileInfo DirectoryInfo Process ProcessStartInfo Task ValueTask Enumerable Queryable Encoding Regex Environment JsonSerializer JsonConvert JsonDocument Uri HttpUtility WebUtility Activator Array Enum Buffer BitConverter Debug Trace Thread Interlocked Results TypedResults StatusCodes Request Response HttpContext User Url ModelState Assembly Type Nullable Random Stream StringBuilder Marshal Lazy Tuple ValueTuple KeyValuePair List Dictionary HashSet Queue Stack ImmutableArray Ensure Assert ArgumentNullException ArgumentException ArgumentOutOfRangeException ObjectDisposedException InvalidOperationException Base64Url SHA256 SHA1 MD5 HMACSHA256 RandomNumberGenerator Aes RSA CultureInfo StringComparer Comparer EqualityComparer Expression Parallel Monitor Volatile GC Unsafe MemoryMarshal Span ReadOnlySpan Memory HttpClient Logger LoggerFactory Options Configuration Services Ok BadRequest NotFound Content Json View Redirect ILogger IConfiguration IOptions IOptionsSnapshot IOptionsMonitor IHttpClientFactory IMemoryCache IDistributedCache IHostEnvironment IWebHostEnvironment IServiceProvider IServiceScopeFactory IHttpContextAccessor IMediator IMapper DbContext DbSet UserManager SignInManager RoleManager CancellationToken IFormFile IFormCollection ClaimsPrincipal Exception IEnumerable IList ICollection IDictionary IReadOnlyList IQueryable IActionResult ActionResult".split(" "));
-  /** PSR-4 namespace prefixes of the project's composer.json files (autoload, autoload-dev), read once */
-  let psr4Keys: string[] | null = null;
-  const psr4 = (): string[] => {
-    if (psr4Keys) return psr4Keys;
-    psr4Keys = [];
+  /** XW37C (review item 5): what is known about PHP namespaces, read once. `project`: namespaces the project declares
+   *  (its composer.json PSR-4 / PSR-0 keys and every `namespace X;` line of its own .php files, within the .php file cap
+   *  and the work budget). `lib`: positive evidence of library code (composer.lock package autoload keys, the vendors and
+   *  package names of composer.json require / require-dev). All lower-case (PHP names are case-insensitive), each
+   *  prefix ending in a backslash. */
+  let phpNsInfo: { project: string[]; lib: string[]; vendors: Set<string> } | null = null;
+  const pfx = (k: string) => { const t = k.replace(/^\\+/, "").toLowerCase(); return t && !t.endsWith("\\") ? `${t}\\` : t; };
+  const phpNs = () => {
+    if (phpNsInfo) return phpNsInfo;
+    const info = (phpNsInfo = { project: [] as string[], lib: [] as string[], vendors: new Set<string>() });
+    const keys = (sec: unknown, out: string[]) => { for (const kind of ["psr-4", "psr-0"]) { const o = (sec as Record<string, unknown> | null | undefined)?.[kind]; if (o && typeof o === "object") for (const k of Object.keys(o)) { const t = pfx(k); if (t) out.push(t); } } };
+    let n = 0;
     for (const p of paths) {
-      if (p !== "composer.json" && !p.endsWith("/composer.json")) continue;
       if (/(^|\/)vendor\//.test(p)) continue;
-      try {
-        const j = JSON.parse(textOf(p) ?? "{}");
-        for (const sec of [j?.autoload, j?.["autoload-dev"]]) for (const k of Object.keys(sec?.["psr-4"] ?? {})) if (k) psr4Keys.push(k.replace(/^\\/, ""));
-      } catch { /* unreadable composer.json: no project prefixes known */ }
+      if (p === "composer.json" || p.endsWith("/composer.json")) {
+        try {
+          const j = JSON.parse(textOf(p) ?? "");
+          keys(j?.autoload, info.project); keys(j?.["autoload-dev"], info.project);
+          for (const sec of [j?.require, j?.["require-dev"]]) for (const pkg of Object.keys(sec ?? {})) {
+            const [v, nm] = pkg.toLowerCase().split("/");
+            if (nm === undefined) continue; // php, ext-*
+            for (const w of [v, nm]) if (w) info.vendors.add(w.replace(/[-_.]/g, ""));
+          }
+        } catch { /* unparsable: no evidence */ }
+      } else if (p === "composer.lock" || p.endsWith("/composer.lock")) {
+        try {
+          const j = JSON.parse(textOf(p) ?? "");
+          for (const list of [j?.packages, j?.["packages-dev"]]) if (Array.isArray(list)) for (const pk of list) keys(pk?.autoload, info.lib);
+        } catch { /* unparsable: no evidence */ }
+      } else if (p.endsWith(".php") && ++n <= MAX_XFILES && work >= 0) {
+        const t = textOf(p);
+        if (t === undefined) continue;
+        work -= t.length;
+        for (const m of t.matchAll(/(?:^[ \t]*|[;{}][ \t\r\n]*)namespace[ \t]+\\?([A-Za-z_][\w\\]*)[ \t\r\n]*[;{]/gm)) info.project.push(pfx(m[1]));
+      }
     }
-    return psr4Keys;
+    return info;
+  };
+  /** known vendor namespaces (first segment, lower-case): positive evidence of library code with no composer files */
+  const PHP_VENDORS = new Set("illuminate symfony laravel doctrine guzzlehttp psr monolog carbon league composer phpunit mockery faker ramsey twig slim laminas zend cake yii livewire inertia spatie predis aws google stripe firebase nette pest sentry psy nunomaduro filament barryvdh intervention maatwebsite tymon lcobucci webmozart egulias brick nyholm".split(" "));
+  /** a `use`d class name is library code only on positive evidence; a namespace the project declares is project code */
+  const phpLib = (fq: string): boolean => {
+    const lower = fq.replace(/^\\+/, "").toLowerCase(), info = phpNs();
+    if (info.project.some((k) => lower.startsWith(k))) return false;
+    if (info.lib.some((k) => lower.startsWith(k))) return true;
+    const seg = lower.split("\\")[0];
+    return lower.includes("\\") && (PHP_VENDORS.has(seg) || info.vendors.has(seg.replace(/[-_.]/g, "")));
   };
 
   function parse(hf: HelperFile, path: string, lang: SinkLang): Links {
@@ -412,6 +457,8 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         let base: string | null = dirOf(path);
         for (let i = 1; i < dots && base !== null; i++) base = base === "" ? null : dirOf(base);
         const file = dots ? (base === null ? "unresolved" : mod ? (pyMod(base, mod) ?? "unresolved") : (pyMod(base, "__init__") ?? null)) : mod ? pyAbs(path, mod) : null;
+        // XW37C: `from flask.views import MethodView` (no project module): the names it binds are library code
+        if (file === null && !dots) { for (const part of m[3].replace(/[()]/g, "").split(",")) { const n = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part); if (n) L.libNames.add(n[2] ?? n[1]); } continue; }
         if (file === null && !(dots && !mod)) continue;
         const pkgDir = dots ? (base === null ? null : join(base, mod.split(".").join("/"))) : file && file !== "unresolved" && file.endsWith("/__init__.py") ? dirOf(file) : null;
         for (const part of m[3].replace(/[()]/g, "").split(",")) {
@@ -468,13 +515,12 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         // XW33 item 2: a project file that cannot be read (never Composer's vendor/ autoloader: a library)
         else if (!/(^|\/)vendor\/|autoload/.test(rel)) L.unresolvedStar = true;
       }
-      // XW37B (review item 1): `use Vendor\Pkg\Base;` outside the project's own PSR-4 namespaces (composer.json autoload)
-      // names a library class: a base class imported so runs library code, never listed. A project namespace stays
-      // unknown (listed when it cannot be read)
-      const psr = psr4();
+      // XW37B (review item 1) + XW37C (item 5): `use Vendor\Pkg\Base;` names a library class only on positive evidence
+      // (phpLib): a base class imported so runs library code, never listed. Any other namespace (a project namespace, or
+      // one nothing shows to be a dependency) stays unknown: listed when it cannot be read
       for (const m of masked.matchAll(/(?:^|[;{}])[ \t\r\n]*use[ \t]+\\?([A-Za-z_][\w\\]*)(?:[ \t]*\{([^}]{0,2000})\}|[ \t]+as[ \t]+([A-Za-z_]\w*))?[ \t]*;/g)) {
         const one = (fq: string, alias?: string) => {
-          if (psr.some((k) => fq.startsWith(k))) return;
+          if (!phpLib(fq)) return; // XW37C (review item 5): positive evidence only
           const local = alias ?? fq.split("\\").pop()!;
           if (local) L.libNames.add(local);
         };
@@ -603,10 +649,12 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       linksOf.set(hf, get);
       // nsNames is read before any link call: parse now (cheap, linear regexes over one file)
       hf.nsNames = get().nsNames;
-      // XW37B (review item 1): a base class known to be library code: a built-in, an *Error / *Exception, or a name a
-      // library import binds (with `extends ns.Base`, the namespace)
+      // XW37B (review item 1): a base class known to be library code: a name a library import binds (with
+      // `extends ns.Base`, the namespace)
+      // XW37C (review items 6, 10): a built-in CLASS (never the function list, never a name suffix) or a verified library
+      // import; a project-declared class of any name is followed / listed
       hf.libBase = (name: string, ns?: string) => ns !== undefined ? get().libNames.has(ns)
-        : isBuiltin(lang, name) || /^[A-Z]\w*(?:Error|Exception)$/.test(name) || get().libNames.has(name);
+        : isBuiltinClass(lang, name) || get().libNames.has(name);
       /** the files in `ps` that define `name`; "over_budget" / "unresolved" when one cannot be opened */
       const definers = (ps: string[], name: string): HelperFile[] | "over_budget" | "unresolved" => {
         const out: HelperFile[] = [];

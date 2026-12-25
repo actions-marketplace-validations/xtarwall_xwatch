@@ -32,7 +32,9 @@ test("XW37B-1: JS: a class from another file whose base no link names is listed 
     `import * as ev from "node:events";\nexport class Pinger extends ev.EventEmitter {}\n`,
     `const { Transform } = require("stream");\nexport class Pinger extends Transform {}\n`,
     `export class Pinger extends Error {}\n`,
-    `export class Pinger extends HttpException {}\n`,
+    // XW37C (review item 10) SUPERSEDES the bare `extends HttpException {}` (no import) here: nothing shows it is library
+    // code, so it is listed now (engine/test/xw37c-fix.test.ts); imported from a library it stays quiet
+    `import { HttpException } from "@nestjs/common";\nexport class Pinger extends HttpException {}\n`,
   ]) assert.deepEqual(at(mapFiles([pkg, jsApp(IMP, "String(new Pinger(h))"), pinger(lib)])), QUIET, lib);
 });
 
