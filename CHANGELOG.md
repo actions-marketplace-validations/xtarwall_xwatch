@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.9 (25 December 2026)
 
 - C# mapper (XW35): `@"""…"` and `$@"""…"` are verbatim strings, never raw (C# has no verbatim raw string): before,
   the lexer looked for a closing run of three or more quotes, missed the real end and silently swallowed the code
