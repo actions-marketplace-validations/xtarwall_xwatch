@@ -65,7 +65,7 @@ test("XW37C-8: past the .cs file cap, an injected field whose type the table mis
   assert.ok(listed(at(mapFiles(files(field, "_svc.RunPing(h)")))));
   assert.deepEqual(at(mapFiles(files(field, `_svc.RunPing("x")`))), QUIET);
   assert.deepEqual(at(mapFiles(files(`    private readonly ILogger<C> _log;\n`, `_log.LogInformation(h)`))), QUIET);
-  assert.deepEqual(at(mapFiles(files(`    private readonly IConfiguration _cfg;\n`, `_cfg.GetValue<string>(h)`))), QUIET);
+  assert.deepEqual(at(mapFiles(files(`    private readonly IConfiguration _cfg;\n`, `_cfg.GetSection(h)`))), QUIET);
 });
 
 /* ---------------- review item 9: one variable name, several types: the union is followed ---------------- */
@@ -90,6 +90,7 @@ test("XW37C: a method the injected type does not define, called through `?.` or 
   assert.deepEqual(at(mapFiles([csproj, ctl(field, "this._svc.RunPing(h)"), svc()])), HIT);
 });
 
+
 /* ---------------- review items 6 + 10: built-in classes, not the function list or a name suffix ---------------- */
 const pkg: F = { path: "package.json", text: JSON.stringify({ dependencies: { express: "4.21.0", "@nestjs/common": "10.0.0" } }) };
 const jsApp = (head: string, call: string, pad = ""): F => ({
@@ -110,6 +111,20 @@ test("XW37C-10: JS: an *Error / *Exception base is library code only when built 
     `export class Pinger extends TypeError {}\n`,
     `export class Pinger extends Map {}\n`,
   ]) assert.deepEqual(run(lib), QUIET, lib);
+});
+
+test("XW37C-10: Python: a base is library code only when a built-in class or a library import (never by its *Error name)", () => {
+  const req: F = { path: "requirements.txt", text: "flask\n" };
+  const init: F = { path: "app/__init__.py", text: "" };
+  const py = (call: string): F => ({ path: "app/views.py", text: `from flask import Flask, request\nfrom .forms import Pinger\napp = Flask(__name__)\n\n@app.get("/x")\ndef x():\n    h = request.args.get("h")\n    return ${call}\n` });
+  const forms = (src: string): F => ({ path: "app/forms.py", text: src });
+  const run = (src: string, arg = "h") => at(mapFiles([req, init, py(`str(Pinger(${arg}))`), forms(src)]), "/x");
+  for (const b of ["Mystery", "AppError"]) {
+    assert.deepEqual(run(`class Pinger(${b}):\n    kind = "p"\n`).skipped, ["calls_unread"], b);
+    assert.deepEqual(run(`class Pinger(${b}):\n    kind = "p"\n`, `"x"`), QUIET, `twin ${b}`);
+  }
+  assert.deepEqual(run(`class Pinger(ValueError):\n    kind = "p"\n`), QUIET);
+  assert.deepEqual(run(`from flask.views import MethodView\n\nclass Pinger(MethodView):\n    kind = "p"\n`), QUIET);
 });
 
 const comp = (extra: Record<string, unknown> = {}): F => ({ path: "composer.json", text: JSON.stringify({ require: { "laravel/framework": "^11.0" }, ...extra }) });

@@ -20,7 +20,7 @@
   the rest of the class (`unparsed_export`). Calls on an injected field, property, constructor or primary-constructor
   parameter typed by a project type (`_svc.RunPing(h)`, `this._svc.RunPing(h)`, `_svc?.RunPing(h)`) are followed into
   that type's files and, for a project interface or base, into the classes deriving from it; a method found in none is
-  listed, through `?.` and `this.` too. A project type named like a framework type (`Logger`, `Options`) is followed;
+  listed, through `?.` and `this.` too (not yet for a generic call `_svc.Missing<T>(h)`). A project type named like a framework type (`Logger`, `Options`) is followed;
   a name declared with several types (`Other s` in one method, a `Svc s` field) reaches all of their files. A partial
   class's other parts in other files are read. When the linker's C# type table is partial (past 256 .cs files, its
   work budget, or an unreadable file), a `Type.Method(` qualifier, a `using static` type or an injected field's type
