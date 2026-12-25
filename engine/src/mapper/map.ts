@@ -234,6 +234,9 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
   const byPathText = (p: string): string | undefined => { try { return byPathFile.get(p)?.text; } catch { return undefined; } };
   // the handler's own file, prepared once with its pack's rules, so same-file helper calls can be followed (XW8)
   const helperFiles = new Map<string, HelperFile | null>();
+  // XWATCH-0.2.10 item 7 (XW38): handler files whose text could not be read again or prepared (the read or the pack's
+  // lexer threw): their same-file helpers and links are unknown, so the route is listed (see `unreadable` below)
+  const unprepared = new Set<string>();
   const linker = makeLinker(new Set(byPathFile.keys()), byPathText, (p, l) => helperFile(p, l));
   const helperFile = (path: string, lang: SinkLang): HelperFile | undefined => {
     const key = `${lang}:${path}`;
@@ -241,12 +244,13 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
       let hf: HelperFile | null = null;
       try {
         const t = byPathText(path);
-        if (t !== undefined && t.length <= 4 * 256 * 1024) {
+        if (t === undefined) unprepared.add(key);
+        else if (t.length <= 4 * 256 * 1024) {
           const s = lang === "python" ? preparePy(t) : lang === "jvm" ? prepareJvm(t, /\.kts?$/.test(path)) : lang === "go" ? prepareGo(t)
             : lang === "php" ? preparePhp(t) : lang === "ruby" ? prepareRb(t) : lang === "dotnet" ? prepareCs(t) : lang === "rust" ? prepareRust(t) : prepare(t);
           hf = { code: s.code, masked: s.masked };
         }
-      } catch { hf = null; }
+      } catch { hf = null; unprepared.add(key); }
       helperFiles.set(key, hf);
       // XW33: helpers imported from other project files are followed too (bounded; unresolved ones are listed)
       if (hf) { try { linker.attach(hf, path, lang); } catch { /* the file is still read on its own */ } }
@@ -260,8 +264,12 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     if (code === undefined || masked === undefined || (!x.r.bodyKnown && !code)) { local.skipped.push({ ...at, reason: "body_not_read" }); continue; }
     // XW37C: a handler file too large to prepare for helper following is passed as a blind file: a bare call in the
     // handler that carries input is listed (its same-file helpers cannot be read), never silent
-    const hp = x.r.sinkFile ?? x.r.file;
-    const s = handlerSinks(code, masked, x.r.lang ?? "js", helperFile(hp, x.r.lang ?? "js") ?? ((byPathText(hp)?.length ?? 0) > 4 * 256 * 1024 ? { code: "", masked: "", blind: true } : undefined));
+    // XW38 (0.2.10 item 7): a handler file that could not be read again or prepared (it was silent: no helper followed,
+    // no coverage line) is passed as unreadable: any call in the handler lists the route (calls_unread)
+    const hp = x.r.sinkFile ?? x.r.file, hl = x.r.lang ?? "js";
+    const hf = helperFile(hp, hl);
+    const s = handlerSinks(code, masked, hl, hf ?? (unprepared.has(`${hl}:${hp}`) ? { code: "", masked: "", blind: true, unreadable: true }
+      : (byPathText(hp)?.length ?? 0) > 4 * 256 * 1024 ? { code: "", masked: "", blind: true } : undefined));
     if (s.skipped) local.skipped.push({ ...at, reason: s.skipped });
     const kinds = new Map<SinkKind, { weak: boolean; guardAt?: number }>(s.hits.map((h) => [h.kind, { weak: h.weak === true, guardAt: h.guardAt }]));
     if (!x.r.lang && buildsSqlFromInput(code, masked)) kinds.set("sql_concat", { weak: false });

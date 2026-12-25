@@ -196,7 +196,7 @@ function inputParams(code: string, masked: string, lang: SinkLang): string[] {
     if (lang === "python") name = /^\*{0,2}([A-Za-z_]\w*)/.exec(m)?.[1];
     else if (lang === "rust") name = /^(?:mut\s+)?(?:Query|Path|Json|Form)\s*\(\s*(?:mut\s+)?([A-Za-z_]\w*)\s*\)/.exec(m)?.[1] ?? (/^(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*(?:web::)?(?:Query|Path|Json|Form)\b/.exec(m)?.[1]);
     else if (lang === "jvm") name = /@(?:RequestParam|PathVariable|RequestBody|RequestHeader|QueryParam|PathParam|FormParam)\b[\s\S]*?\b([A-Za-z_]\w*)\s*(?::[^,]*)?$/.exec(m)?.[1] ?? (/^(?:final\s+)?String\s+([A-Za-z_]\w*)$/.exec(m)?.[1]);
-    else if (lang === "dotnet") name = /^(?:\[From(?:Query|Body|Route|Form|Header)[^\]]*\]\s*)?(?:string|int|long|Guid|[A-Z]\w*Dto|[A-Z]\w*Request|IQueryCollection|IFormCollection)\??\s+([A-Za-z_]\w*)\s*(?:=.*)?$/.exec(m)?.[1];
+    else if (lang === "dotnet") name = /^(?:\[(?:From(?:Query|Body|Route|Form|Header)|AsParameters)[^\]]*\]\s*)?(?:string|int|long|Guid|[A-Z]\w*Dto|[A-Z]\w*Request|IQueryCollection|IFormCollection)\??\s+([A-Za-z_]\w*)\s*(?:=.*)?$/.exec(m)?.[1];
     // XW38: C# names its parameter types, so the type alone says what is input: a minimal-API `(HttpRequest req)` (or a
     // `PingRequest request` DTO) is input whatever it is called (the untyped-language NOT_INPUT names dropped `req`,
     // `request`, `r`, `ctx`: `req.Query["host"]` reached a sink with no hit and no listing)
@@ -1173,6 +1173,10 @@ export interface HelperFile {
   libBase?: (name: string, ns?: string) => boolean;
   /** XW37C: the file was too large to prepare (code / masked are empty): its same-file helpers cannot be read */
   blind?: boolean;
+  /** XW38 (0.2.10 item 7): the file could not be read again or prepared (the read or the lexer threw): nothing about its
+   *  helpers or links is known, so any call in the handler (bare or qualified, input or not: a same-file helper may read
+   *  the request itself) lists the route as calls_unread */
+  unreadable?: boolean;
 }
 export type XLink = { file: HelperFile; name: string }[] | "unresolved" | "over_budget";
 /** cross-file hops followed from the handler's file (handler file -> helper file -> its helper file); a tainted call
@@ -2071,6 +2075,13 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
   // XW37C: a file that cannot be indexed (over 4 x MAX_HANDLER_BYTES, or its texts do not line up) hides its same-file
   // helpers: a bare call in the handler whose arguments carry input is then listed (over_budget), never silent
   let blind = false;
+  if (file.unreadable) {
+    for (const m of masked.matchAll(/(?<![\w$])([A-Za-z_$][\w$]*)[ \t]*(?:<[^<>()\n]{0,200}>[ \t]*)?\(/g)) {
+      if (NOT_NAME.has(m[1])) continue;
+      return { ...own.res, skipped: own.res.skipped ?? "calls_unread" };
+    }
+    return own.res;
+  }
   if (!ix0 || file.blind) {
     const t = own.ctx.table;
     for (const m of masked.matchAll(/(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*\(/g)) {
