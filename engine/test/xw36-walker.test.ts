@@ -189,7 +189,7 @@ test("XW36B item 1: a chain longer than the line cap writes its last target (Jav
 test("XW36B item 1: a chain longer than the character cap writes its last target (PHP, a template sink)", () => {
   const pad = "x".repeat(120);
   const links = Array.from({ length: 40 }, (_, i) => `${D}v${i}_${pad} .=\n            `).join("");
-  // (the SQL walk reads each `.=` link on its own budget and lists the chain as over_budget, as on main)
+  // (the SQL walk reads each `.=` link on its own budget and lists the chain as over_budget, as on main: checked)
   assert.deepEqual(php(`${D}b = 'ping ';\n        ${links}${D}b .= ${D}h;\n        return shell_exec("x {${D}b}");`).kinds, ["cmd_injection"]);
   assert.deepEqual(php(`${D}b = 'ping ';\n        ${links}${D}b .= 'x';\n        ${D}z = ${D}h;\n        return shell_exec("x {${D}b}");`).kinds, []);
 });
@@ -239,6 +239,8 @@ test("XW36B items 3-4: object-literal / match / `->{..}` writes followed by a co
   assert.deepEqual(js(shArgs(`args[1] = { a: 1 }\n    + "x";`)), QUIET);
   // PHP match and a dynamic property `->{..}` (an argv element written from input: a possible finding, never silent)
   const pa = (stmt: string) => php(`${D}args = ['sh', '-c', 'uptime'];\n        ${stmt}\n        return proc_open(${D}args, [], ${D}p);`);
+  // baseline: the same write on one line is the same possible finding (proc_open argv precision, not a weaker read)
+  assert.deepEqual(pa(`${D}args[2] = 'a' . ${D}h;`).kinds, ["~cmd_injection"]);
   assert.deepEqual(pa(`${D}args[2] = match (${D}k) { 1 => 'a', default => 'b' }\n            . ${D}h;`).kinds, ["~cmd_injection"]);
   assert.deepEqual(pa(`${D}args[2] = match (${D}k) { 1 => 'a', default => 'b' }\n            . 'x';\n        ${D}z = ${D}h;`), QUIET);
   assert.deepEqual(pa(`${D}args[2] = ${D}o->{'p'}\n            . ${D}h;`).kinds, ["~cmd_injection"]);
@@ -251,4 +253,15 @@ test("XW36B item 3: an object literal running past the window after a use is cut
   assert.deepEqual(js(shArgs(`args[1] = {\n${big}  b: 1 };`)), { kinds: [], skipped: "calls_unread" });
   // twin: the same literal under the window is read whole
   assert.deepEqual(js(shArgs(`args[1] = {\n  b: 1 };`)), QUIET);
+});
+
+test("XW36B items 2-3: a closure body after a use, and a brace that cannot be told, are cut (listed); quiet twins", () => {
+  const pa = (stmt: string) => php(`${D}args = ['sh', '-c', 'uptime'];\n        ${stmt}\n        return proc_open(${D}args, [], ${D}p);`);
+  // a closure is not a control body: running past the window after the use it is a cut (26eb31d: uncut, quiet)
+  const big = `            ${D}n = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';\n`.repeat(90);
+  assert.deepEqual(pa(`${D}f = function () use (${D}args) {\n${big}        };`), { kinds: [], skipped: "calls_unread" });
+  assert.deepEqual(pa(`${D}f = function () use (${D}args) {\n            ${D}n = 1;\n        };`), QUIET);
+  // a method body's `}` (its `{` follows `m()`: not a control head) reads on and lists the route
+  assert.deepEqual(js(shArgs("class K { m() { run(args) } }")), { kinds: [], skipped: "calls_unread" });
+  assert.deepEqual(js(shArgs("class K { m() { run(z) } }")), QUIET);
 });
