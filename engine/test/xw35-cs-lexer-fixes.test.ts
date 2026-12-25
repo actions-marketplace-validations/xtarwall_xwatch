@@ -107,8 +107,8 @@ test("24: tuple type arguments in a generic call are lined up (hit)", () => {
 });
 
 test("11: a helper name followed by `<` that cannot be lined up while its statement carries input is listed", () => {
-  // a comparison before a generic call swallows it under the generic pattern
-  LISTED(body(`var b = n < Gen<string>(h);`));
+  // a comparison before a generic call: XW35B lines the call up (hit), so it is never silent either way
+  CMD(body(`var b = n < Gen<string>(h);`));
   // white space past the pattern's bound before the generic arguments
   LISTED(body(`var s = Gen${" ".repeat(40)}<string>(h);`));
   // generic arguments past the 200-character bound
@@ -141,6 +141,74 @@ test("24: generic-call scanning stays bounded on `this`, white space and `<` flo
     body(`var s = this.${" \n".repeat(40000)}Gen<string>(h);`),
     body(`var s = ${"Gen <".repeat(20000)}(h);`),
     body(`var s = ${"Gen<(string, ".repeat(8000)}(h);`),
+  ];
+  for (const f of floods) {
+    const t0 = performance.now();
+    run(f, MK);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 3000, `took ${ms} ms`);
+  }
+});
+
+/* CARD XW35B (REVIEW-AUTO-XW35 items 1-5): the generic-argument list is a bounded balanced scan, never a greedy class */
+const svc2 = svc.replace(/\n}\n\n$/, "") +
+  `    public static List<string>? Find<T>(T host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return null;\n    }\n` +
+  `    public static Task<string>[] Many<T>(T host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return null;\n    }\n` +
+  `    public static Task<string>\n        OnLine<T>(T host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return null;\n    }\n}\n\n`;
+const body2 = (stmts: string) => body(stmts).replace(svc, svc2);
+
+test("XW35B 1+2 (HIGH): a generic call's `(` follows its first balanced `>`; later calls are still visited (hit)", () => {
+  CMD(body(`var s = Foo(Gen<string>(h), Gen<int>(3));`));
+  CMD(body(`var s = Svc.Gen<string>(h).Cast<int>();`));
+  CMD(body(`var s = Bar(Svc.Foo<string>(h), Svc.Gen<int>(h));`));
+  CMD(body(`var s = Foo(Gen<int>(3), Gen<string>(h));`));
+  // a comparison before a generic call no longer hides it: the call is lined up and followed
+  CMD(body(`var b = n < Gen<string>(h);`));
+  // tuple types still line up
+  CMD(body(`var s = Gen<(int, (string, int))>(h);`));
+  NONE(body(`var s = Foo(Gen<string>("8.8.8.8"), Gen<int>(3));`));
+  NONE(body(`var s = Svc.Gen<string>("8.8.8.8").Cast<int>();`));
+  NONE(body(`var s = Bar(Svc.Foo<string>(h), Svc.Gen<int>("8.8.8.8"));`));
+});
+
+test("XW35B 3: the fallback statement jumps balanced groups; past its cap the route is listed", () => {
+  // white space past the bound: the statement runs past the lambda's `{ ; }` to the top-level `;`
+  LISTED(body(`var s = Gen${" ".repeat(40)}<string>(x => { return 1; }, h);`));
+  LISTED(body(`var s = Gen${" ".repeat(40)}<string>(new[] { "a" }, h);`));
+  NONE(body(`var s = Gen${" ".repeat(40)}<string>(x => { return 1; }, "8.8.8.8");`));
+  // a statement longer than the cap is listed (fail closed)
+  LISTED(body(`var s = Gen${" ".repeat(40)}<string>${" ".repeat(5000)}(h);`));
+});
+
+test("XW35B 4: a method whose return type ends in `?`, `[]` or sits on its own line is indexed (hit)", () => {
+  CMD(body2(`var s = Find<string>(h);`));
+  CMD(body2(`var s = Svc.Many<int>(h);`));
+  CMD(body2(`var s = OnLine(h);`));
+  NONE(body2(`var s = Find<string>("8.8.8.8");`));
+  NONE(body2(`var s = Svc.Many<int>("8.8.8.8");`));
+  NONE(body2(`var s = OnLine("8.8.8.8");`));
+});
+
+test("XW35B 5: a call after a C# query keyword is followed; a skipped call that is no declaration is listed", () => {
+  CMD(body(`var q = from x in xs select Svc.RunPing(h);`));
+  CMD(body(`var q = from x in xs select RunPing(h);`));
+  CMD(body(`var q = from x in xs where RunPing(h) != "" select x;`));
+  CMD(body(`var q = from x in xs orderby RunPing(h) select x;`));
+  NONE(body(`var q = from x in xs select RunPing("8.8.8.8");`));
+  // `ok? RunPing(h)` reads like a declaration (`int? Name(`) but no body follows: listed, never silent
+  const r = run(body(`var s = ok? RunPing(h) : "";`), MK);
+  assert.ok(r.kinds.length > 0 || r.skipped === "over_budget", JSON.stringify(r));
+  NONE(body(`var s = ok? RunPing("8.8.8.8") : "";`));
+  // a real local function declaration is not listed
+  NONE(body(`string Local(string x) { return x; }\n        var n = h.Length;`));
+});
+
+test("XW35B: balanced generic scanning stays bounded on `<`, `(` and line-break floods", () => {
+  const floods = [
+    body(`var s = ${"Foo(Gen<".repeat(20000)}(h);`),
+    body(`var s = ${"Gen<(".repeat(20000)}h;`),
+    body2(`var s = 1;\n${"Task<string>\n".repeat(20000)}`),
+    body(`var s = Gen${" ".repeat(40)}<string>(${"(".repeat(20000)}h);`),
   ];
   for (const f of floods) {
     const t0 = performance.now();

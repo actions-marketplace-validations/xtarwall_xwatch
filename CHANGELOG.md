@@ -9,8 +9,16 @@
   or a line break before `(` or around the `.`, and tuple type arguments (`Gen<(string, int)>(h)`) are followed. A
   generic method with a generic return type (`Task<string> RunAsync<T>(`) is indexed (before, `Task` was taken for
   the method and `RunAsync` hidden). A same-file helper name followed by `(` or `<` that no call pattern lines up
-  (`n < Gen<string>(h)`, white space, line breaks or generic arguments past the patterns' bounds, `RunPing⏎(h)`) lists
-  the route when its statement carries input, never silent.
+  (white space, line breaks or generic arguments past the patterns' bounds, `RunPing⏎(h)`) lists the route when its
+  statement carries input, never silent. Final review round (XW35B): generic arguments are lined up by a bounded,
+  balanced scan (parentheses only as tuple types) and the call's `(` must follow the first balanced `>`, so
+  `Foo(Gen<string>(h), Gen<int>(3))`, `Svc.Gen<string>(h).Cast<int>()` and `n < Gen<string>(h)` follow the tainted
+  call (before, a greedy match read `(3)` or `()` as the call and hid it); nested calls after an unknown generic name
+  are still visited. The listing fallback reads the statement across balanced `(…)`, `[…]`, `{…}` (a lambda body no
+  longer cuts it short) and lists a statement longer than its cap. Methods whose return type ends in `?` or `[]`
+  (`List<string>? Find<T>(`, `Task<string>[] Run<T>(`) or sits on its own line are indexed. A call after a query
+  keyword (`select RunPing(h)`, `where`, `orderby`, `by`, `on`, `equals`, `group`) is followed, and a call misread as a
+  declaration (`ok? RunPing(h) : ""`, no body after it) is listed instead of counted as handled.
 - Infrastructure (final fix round on the Pulumi YAML and IAM reading, fail closed): an invoker role
   (`roles/run.invoker`, `roles/cloudfunctions.invoker`) granted to `allUsers` / `allAuthenticatedUsers` on a whole
   project, folder or organization is a public-IAM finding again (it opens every service there); on one service or
