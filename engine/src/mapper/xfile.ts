@@ -3,8 +3,8 @@
  * resolves what a file imports from the project itself (never a library) and hands the follower in sinks.ts a `link`
  * per file. Local, deterministic, no network.
  *
- *   JS / TS   import { f, g as h } from "./db" · import d from "./db" · import * as db from "./db" ·
- *             const { f } = require("./db") · const db = require("./db") · export { f } from / export * from (barrels) ·
+ *   JS / TS   import { f, g as h } from ./db · import d from ./db · import * as db from ./db ·
+ *             const { f } = require(./db) · const db = require(./db) · export { f } from / export * from (barrels) ·
  *             tsconfig / jsconfig `paths` aliases (`@/lib/db`); a `.js` specifier also finds the `.ts` file
  *   Python    from .db import f · from ..pkg.db import f as g · from . import db · from pkg.db import f (a package in
  *             the project) · import pkg.db as db · from .db import *
@@ -13,10 +13,15 @@
  *   PHP       functions from require / include / require_once / include_once of a literal project path
  *   Ruby      methods from require_relative "x"
  *
+ * XW33B: tsconfig / jsconfig are JSONC with `extends`; Python `import a.b` (called `a.b.f(x)`); Go `.` dot imports and
+ * names from the `package` clause; a wildcard / required file that is missing makes a name found nowhere "unresolved"
+ * (never a built-in); wildcards of wildcards are followed; the JS import reader is a bounded scanner (linear).
+ *
  * Fail closed (Rules.md rule 1): a project import whose file or name cannot be read is "unresolved" (the follower lists
  * the call when it carries input: calls_unread); past the scan's budget it is "over_budget". A library import
  * (`express`, `subprocess`, `requests`) stays undefined: unchanged behaviour.
  */
+import { builtinModules } from "node:module";
 import { definesName, type HelperFile, type SinkLang, type XLink } from "./sinks.ts";
 
 /** foreign files one scan may prepare for cross-file following, and their total size: past either, listed. */
@@ -28,7 +33,49 @@ export interface Linker {
 }
 
 type Target = { path: string; name: string };
-interface Links { bare: Map<string, Target[] | "unresolved">; ns: Map<string, string[] | "unresolved">; star: string[]; siblings: string[]; nsNames: Set<string> }
+/** unresolvedStar (XW33 item 2): a wildcard / required / included project file that cannot be read: a name found
+ *  nowhere else (and not a language built-in) is then "unresolved", never silently a library call. */
+interface Links { bare: Map<string, Target[] | "unresolved">; ns: Map<string, string[] | "unresolved">; star: string[]; siblings: string[]; nsNames: Set<string>; unresolvedStar: boolean }
+
+/** language keywords and built-ins: never "unresolved" because a wildcard could not be read (the false-positive bar:
+ *  library / built-in calls are not listed). JS uses the runtime's own globals too. */
+const KW = "if for while switch catch return new typeof function super import require await yield delete void in of do else case throw";
+const BUILTIN: Partial<Record<SinkLang, Set<string>>> = {
+  js: new Set((KW + " String Number Boolean Array Object JSON Math Date RegExp Error Promise Map Set Symbol BigInt parseInt parseFloat isNaN isFinite encodeURIComponent decodeURIComponent encodeURI decodeURI escape unescape setTimeout setInterval clearTimeout clearInterval setImmediate queueMicrotask structuredClone fetch atob btoa console process Buffer URL URLSearchParams TextEncoder TextDecoder").split(" ")),
+  python: new Set((KW + " abs all any ascii bin bool breakpoint bytearray bytes callable chr classmethod compile complex delattr dict dir divmod enumerate eval exec filter float format frozenset getattr globals hasattr hash help hex id input int isinstance issubclass iter len list locals map max memoryview min next object oct open ord pow print property range repr reversed round set setattr slice sorted staticmethod str sum tuple type vars zip __import__ elif not and or is lambda with assert").split(" ")),
+  ruby: new Set((KW + " puts print p pp require require_relative raise fail format sprintf printf Integer Float String Array Hash Rational Complex rand srand sleep loop lambda proc block_given? binding catch throw exit exit! abort at_exit gets freeze attr_accessor attr_reader attr_writer include extend prepend private protected public module_function define_method send public_send respond_to? instance_variable_get instance_variable_set before_action after_action around_action skip_before_action render redirect_to head respond_to params helper_method rescue_from validates validate has_many belongs_to has_one scope get post put patch delete halt erb haml json content_type status unless elsif until then end begin ensure not and or").split(" ")),
+  go: new Set((KW + " len cap make append copy delete panic recover print println close min max clear complex real imag").split(" ")),
+};
+/** PHP has thousands of built-in functions: a list of the common ones plus the extension prefixes. */
+const PHP_BUILTIN = /^(?:str\w*|array\w*|mb_\w+|preg_\w+|is_\w+|json_\w+|ctype_\w+|ob_\w+|session_\w+|curl_\w+|openssl_\w+|password_\w+|spl_\w+|date\w*|filter_\w+|html\w*|url\w+|rawurl\w+|base64_\w+|file\w*|f(?:open|close|read|write|gets|puts|lush|eof|seek|tell|stat|ile)|stream_\w+|gz\w+|iconv\w*|func_\w+|get\w*|set\w*|call_user_\w+|in_array|implode|explode|join|trim|ltrim|rtrim|chop|sprintf|printf|vsprintf|print_r|var_dump|var_export|echo|print|isset|empty|unset|die|exit|define|defined|count|sizeof|intval|floatval|boolval|settype|gettype|header|headers_sent|substr\w*|ucfirst|lcfirst|ucwords|nl2br|number_format|addslashes|stripslashes|stripcslashes|addcslashes|sha1|md5|crc32|hash\w*|random_\w+|rand|mt_rand|uniqid|microtime|time|mktime|strtotime|checkdate|round|floor|ceil|abs|min|max|pow|sqrt|intdiv|range|compact|extract|list|serialize|unserialize|function_exists|class_exists|method_exists|property_exists|dirname|basename|pathinfo|realpath|glob|mkdir|rmdir|unlink|copy|rename|touch|chmod|is_dir|sort|rsort|usort|uasort|uksort|ksort|krsort|asort|arsort|shuffle|reset|end|current|next|prev|key|each|sleep|usleep|error_log|trigger_error|htmlspecialchars|setcookie|http_build_query|parse_str|parse_url|sprintf|vprintf|levenshtein|similar_text|soundex|metaphone|wordwrap|chunk_split|bin2hex|hex2bin|dechex|hexdec|octdec|decoct|bindec|decbin|ord|chr|lcg_value|iterator_\w+|new|array|fn|function|if|for|foreach|while|switch|match|return|include|require|include_once|require_once)$/i;
+export function isBuiltin(lang: SinkLang, name: string): boolean {
+  if (lang === "php") return PHP_BUILTIN.test(name);
+  if (BUILTIN[lang]?.has(name)) return true;
+  return lang === "js" && name in globalThis;
+}
+
+/** JSONC (tsconfig / jsconfig): line and block comments and trailing commas removed, string-aware (a `"@/*"` key or a
+ *  `"https://"` value is kept as written). */
+export function stripJsonc(s: string): string {
+  const out: string[] = [];
+  let lastSig = -1; // index in `out` of the last significant (non-blank) piece
+  for (let i = 0, n = s.length; i < n;) {
+    const c = s[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < n && s[j] !== '"' && s[j] !== "\n") j += s[j] === "\\" ? 2 : 1;
+      out.push(s.slice(i, j + 1)); lastSig = out.length - 1; i = j + 1; continue;
+    }
+    if (c === "/" && s[i + 1] === "/") { while (i < n && s[i] !== "\n") i++; continue; }
+    if (c === "/" && s[i + 1] === "*") { const e = s.indexOf("*/", i + 2); out.push(" "); i = e < 0 ? n : e + 2; continue; }
+    if ((c === "}" || c === "]") && lastSig >= 0 && out[lastSig] === ",") out[lastSig] = " ";
+    out.push(c);
+    if (c !== " " && c !== "\t" && c !== "\n" && c !== "\r") lastSig = out.length - 1;
+    i++;
+  }
+  return out.join("");
+}
+type TsCfg = { base: string | null; paths: [string, string[]][] | null; pathsDir: string; broken: boolean };
 
 const JS_EXT = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
 const dirOf = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
@@ -45,6 +92,40 @@ const join = (a: string, b: string) => norm(a ? `${a}/${b}` : b);
 /** the specifier text at a masked-text match: the masked text blanks the string, the code text keeps it. */
 const live = (masked: string, at: number) => masked[at] !== " " && masked[at] !== undefined;
 
+/** XW33 item 5: `import <clause> from "<spec>"`, read by a bounded hand scanner (the old regex's overlapping
+ *  whitespace parts went super-linear on an `import` followed by a long run of blanks). Each `import` keyword scans at
+ *  most a fixed window past its own blanks, so the whole file is linear. Never `import type`. */
+export function jsImports(code: string, masked: string): { clause: string; spec: string }[] {
+  const out: { clause: string; spec: string }[] = [];
+  const ws = (c: string | undefined) => c === " " || c === "\t" || c === "\n" || c === "\r";
+  const word = (c: string | undefined) => c !== undefined && /[\w$]/.test(c);
+  for (let at = code.indexOf("import"); at >= 0; at = code.indexOf("import", at + 6)) {
+    if (word(code[at - 1]) || !live(masked, at)) continue;
+    let i = at + 6;
+    if (!ws(code[i])) continue;
+    while (ws(code[i])) i++;
+    if (code.startsWith("type", i) && ws(code[i + 4])) continue;
+    // the clause: names, `*`, braces, commas, blanks; at most 2000 characters, ended by the `from` keyword
+    const start = i, lim = Math.min(code.length, i + 2000);
+    let fromAt = -1;
+    for (; i < lim; i++) {
+      const c = code[i];
+      if (c === "f" && code.startsWith("from", i) && !word(code[i - 1]) && !word(code[i + 4]) && i > start) { fromAt = i; break; }
+      if (!(word(c) || ws(c) || c === "*" || c === "{" || c === "}" || c === ",")) break;
+    }
+    if (fromAt < 0) continue;
+    let j = fromAt + 4;
+    const jl = Math.min(code.length, j + 2000);
+    while (j < jl && ws(code[j])) j++;
+    const q = code[j];
+    if (q !== '"' && q !== "'") continue;
+    const e = code.indexOf(q, j + 1);
+    if (e < 0 || e - j - 1 > 500 || e - j - 1 < 1 || code.slice(j + 1, e).includes("\n")) continue;
+    out.push({ clause: code.slice(start, fromAt), spec: code.slice(j + 1, e) });
+  }
+  return out;
+}
+
 export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => string | undefined, prepared: (p: string, lang: SinkLang) => HelperFile | undefined): Linker {
   let files = 0, bytes = 0;
   const seenForeign = new Set<string>();
@@ -60,28 +141,71 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   };
   const dirFiles = new Map<string, string[]>();
   for (const p of paths) { const d = dirOf(p); let l = dirFiles.get(d); if (!l) dirFiles.set(d, (l = [])); l.push(p); }
-  const tsconfigs = new Map<string, { base: string; paths: [string, string[]][] } | null>();
-  const tsconfigFor = (dir: string): { base: string; paths: [string, string[]][] } | null => {
+  // XW33 item 1: tsconfig / jsconfig (read in production since files.ts META_FILE lists them), JSONC, with `extends`
+  const cfgs = new Map<string, TsCfg>();
+  const inCfg = new Set<string>();
+  const readCfg = (p: string, depth: number): TsCfg => {
+    const hit = cfgs.get(p);
+    if (hit) return hit;
+    const dir = dirOf(p);
+    const bad: TsCfg = { base: null, paths: null, pathsDir: dir, broken: true };
+    if (inCfg.has(p) || depth > 8) return bad; // an `extends` loop, or too deep: the config is not fully known
+    inCfg.add(p);
+    let v: TsCfg = bad;
+    try {
+      const raw = JSON.parse(stripJsonc(textOf(p) ?? ""));
+      if (raw && typeof raw === "object") {
+        v = { base: null, paths: null, pathsDir: dir, broken: false };
+        const ext = raw.extends;
+        for (const e of typeof ext === "string" ? [ext] : Array.isArray(ext) ? ext : ext === undefined ? [] : [null]) {
+          // a relative base config in the project is followed; a package (`@tsconfig/node20`) or a missing file is not
+          // known: its `paths` may alias any specifier (broken)
+          const s = typeof e === "string" && (e.startsWith("./") || e.startsWith("../")) ? join(dir, e) : null;
+          const f = s === null ? null : [s, `${s}.json`, `${s}/tsconfig.json`].find((c) => paths.has(c));
+          if (!f) { v.broken = true; continue; }
+          const b = readCfg(f, depth + 1);
+          v = { base: b.base ?? v.base, paths: b.paths ?? v.paths, pathsDir: b.paths ? b.pathsDir : v.pathsDir, broken: v.broken || b.broken };
+        }
+        const co = raw.compilerOptions && typeof raw.compilerOptions === "object" ? raw.compilerOptions : {};
+        if (typeof co.baseUrl === "string") { const b = join(dir, co.baseUrl); if (b === null) v.broken = true; else v.base = b; }
+        if (co.paths !== undefined) {
+          if (co.paths && typeof co.paths === "object") { v.paths = Object.entries(co.paths).filter((e): e is [string, string[]] => Array.isArray(e[1])); v.pathsDir = dir; }
+          else v.broken = true;
+        }
+      }
+    } catch { v = bad; }
+    inCfg.delete(p);
+    cfgs.set(p, v);
+    return v;
+  };
+  const tsconfigFor = (dir: string): TsCfg | null => {
     for (let d: string | null = dir; d !== null; d = d === "" ? null : dirOf(d)) {
       for (const n of ["tsconfig.json", "jsconfig.json"]) {
         const p = d ? `${d}/${n}` : n;
-        if (!paths.has(p)) continue;
-        if (!tsconfigs.has(p)) {
-          let v: { base: string; paths: [string, string[]][] } | null = null;
-          try {
-            const raw = (textOf(p) ?? "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "").replace(/,(\s*[}\]])/g, "$1");
-            const co = JSON.parse(raw)?.compilerOptions ?? {};
-            const base = join(d, typeof co.baseUrl === "string" ? co.baseUrl : ".") ?? d;
-            const ps = co.paths && typeof co.paths === "object" ? Object.entries(co.paths).filter((e): e is [string, string[]] => Array.isArray(e[1])) : [];
-            v = { base, paths: ps };
-          } catch { v = null; }
-          tsconfigs.set(p, v);
-        }
-        return tsconfigs.get(p) ?? null;
+        if (paths.has(p)) return readCfg(p, 0);
       }
     }
     return null;
   };
+  // npm names the project depends on or defines (workspaces): such a specifier is a library, never "unresolved"
+  let deps: Set<string> | null = null;
+  const isDep = (spec: string): boolean => {
+    if (!deps) {
+      deps = new Set();
+      for (const p of paths) {
+        if (!/(^|\/)package\.json$/.test(p)) continue;
+        try {
+          const j = JSON.parse(textOf(p) ?? "");
+          if (typeof j?.name === "string") deps.add(j.name);
+          for (const k of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) if (j?.[k] && typeof j[k] === "object") for (const n of Object.keys(j[k])) deps.add(n);
+        } catch { /* an unreadable manifest adds nothing */ }
+      }
+    }
+    const name = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0];
+    return deps.has(name);
+  };
+  /** a runtime built-in module: `node:fs`, `fs`, `bun:sqlite`, `cloudflare:workers` */
+  const jsBuiltin = (spec: string) => /^[a-z][\w+.-]*:/.test(spec) || builtinModules.includes(spec.split("/")[0]);
   const jsFile = (stem: string): string | null => {
     const c = [stem, ...JS_EXT.map((e) => stem + e), ...JS_EXT.map((e) => `${stem}/index${e}`)];
     const m = /\.(m|c)?jsx?$/.exec(stem);
@@ -97,14 +221,18 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
     if (spec.startsWith("/")) return "unresolved";
     const tc = tsconfigFor(dirOf(from));
     if (tc) {
-      for (const [pat, subs] of tc.paths) {
+      const pbase = tc.base ?? tc.pathsDir;
+      for (const [pat, subs] of tc.paths ?? []) {
         const star = pat.indexOf("*");
         const hit = star < 0 ? (spec === pat ? "" : null) : spec.startsWith(pat.slice(0, star)) && spec.endsWith(pat.slice(star + 1)) && spec.length >= pat.length - 1 ? spec.slice(star, spec.length - (pat.length - star - 1)) : null;
         if (hit === null) continue;
-        for (const sub of subs) { const s = join(tc.base, sub.replace("*", hit)); const f = s !== null ? jsFile(s) : null; if (f) return f; }
+        for (const sub of subs) { if (typeof sub !== "string") continue; const s = join(pbase, sub.replace("*", hit)); const f = s !== null ? jsFile(s) : null; if (f) return f; }
         return "unresolved";
       }
-      const s = join(tc.base, spec); const f = s !== null ? jsFile(s) : null; if (f) return f;
+      const s = join(tc.base ?? tc.pathsDir, spec); const f = s !== null ? jsFile(s) : null; if (f) return f;
+      // a config that cannot be fully read may alias this specifier: a name that is neither a dependency nor a
+      // built-in is listed (fail closed), a dependency stays a library
+      if (tc.broken && !isDep(spec) && !jsBuiltin(spec)) return "unresolved";
     }
     // `@/x`, `~/x`, `#x`: a local alias that no config line resolves
     return /^(?:@\/|~\/|#)/.test(spec) ? "unresolved" : null;
@@ -132,10 +260,10 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   const goPkgFiles = (dir: string) => (dirFiles.get(dir) ?? []).filter((p) => p.endsWith(".go") && !p.endsWith("_test.go"));
 
   function parse(hf: HelperFile, path: string, lang: SinkLang): Links {
-    const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set() };
+    const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set(), unresolvedStar: false };
     const { code, masked } = hf;
     const addBare = (local: string, t: Target[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*$/.test(local)) { L.bare.set(local, t); L.nsNames.add(local); } };
-    const addNs = (local: string, t: string[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*$/.test(local)) { L.ns.set(local, t); L.nsNames.add(local); } };
+    const addNs = (local: string, t: string[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(local)) { L.ns.set(local, t); L.nsNames.add(local); } };
     if (lang === "js") {
       const names = (clause: string, file: string | "unresolved") => {
         for (const part of clause.split(",")) {
@@ -149,11 +277,10 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           if (m) addBare(m[2] ?? m[1], file === "unresolved" ? file : [{ path: file, name: m[1] }]);
         }
       };
-      for (const m of code.matchAll(/\bimport\s+(?!type\s)([\w$*{}\s,]{1,2000}?)\s*from\s*(["'])([^"'\n]{1,500})\2/g)) {
-        if (!live(masked, m.index!)) continue;
-        const f = jsResolve(path, m[3]);
+      for (const m of jsImports(code, masked)) {
+        const f = jsResolve(path, m.spec);
         if (f === null) continue;
-        let clause = m[1].trim();
+        let clause = m.clause.trim();
         const br = /\{([^}]*)\}/.exec(clause);
         if (br) { names(br[1], f); clause = clause.replace(br[0], ""); }
         const ns = /\*\s*as\s+([A-Za-z_$][\w$]*)/.exec(clause);
@@ -168,6 +295,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         if (m[1] !== undefined) names(m[1], f);
         else if (m[2]) addNs(m[2], f === "unresolved" ? f : [f]);
         else if (f !== "unresolved") L.star.push(f);
+        else L.unresolvedStar = true;
       }
       for (const m of code.matchAll(/\b(?:const|let|var)\s+(\{[^}]{0,2000}\}|[A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*(["'])([^"'\n]{1,500})\2\s*\)/g)) {
         if (!live(masked, m.index!)) continue;
@@ -187,7 +315,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         for (const part of m[3].replace(/[()]/g, "").split(",")) {
           const n = /^\s*([A-Za-z_]\w*|\*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part);
           if (!n) continue;
-          if (n[1] === "*") { if (file && file !== "unresolved") L.star.push(file); continue; }
+          if (n[1] === "*") { if (file && file !== "unresolved") L.star.push(file); else if (file === "unresolved") L.unresolvedStar = true; continue; }
           const local = n[2] ?? n[1];
           // `from . import db` / `from .pkg import mod`: a submodule is a module, called as `db.find(x)`
           const sub = pkgDir !== null ? pyMod(pkgDir, n[1]) : null;
@@ -197,10 +325,11 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         }
       }
       for (const m of masked.matchAll(/^[ \t]*import[ \t]+([\w.]+)(?:[ \t]+as[ \t]+([A-Za-z_]\w*))?[ \t]*$/gm)) {
-        if (!m[2] && m[1].includes(".")) continue; // `import a.b` is called as `a.b.f(x)`: not read (no such call shape here)
+        // XW33 item 3: `import a.b` is called as `a.b.f(x)`: the dotted name is the qualifier (and `a` the package)
         const f = pyAbs(path, m[1]);
         if (f === null) continue;
         addNs(m[2] ?? m[1], f === "unresolved" ? f : [f]);
+        if (!m[2] && m[1].includes(".")) { const top = m[1].split(".")[0]; const t = pyAbs(path, top); if (t && t !== "unresolved" && !L.ns.has(top)) addNs(top, [t]); }
       }
     } else if (lang === "go") {
       L.siblings.push(...goPkgFiles(dirOf(path)).filter((p) => p !== path));
@@ -209,9 +338,20 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         const block = (s: string) => { for (const m of s.matchAll(/(?:^|\n)[ \t]*(?:([A-Za-z_]\w*|\.)[ \t]+)?"([^"\n]{1,300})"/g)) one(m[1], m[2]); };
         const one = (alias: string | undefined, spec: string) => {
           if (spec !== mod.name && !spec.startsWith(mod.name + "/")) return;
+          if (alias === "_") return; // a blank import binds no name
           const dir = join(mod.root, spec.slice(mod.name.length + 1));
           const fs = dir === null ? [] : goPkgFiles(dir);
-          const local = alias && alias !== "." && alias !== "_" ? alias : spec.slice(spec.lastIndexOf("/") + 1);
+          // XW33 item 4: a dot import puts the package's names in scope, like a wildcard
+          if (alias === ".") { if (fs.length) L.star.push(...fs); else L.unresolvedStar = true; return; }
+          // no alias: the name is the target's `package X` clause (`.../v2` or `go-utils` may declare `package utils`)
+          let local = alias;
+          if (!local) for (const p of fs) { const pk = /^[ \t]*package[ \t]+([A-Za-z_]\w*)/m.exec(textOf(p) ?? "")?.[1]; if (pk) { local = pk; break; } }
+          if (!local) {
+            // unreadable: the last path segment, and (Go's convention for `/v2`) the one before a version suffix
+            const segs = spec.split("/"), last = segs[segs.length - 1];
+            local = /^v\d+$/.test(last) && segs.length > 1 ? segs[segs.length - 2] : last;
+            local = local.replace(/^go-/, "").replace(/[^\w]/g, "_");
+          }
           addNs(local, fs.length ? fs : "unresolved");
         };
         for (const m of code.matchAll(/\bimport[ \t]*\(([^)]{0,20000})\)/g)) if (live(masked, m.index!)) block("\n" + m[1]);
@@ -223,6 +363,8 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         const rel = m[2].replace(/^\//, "");
         const f = [join(dirOf(path), rel), norm(rel)].find((p) => p !== null && paths.has(p));
         if (f) L.siblings.push(f);
+        // XW33 item 2: a project file that cannot be read (never Composer's vendor/ autoloader: a library)
+        else if (!/(^|\/)vendor\/|autoload/.test(rel)) L.unresolvedStar = true;
       }
     } else if (lang === "ruby") {
       for (const m of code.matchAll(/\brequire_relative[ \t(]*(["'])([^"'\n]{1,300})\1/g)) {
@@ -230,18 +372,58 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         const s = join(dirOf(path), m[2]);
         const f = s === null ? undefined : [s, `${s}.rb`].find((p) => paths.has(p));
         if (f) L.siblings.push(f);
+        else L.unresolvedStar = true; // XW33 item 2
+
       }
     }
     return L;
   }
 
   const linked = new WeakSet<HelperFile>();
+  const linksOf = new WeakMap<HelperFile, () => Links>();
+  /** a name declared in a file other than as a function the index reads (a class, a type, a value binding): the
+   *  follower decides (a type is inert, a value is listed) */
+  const declCache = new WeakMap<HelperFile, Map<string, boolean>>();
+  const declares = (f: HelperFile, name: string): boolean => {
+    let m = declCache.get(f); if (!m) declCache.set(f, (m = new Map()));
+    let v = m.get(name);
+    if (v === undefined) {
+      const n = name.replace(/\$/g, "\\$");
+      v = new RegExp(`(?:^|[^\\w$.])(?:class|interface|type|struct|const|let|var|def)[ \\t]+${n}(?![\\w$])|(?:^|[^\\w$.])exports\\.${n}[ \\t]*=|^${n}[ \\t]*=(?!=)`, "m").test(f.masked);
+      m.set(name, v);
+    }
+    return v;
+  };
+  /** XW33 item 2: the files reachable through wildcards / same-package / required files that hold `name`, following
+   *  their own wildcards (a barrel of barrels, an include of an include), each file once. */
+  const poolSearch = (pool: string[], name: string, lang: SinkLang, seen: Set<string>, depth: number, acc: { found: { file: HelperFile; name: string }[]; unres: boolean }): "over_budget" | "unresolved" | null => {
+    for (const p of pool) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      const f = open(p, lang);
+      if (typeof f === "string") return f;
+      if (definesName(f, lang, name) || declares(f, name)) { acc.found.push({ file: f, name }); continue; }
+      const sub = linksOf.get(f)?.();
+      if (!sub) continue;
+      // re-exported by name from yet another file: the follower takes that hop through this file's own link
+      if (sub.bare.has(name)) { acc.found.push({ file: f, name }); continue; }
+      if (sub.unresolvedStar) acc.unres = true;
+      const next = [...sub.star, ...sub.siblings];
+      if (next.length) {
+        if (depth >= 6) { acc.unres = true; continue; }
+        const r = poolSearch(next, name, lang, seen, depth + 1, acc);
+        if (r) return r;
+      }
+    }
+    return null;
+  };
   return {
     attach(hf, path, lang) {
       if (linked.has(hf) || !["js", "python", "go", "php", "ruby"].includes(lang)) return;
       linked.add(hf);
       let L: Links | null = null;
       const get = () => (L ??= parse(hf, path, lang));
+      linksOf.set(hf, get);
       // nsNames is read before any link call: parse now (cheap, linear regexes over one file)
       hf.nsNames = get().nsNames;
       /** the files in `ps` that define `name`; "over_budget" / "unresolved" when one cannot be opened */
@@ -305,12 +487,16 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           }
           return out;
         }
-        // a wildcard (`export * from`, `from .x import *`) or a same-package / required file: only when it defines it
+        // a wildcard (`export * from`, `from .x import *`, a Go dot import) or a same-package / required file: only when
+        // it (or a file it pulls in the same way) holds the name; when one of them cannot be read, a name found nowhere
+        // that is not a built-in is "unresolved" (listed when it carries input)
         const pool = [...l.star, ...l.siblings];
-        if (!pool.length) return undefined;
-        const d = definers(pool, name);
-        if (typeof d === "string") return d;
-        return d.length ? d.map((file) => ({ file, name })) : undefined;
+        if (!pool.length && !l.unresolvedStar) return undefined;
+        const acc = { found: [] as { file: HelperFile; name: string }[], unres: l.unresolvedStar };
+        const r = poolSearch(pool, name, lang, new Set([path]), 0, acc);
+        if (r) return r;
+        if (acc.found.length) return acc.found;
+        return acc.unres && !isBuiltin(lang, name) ? "unresolved" : undefined;
       };
     },
   };

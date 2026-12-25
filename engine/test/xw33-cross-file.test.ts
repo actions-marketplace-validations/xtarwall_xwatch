@@ -46,10 +46,11 @@ test("js: alias, namespace, default, require, a .js specifier for a .ts file, a 
   for (const [head, call, more] of cases) assert.deepEqual(at(mapFiles([pkg, js(head, call), ...more])), { kinds: ["cmd_injection"], skipped: [] }, head);
 });
 test("js: a project import that cannot be read is listed, never silent", () => {
-  // the file is missing; the name is not a function the reader can line up (an arrow export); an alias with no config
+  // the file is missing; the name is not a function the reader can line up (a value); an alias with no config
   const cases: [string, F[]][] = [
     [`import { runPing } from "./lib/missing";`, []],
-    [`import { runPing } from "./lib/net";`, [{ path: "src/lib/net.js", text: `export const runPing = (host) => require("child_process").execSync("ping " + host);\n` }]],
+    // (an arrow export is read since XW33B: a value the reader cannot line up stays listed)
+    [`import { runPing } from "./lib/net";`, [{ path: "src/lib/net.js", text: `export const runPing = makeRunner("ping");\n` }]],
     [`import { runPing } from "@/lib/net";`, []],
   ];
   for (const [head, more] of cases) assert.deepEqual(at(mapFiles([pkg, js(head, "runPing(h)"), ...more])).skipped, ["calls_unread"], head);

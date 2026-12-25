@@ -2,16 +2,26 @@
 
 ## Unreleased
 
+- Mapper (XW33 review round): tsconfig / jsconfig are now read by the real repo scan (before, only tests saw them, so
+  `paths` aliases never resolved in production), as JSONC (string-aware comment and trailing-comma removal) with a
+  relative `extends` followed; a config that cannot be read lists a non-dependency, non-built-in specifier. A wildcard
+  import / re-export, Go dot import, or PHP / Ruby required file that is missing now lists a call it may define
+  (built-ins and the Composer autoloader excepted), and wildcards of wildcards are followed. Python `import a.b` called
+  as `a.b.f(x)` is followed. Go imports are named by the target's `package` clause; dot imports work like wildcards.
+  The JS import reader is a bounded scanner (the old regex took over 20 s on an `import` followed by 200 KB of blanks).
+  Ruby calls without brackets (`run_ping h`) and ambiguous ones (`run_ping -h`) reach methods in `require_relative`
+  files. A type of the same name no longer hides a value; a class whose constructor makes calls is followed (one that
+  only stores values stays inert). JS / TS helpers written as `const f = (x) => ..`, `const f = function (x) {..}` or
+  `exports.f = ..` are followed in the same file and across files.
 - Mapper (XW33): request input handed to a helper in **another file of the same project** is now followed, up to 2
   file hops from the handler and within the existing helper budget (8 bodies, 3 deep per handler) plus a per-scan
   cross-file budget (256 files, 16 MB). Resolved: JS / TS imports, `require`, barrel re-exports and tsconfig `paths`
   aliases; Python relative and package-local imports; Go same-package files and same-module packages; PHP `require` /
   `include` of a literal path; Ruby `require_relative`. Before, such a call was silently not read. A project import
-  that cannot be read (missing file, arrow-function or lambda export, unresolved alias) lists the route as
+  that cannot be read (missing file, a value or lambda export, unresolved alias) lists the route as
   calls_unread when the call carries input; past the hop limit or the scan budget it is over_budget. Library imports
   are unchanged. A method on an imported project object or class (`userRepo.findById(id)`, `UserRepo.find(uid)`) is
-  followed when that file defines it, else listed. PHP / Ruby: a required file missing from the repository is not listed
-  (built-ins cannot be told apart). Not yet: Java / Kotlin, C#, PHP PSR-4 classes, Rust modules.
+  followed when that file defines it, else listed. Not yet: Java / Kotlin, C#, PHP PSR-4 classes, Rust modules.
 - Mapper: compound writes and the multi-statement SQL reading now share one rule for when a statement goes on past a
   line break. A ternary split over lines (`x ?\n a :\n b`, `x\n ? a\n : b`), `??`, and more trailing operators
   (`-`, `*`, `%`, `^`, `=`, `<`, `=>`) or a leading `&&` / `->` now keep reading; before, input on a later line was

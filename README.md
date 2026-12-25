@@ -298,25 +298,31 @@ The app check (`xwatch check`) reads each route handler's own code and the helpe
 (a fixed budget), including helpers in **other files of the same project**, up to 2 file hops from the handler, when
 the helper is reached through:
 - **JavaScript / TypeScript:** `import { f } from "./x"` (also `as`, default, `* as ns`), `require("./x")`, barrel
-  re-exports (`export { f } from`, `export * from`), tsconfig / jsconfig `paths` aliases such as `@/lib/db`, and a
-  `.js` specifier for a `.ts` file;
+  re-exports (`export { f } from`, `export * from`, barrels of barrels), tsconfig / jsconfig `paths` aliases such as
+  `@/lib/db` (comments, trailing commas and a relative `extends` are read), a `.js` specifier for a `.ts` file, and
+  helpers written as `export const f = (x) => ..`, `const f = function (x) {..}` or `exports.f = ..` (in the same file
+  too);
 - **JavaScript / TypeScript and Python, objects and classes:** a method called on an imported project object or class
   (`userRepo.findById(id)`, `UserRepo.find(uid)`) is followed when that file defines it as a function or method, else
   listed;
 - **Python:** relative imports (`from .x import f`, `from ..pkg.x import f`, `from . import x`), imports of a package
-  inside the project (`from pkg.x import f`, `import pkg.x as x`) and `from .x import *`;
-- **Go:** functions in the other files of the same package, and packages of the same module (`go.mod`);
+  inside the project (`from pkg.x import f`, `import pkg.x as x`, `import pkg.x` called as `pkg.x.f(..)`) and
+  `from .x import *` (also through another wildcard);
+- **Go:** functions in the other files of the same package, and packages of the same module (`go.mod`), named by
+  their `package` clause, and `.` dot imports;
 - **PHP:** functions in a file pulled in with `require` / `include` (`_once` too) of a literal path;
-- **Ruby:** methods in a file pulled in with `require_relative`.
+- **Ruby:** methods in a file pulled in with `require_relative`, with or without brackets (`run_ping h`).
 
-For JS / TS, Python and Go, a project import that cannot be read (a missing file, an `export const f = () => ..` arrow function or a lambda, a
-`@/` alias no config resolves) is listed under "Not assessed" (calls_unread) when the call carries request input; a
-chain past 2 file hops, or past the scan's cross-file budget (256 files, 16 MB), is listed as over_budget. A class
-from another file is treated like a class in the same file (its constructor is not followed). Library imports are not
-followed. For PHP and Ruby a required file that is not in the repository is not listed (a call to it cannot be told
-apart from a built-in function). Not followed across files yet: Java / Kotlin same-package classes, C# same-namespace classes, PHP classes
-autoloaded through composer.json PSR-4, Rust modules, Ruby bare calls without brackets, and method calls on an instance created in the handler
-(`repo = new Repo(); repo.find(id)`).
+A project import that cannot be read (a missing file, a value or lambda the reader cannot line up, a `@/` alias no
+config resolves, a non-dependency package name when the tsconfig itself cannot be read) is listed under "Not assessed"
+(calls_unread) when the call carries request input; so is a call that a wildcard, a Go dot import, or a PHP / Ruby
+required file missing from the repository may define (language built-ins such as `len`, `trim` or `puts`, and the
+Composer autoloader, are not listed). A chain past 2 file hops, or past the scan's cross-file budget (256 files,
+16 MB), is listed as over_budget. A class from another file whose constructor (`constructor`, `__init__`,
+`__construct`) only stores values is inert; one whose constructor makes calls is followed like a helper. A type of the
+same name never hides a value. Library imports are not followed. Not followed across files yet: Java / Kotlin
+same-package classes, C# same-namespace classes, PHP classes autoloaded through composer.json PSR-4, Rust modules, and
+method calls on an instance created in the handler (`repo = new Repo(); repo.find(id)`).
 
 ## Add it to your coding agent
 
