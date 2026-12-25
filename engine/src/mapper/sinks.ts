@@ -196,8 +196,11 @@ function inputParams(code: string, masked: string, lang: SinkLang): string[] {
     if (lang === "python") name = /^\*{0,2}([A-Za-z_]\w*)/.exec(m)?.[1];
     else if (lang === "rust") name = /^(?:mut\s+)?(?:Query|Path|Json|Form)\s*\(\s*(?:mut\s+)?([A-Za-z_]\w*)\s*\)/.exec(m)?.[1] ?? (/^(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*(?:web::)?(?:Query|Path|Json|Form)\b/.exec(m)?.[1]);
     else if (lang === "jvm") name = /@(?:RequestParam|PathVariable|RequestBody|RequestHeader|QueryParam|PathParam|FormParam)\b[\s\S]*?\b([A-Za-z_]\w*)\s*(?::[^,]*)?$/.exec(m)?.[1] ?? (/^(?:final\s+)?String\s+([A-Za-z_]\w*)$/.exec(m)?.[1]);
-    else if (lang === "dotnet") name = /^(?:\[From(?:Query|Body|Route|Form|Header)[^\]]*\]\s*)?(?:string|int|long|Guid|[A-Z]\w*Dto|[A-Z]\w*Request)\??\s+([A-Za-z_]\w*)\s*(?:=.*)?$/.exec(m)?.[1];
-    if (name && !NOT_INPUT.has(name)) out.push(name);
+    else if (lang === "dotnet") name = /^(?:\[(?:From(?:Query|Body|Route|Form|Header)|AsParameters)[^\]]*\]\s*)?(?:string|int|long|Guid|[A-Z]\w*Dto|[A-Z]\w*Request|IQueryCollection|IFormCollection)\??\s+([A-Za-z_]\w*)\s*(?:=.*)?$/.exec(m)?.[1];
+    // XW38: C# names its parameter types, so the type alone says what is input: a minimal-API `(HttpRequest req)` (or a
+    // `PingRequest request` DTO) is input whatever it is called (the untyped-language NOT_INPUT names dropped `req`,
+    // `request`, `r`, `ctx`: `req.Query["host"]` reached a sink with no hit and no listing)
+    if (name && (lang === "dotnet" || !NOT_INPUT.has(name))) out.push(name);
   }
   return out;
 }
@@ -1170,6 +1173,10 @@ export interface HelperFile {
   libBase?: (name: string, ns?: string) => boolean;
   /** XW37C: the file was too large to prepare (code / masked are empty): its same-file helpers cannot be read */
   blind?: boolean;
+  /** XW38 (0.2.10 item 7): the file could not be read again or prepared (the read or the lexer threw): nothing about its
+   *  helpers or links is known, so any call in the handler (bare or qualified, input or not: a same-file helper may read
+   *  the request itself) lists the route as calls_unread */
+  unreadable?: boolean;
 }
 export type XLink = { file: HelperFile; name: string }[] | "unresolved" | "over_budget";
 /** cross-file hops followed from the handler's file (handler file -> helper file -> its helper file); a tainted call
@@ -2050,14 +2057,34 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
 /** XW33: a module-qualified call (`db.findUser(id)`, `repo.find(uid)`, Go `store.Get(id)`, `Helpers::run(x)`). */
 const QCALL_DOTTED = /(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*){1,8})\.([A-Za-z_]\w*)[ \t]*\(/g;
 const QCALL = /(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*(?:\.|::)[ \t]*([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
-/** XW37C: C# also calls an injected field through `this.` and `?.` (`this._svc.Run(h)`, `_svc?.Run(h)`, `this._svc?.Run(h)`) */
-const QCALL_CS = /(?<![\w$.>:])(?:this[ \t]*\.[ \t]*)?([A-Za-z_$][\w$]*)[ \t]*(?:\??\.|::)[ \t]*([A-Za-z_$][\w$]*)\s*\(/g;
+/** XW37C: C# also calls an injected field through `this.` and `?.` (`this._svc.Run(h)`, `_svc?.Run(h)`, `this._svc?.Run(h)`).
+ *  XWATCH-0.2.10 item 3 (XW38): the receiver and method of a C# qualified call, before its `(` is lined up by
+ *  csOpenAfter: the null-forgiving `!.` (`_svc!.Run(h)`), a receiver and `.` on separate lines (`_svc⏎    .Run(h)`, one
+ *  line break on each side of the `.`) and generic arguments (`_svc.Run<string>(h)`, `_svc?.Run<T>(h)`) were silent. A
+ *  receiver split over more lines (`_svc⏎⏎    .Run(h)`) is not a qualified call here; it was not one on 0.2.9 either. */
+const QNAME_CS = /(?<![\w$.>:])(?:this[ \t]*(?:\r?\n[ \t]*)?\.[ \t]*(?:\r?\n[ \t]*)?)?([A-Za-z_$][\w$]*)[ \t]*(?:\r?\n[ \t]*)?(?:!?\??\.|::)[ \t]*(?:\r?\n[ \t]*)?([A-Za-z_$][\w$]*)(?![\w$])/g;
+/** C# qualified calls in `m` as { index, recv, name, open }: one regex pass plus a bounded scan per name (linear). */
+function* csQualifiedCalls(m: string): Generator<{ index: number; recv: string; name: string; open: number }> {
+  for (const q of m.matchAll(QNAME_CS)) {
+    // blanks (a masked comment is blanks) before `<` / `(` and after `>` are skipped with no cap, as `\s*\(` did: linear,
+    // as matches never overlap and each blank run is read from the one name or `>` before it
+    const open = csOpenAfter(m, q.index! + q[0].length, MAX_HANDLER_BYTES, true);
+    if (open >= 0) yield { index: q.index!, recv: q[1], name: q[2], open };
+  }
+}
 
 function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, masked: string, lang: SinkLang, file: HelperFile): SinkResult {
   const ix0 = indexOf(file, lang);
   // XW37C: a file that cannot be indexed (over 4 x MAX_HANDLER_BYTES, or its texts do not line up) hides its same-file
   // helpers: a bare call in the handler whose arguments carry input is then listed (over_budget), never silent
   let blind = false;
+  if (file.unreadable) {
+    for (const m of masked.matchAll(/(?<![\w$])([A-Za-z_$][\w$]*)[ \t]*(?:<[^<>()\n]{0,200}>[ \t]*)?\(/g)) {
+      if (NOT_NAME.has(m[1])) continue;
+      return { ...own.res, skipped: own.res.skipped ?? "calls_unread" };
+    }
+    return own.res;
+  }
   if (!ix0 || file.blind) {
     const t = own.ctx.table;
     for (const m of masked.matchAll(/(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*\(/g)) {
@@ -2215,13 +2242,16 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (ctx.carries({ code: bodyCode.slice(m.index!, e), masked: bodyMasked.slice(m.index!, e) })) { over = true; break; }
     }
     // XW33: a module-qualified call into another project file (`db.findUser(id)`, `from . import repo; repo.find(uid)`)
-    if (sc.file.link && sc.file.nsNames?.size) for (const m of bodyMasked.matchAll(lang === "dotnet" ? QCALL_CS : QCALL)) {
+    const qcalls: Iterable<{ recv: string; name: string; open: number }> = !(sc.file.link && sc.file.nsNames?.size) ? []
+      : lang === "dotnet" ? csQualifiedCalls(bodyMasked)
+      : (function* () { for (const m of bodyMasked.matchAll(QCALL)) yield { recv: m[1], name: m[2], open: m.index! + m[0].length - 1 }; })();
+    for (const m of qcalls) {
       if (work < 0) return;
-      if (!sc.file.nsNames.has(m[1])) continue;
-      const open = m.index! + m[0].length - 1, end = table[open];
+      if (!sc.file.nsNames!.has(m.recv)) continue;
+      const open = m.open, end = table[open];
       work -= 1 + (end > open ? end - open : Math.min(4000, bodyMasked.length - open));
       if (work < 0) { over = true; return; }
-      const r = lookup(m[2], sc, m[1]);
+      const r = lookup(m.name, sc, m.recv);
       if (r === undefined) continue;
       if (typeof r === "string") { notFollowed(r, ctx, bodyCode, bodyMasked, open, end); continue; }
       const args = end > open ? callArgs(bodyCode, bodyMasked, open, table) : null;
