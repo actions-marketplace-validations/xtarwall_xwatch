@@ -26,13 +26,23 @@ export interface CsSource extends Source {
    *  up to an alignment `,` or a format `:` at the hole's top level, never the closing braces). `unsure` = something
    *  C# would reject or this lexer cannot line up (a hole that never closes, an opening brace run of twice the dollars
    *  or more, a short closing run in a `$$` hole, a regular string or a format clause that ends at a line break, a
+   *  line break in any format clause, an unescaped quote in a non-raw format clause (XW25: `\"` in a regular one and
+   *  `""` in a verbatim one are escapes, read as text), two or more dollars without raw quotes, a
    *  raw string closed by too many quotes, the file ending inside it): the caller then reads the whole literal as
    *  unsure text (listed when it carries input), never its holes. Holes of strings nested in a hole are part of that
    *  hole's code (found when the hole is read as code of its own). */
   tpls: CsTpl[];
 }
 
-export interface CsTpl { start: number; end: number; holes: [number, number][]; unsure: boolean }
+/** `to` (XW25): where an unsure literal's listed text ends when that is past `end` (a quote that ends a string inside a
+ *  format clause: the rest of its line is listed too, fail closed; the lexer itself resumes at `end`). */
+export interface CsTpl { start: number; end: number; holes: [number, number][]; unsure: boolean; to?: number }
+
+/** XW25 (review item 3): a C# line terminator: LF, CR, U+0085, U+2028, U+2029. A `//` comment and a regular string
+ *  end at any of them. */
+export function isCsNl(ch: string | undefined): boolean {
+  return ch === "\n" || ch === "\r" || ch === "\u0085" || ch === " " || ch === " ";
+}
 
 /** Does [a, b) overlap a conditional range? (a file has few, so a plain loop) */
 export function condIn(src: CsSource, a: number, b: number): boolean {
@@ -65,13 +75,14 @@ export function prepareCs(text: string): CsSource {
     for (let k = a; k < b && k < n; k++) if (text[k] !== "\n") { masked[k] = both ? " " : "x"; if (both) code[k] = " "; }
   };
   /** a string opener at `q` (a `"`), with its `$` / `@` prefix starting at `p`. */
-  const opener = (p: number, q: number): { ctx: StrCtx; len: number } => {
+  /** `bad` (XW25, review item 4): two or more dollars without raw quotes (`$$"{{x}}"`), which C# rejects */
+  const opener = (p: number, q: number): { ctx: StrCtx; len: number; bad: boolean } => {
     const pre = text.slice(p, q);
     const dollars = (pre.match(/\$/g) ?? []).length;
     let quotes = 0;
     while (q + quotes < n && text[q + quotes] === '"') quotes++;
-    if (quotes >= 3) return { ctx: { kind: "str", verbatim: false, raw: quotes, dollars }, len: q - p + quotes };
-    return { ctx: { kind: "str", verbatim: pre.includes("@"), raw: 0, dollars }, len: q - p + 1 };
+    if (quotes >= 3) return { ctx: { kind: "str", verbatim: false, raw: quotes, dollars }, len: q - p + quotes, bad: false };
+    return { ctx: { kind: "str", verbatim: pre.includes("@"), raw: 0, dollars }, len: q - p + 1, bad: dollars > 1 };
   };
   const prefixStart = (q: number) => {
     let p = q;
@@ -121,7 +132,8 @@ export function prepareCs(text: string): CsSource {
   while (i < n) {
     const c = text[i];
     if (c === "#" && atLineStart(i)) { i = directive(i); continue; }
-    if (c === "/" && text[i + 1] === "/") { let e = i; while (e < n && text[e] !== "\n") e++; blank(i, e, true); i = e; continue; }
+    // XW25 (review item 3): a `//` comment ends at any line terminator (a bare CR, U+0085, U+2028, U+2029 too)
+    if (c === "/" && text[i + 1] === "/") { let e = i; while (e < n && !isCsNl(text[e])) e++; blank(i, e, true); i = e; continue; }
     if (c === "/" && text[i + 1] === "*") { const e = text.indexOf("*/", i + 2); const end = e < 0 ? n : e + 2; blank(i, end, true); i = end; continue; }
     if (c === "'") { const e = charEnd(i); if (e > i + 1) blank(i + 1, e - 1, false); i = e; continue; }
     if (c !== '"') { i++; continue; }
@@ -135,7 +147,9 @@ export function prepareCs(text: string): CsSource {
     let hasExpr = false;
     let bodyEnd = n;
     // 0.2.9 item 9 (XW24): the outermost literal's hole spans, and whether anything in it could not be lined up
-    let unsure = false;
+    let unsure = first.bad;
+    /** XW25: the end of the line where a string ended on a quote inside a format clause (listed up to there) */
+    let listTo = -1;
     const holes: [number, number][] = [];
     const pushHole = (s: StrCtx, at: number) => {
       stack.push({ kind: "hole", depth: 0, par: 0, fmt: false, at, exprEnd: -1, outer: stack.length === 1, dollars: s.dollars, raw: s.raw > 0, regular: !s.raw && !s.verbatim });
@@ -174,9 +188,10 @@ export function prepareCs(text: string): CsSource {
         if (top.verbatim) {
           if (d === '"') { if (text[j + 1] === '"') { j += 2; continue; } j++; endStr(j - 1); continue; }
         } else {
-          if (d === "\\") { if (text[j + 1] === "\n") { unsure = true; j++; endStr(j); continue; } j += 2; continue; }
+          if (d === "\\") { if (isCsNl(text[j + 1])) { unsure = true; j++; endStr(j); continue; } j += 2; continue; }
           if (d === '"') { j++; endStr(j - 1); continue; }
-          if (d === "\n") { unsure = true; endStr(j); continue; } // unterminated: ends at the line (C# rejects it)
+          // unterminated: ends at the line (C# rejects it); any C# line terminator (XW25, review item 3)
+          if (isCsNl(d)) { unsure = true; endStr(j); continue; }
         }
         if (top.dollars && d === "{") { if (text[j + 1] === "{") { j += 2; continue; } j++; pushHole(top, j); continue; }
         j++; continue;
@@ -190,12 +205,31 @@ export function prepareCs(text: string): CsSource {
           closeHole(top, j, Math.max(1, Math.min(r, top.dollars)));
           continue;
         }
-        // a line break in a regular string's format clause, or a quote in a non-raw one, ends the string (rejected)
-        if ((d === "\n" && top.regular) || (d === '"' && !top.raw)) { unsure = true; stack.pop(); if (d === '"') j++; endStr(d === '"' ? j - 1 : j); continue; }
+        // XW25 (review item 1): escapes are read as C# reads them. A regular string's format clause processes escapes:
+        // `\` pairs with the next character (`{d:a\"b}` is an escaped quote, `{ts:hh\\:mm}` a backslash); `\{` / `\}`
+        // are not C# escapes (rejected: unsure, still paired); `\` before a line break, or a line break, ends the string
+        if (top.regular) {
+          if (d === "\\") {
+            if (isCsNl(text[j + 1])) { unsure = true; stack.pop(); j++; endStr(j); continue; }
+            if (text[j + 1] === "{" || text[j + 1] === "}") unsure = true;
+            j += 2; continue;
+          }
+          if (isCsNl(d)) { unsure = true; stack.pop(); endStr(j); continue; }
+        } else if (isCsNl(d)) { unsure = true; j++; continue; } // review item 4: a line break in a verbatim / raw format clause (rejected)
+        if (d === '"' && !top.raw) {
+          // a verbatim string's `""` is a doubled, escaped quote: text
+          if (!top.regular && text[j + 1] === '"') { j += 2; continue; }
+          // only an unescaped quote ends the string (rejected): unsure, and the rest of its line is listed too, since
+          // the text after this false end is read with code and text swapped (fail closed)
+          unsure = true; stack.pop(); j++; endStr(j - 1);
+          let e = j; while (e < n && !isCsNl(text[e])) e++;
+          if (e > listTo) listTo = e;
+          continue;
+        }
         j++; continue;
       }
       // the expression: code, with comments, brackets and nested strings / chars
-      if (d === "/" && text[j + 1] === "/") { while (j < n && text[j] !== "\n") j++; continue; }
+      if (d === "/" && text[j + 1] === "/") { while (j < n && !isCsNl(text[j])) j++; continue; }
       if (d === "/" && text[j + 1] === "*") { const e = text.indexOf("*/", j + 2); j = e < 0 ? n : e + 2; continue; }
       if (d === "(" || d === "[") { top.par++; j++; continue; }
       if (d === ")" || d === "]") { if (top.par > 0) top.par--; else unsure = true; j++; continue; }
@@ -212,12 +246,12 @@ export function prepareCs(text: string): CsSource {
       // qualifier). An alignment `,` stays in the expression (`h,10` reads as code just the same; `F<A, B>(h)` is a call)
       if (d === ":" && top.depth === 0 && top.par === 0 && text[j + 1] !== ":" && text[j - 1] !== ":") { top.exprEnd = j; top.fmt = true; j++; continue; }
       if (d === "'") { j = charEnd(j); continue; }
-      if (d === '"') { const p = prefixStart(j); const o = opener(p, j); stack.push(o.ctx); j = p + o.len; continue; }
+      if (d === '"') { const p = prefixStart(j); const o = opener(p, j); if (o.bad) unsure = true; stack.push(o.ctx); j = p + o.len; continue; }
       j++;
     }
     const end = Math.min(j, n);
     if (stack.length) { bodyEnd = end; unsure = true; if (end >= n) broken.push(start); }
-    if (first.ctx.dollars) tpls.push({ start, end, holes, unsure });
+    if (first.ctx.dollars) tpls.push(listTo > end ? { start, end, holes, unsure, to: Math.min(listTo, n) } : { start, end, holes, unsure });
     blank(bodyStart, bodyEnd, false);
     let value = text.slice(bodyStart, bodyEnd);
     if (first.ctx.verbatim) value = value.replace(/""/g, '"');

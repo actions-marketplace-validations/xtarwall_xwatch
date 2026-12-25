@@ -21,11 +21,24 @@
 - Mapper (C#): interpolation holes now come from the C# lexer instead of a character walk. Regular `$""`, verbatim
   `$@""`, raw `$""".."""` and multi-dollar raw `$$"""..{{RunPing(h)}}.."""` strings are read (CRLF too); comments inside a
   hole are blanked before it is read, so `{ /* }} */ RunPing(h) }` and `{RunPing /* c */ (h)}` are hits; a format clause
-  (`{d:yyyy//MM}`) is text, never a comment. A literal the lexer cannot line up (a hole that never closes, a brace run
-  C# rejects, a string ending at a line break) is listed when it carries input or names a same-file helper.
-- Mapper (C#): a call qualified by a type or receiver (`Svc.Ping()`, `_svc?.RunPing(h)`, `global::Svc.RunPing(h)`) to a
-  helper defined in the same file is now followed like a bare call, in templates and in plain code. Before, it was
-  never followed, so an argument-less helper that reads the request itself, or a tainted argument to one, was silent.
+  (`{d:yyyy//MM}`) is text, never a comment, and its escapes are read as C# reads them: `\"` in a regular `$"…"` and
+  `""` in a verbatim `$@"…"` are escaped quotes, so `$"{d:a\"b}"; Process.Start(cmd, h);` is a hit. A literal the lexer
+  cannot line up (a hole that never closes, a brace run C# rejects, a string ending at a line break, an unescaped quote
+  in a format clause) is listed when it carries input or names a same-file helper; a quote that ends a string inside a
+  format clause lists the rest of its line too.
+- Mapper (C#): a call qualified by a type or receiver (`Svc.Ping()`, `_svc?.RunPing(h)`, `_svc!.RunPing(h)`,
+  `global::Svc.RunPing(h)`) to a helper defined in the same file is now followed like a bare call, in templates and in
+  plain code, also with white space or a line break around the `.` (fluent `Svc⏎    .RunPing(h)`) and with explicit
+  generic arguments (`Svc.RunPing<string>(h)`, `Svc.Ping<int>()`, a bare `RunPing<string>(h)`). Generic helper
+  definitions (`string Gen<T>(T host)`) are found too. Before, such calls were never followed, so an argument-less
+  helper that reads the request itself, or a tainted argument to one, was silent.
+- Mapper (C#): a `//` comment ends at every C# line terminator (a bare CR, U+0085, U+2028, U+2029 as well as LF), and so
+  does a regular string. Before, code after a bare CR or U+2028 was read as comment text and never checked.
+- Mapper (C#): two kinds of invalid C# that hid text with no listing are now listed when they carry input: a
+  multi-dollar literal without raw quotes (`$$"{{RunPing(h)}}"`) and a line break inside any format clause. (Still on
+  the 0.2.9 list: a raw format clause that runs past the closing `"""` is read as text up to the next `}`.)
+- Mapper (C#): lexed C# bodies are reused between reads of the same helper or hole (about 2x faster on large helpers;
+  work budgets unchanged).
 - Mapper: after an interpolation that cannot be read, reading never skips text that was not listed (a second long
   interpolation in a CRLF Kotlin raw string is listed, not silent).
 - Mapper (Ruby): a call without brackets after another word is now read (`if run_ping h`, `unless run_ping h`,

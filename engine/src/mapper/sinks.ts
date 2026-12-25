@@ -1028,7 +1028,8 @@ const DEFS: Record<SinkLang, RegExp> = {
   js: /\bfunction[ \t]*\*?[ \t]+([A-Za-z_$][\w$]*)[ \t]*\(/g,
   // Kotlin `fun name(`, or a Java / C# method: a name after a return type (an identifier, `>` or `]`), body `{` after
   jvm: /\bfun[ \t]+(?:<[^>\n]{0,200}>[ \t]*)?(?:[\w.]+\.)?([A-Za-z_]\w*)[ \t]*\(|(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
-  dotnet: /(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
+  // XW25: a generic method (`string Gen<T>(T host)`, `T Run<T, U>(`) is a definition too
+  dotnet: /(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*(?:<[\w\s,.?\[\]:<>]{0,200}>[ \t]*)?\(/g,
 };
 const helperIndex = new WeakMap<HelperFile, Map<SinkLang, HelperIndex>>();
 
@@ -1324,15 +1325,25 @@ function balanced(m: string): boolean {
  *  is still a call). A literal the lexer is unsure of, or one whose masked text here does not match the lexer's (a
  *  text that does not start at code), is read whole as unsure text: listed when it carries input or names a same-file
  *  helper, never silent. Linear: one lexer pass over the text, plus one over each hole. */
+/** XW25 (review item 5): prepareCs results reused by text (a helper body read once per parameter set, a hole read again
+ *  as the code of the next level). Small and bounded: cleared past CS_LEX_CACHE entries; work budgets are unchanged. */
+const CS_LEX_CACHE = 32;
+const csLexCache = new Map<string, ReturnType<typeof prepareCs>>();
+function lexCs(t: string): ReturnType<typeof prepareCs> {
+  let p = csLexCache.get(t);
+  if (!p) { if (csLexCache.size >= CS_LEX_CACHE) csLexCache.clear(); p = prepareCs(t); csLexCache.set(t, p); }
+  return p;
+}
 function csTemplates(code: string, masked: string): Tpl[] {
   const out: Tpl[] = [];
-  const src = prepareCs(code);
+  const src = lexCs(code);
   const whole = (a: number, b: number) => { const t = code.slice(a, b); out.push({ code: t, masked: t, unsure: true }); };
   for (const t of src.tpls) {
-    if (t.unsure || masked.slice(t.start, t.end) !== src.masked.slice(t.start, t.end)) { whole(t.start, t.end); continue; }
+    // XW25: an unsure literal is listed through `to` when the lexer gives one (a quote that ended it in a format clause)
+    if (t.unsure || masked.slice(t.start, t.end) !== src.masked.slice(t.start, t.end)) { whole(t.start, Math.max(t.end, t.to ?? 0)); continue; }
     for (const [a, b] of t.holes) {
       const inner = code.slice(a, b);
-      const p = prepareCs(inner);
+      const p = lexCs(inner);
       if (p.code.length !== inner.length || p.broken.length) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
       if (PLAIN_TPL.test(p.code) || !CALLISH.test(p.code)) continue;
       if (!balanced(p.masked)) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
@@ -1486,8 +1497,15 @@ function rubyArgsEnd(m: string, table: Int32Array, from: number, code?: string, 
 }
 
 const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer", "new"]);
-/** 0.2.9 item 10 (XW24): a C# name called after `X.` / `X?.` / `X<T>.` / `x[i].` / `f().` (never `this.`, which CALL reads) */
-const CALL_QUAL_CS = /(?<=[\w\])>]\??\.)(?<!\bthis\.)([A-Za-z_]\w*)[ \t]*\(/g;
+/** 0.2.9 item 10 (XW24): a C# name called after `X.` / `X?.` / `X<T>.` / `x[i].` / `f().` (never `this.`, which CALL reads)
+ *  XW25 (review item 2): also after a null-forgiving `x!.` / `x!?.`, with white space or line breaks (a blanked comment
+ *  too) around the `.` (fluent `Svc⏎    .RunPing(h)`), and with explicit generic arguments before `(` (`X.M<T>(`,
+ *  `X.M<List<int>>(`). Every repetition is bounded and the lookahead runs first, so floods of white space, dots or `<`
+ *  stay linear. */
+const CS_GENERIC = String.raw`(?:\s{0,16}<[\w\s,.?\[\]:<>]{0,200}>)?`;
+const CALL_QUAL_CS = new RegExp(String.raw`(?=[A-Za-z_])(?<=[\w\])>][\s!]{0,64}\??\.\s{0,64})(?<!\bthis\.)([A-Za-z_]\w*)` + CS_GENERIC + String.raw`\s{0,16}\(`, "g");
+/** XW25: a bare C# call with explicit generic arguments (`RunPing<string>(h)`); CALL reads only `name(` */
+const CALL_GEN_CS = new RegExp(String.raw`(?<![\w$.>:])(?=[A-Za-z_])([A-Za-z_]\w*)\s{0,16}<[\w\s,.?\[\]:<>]{0,200}>\s{0,16}\(`, "g");
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
 /** PHP: any white space (line breaks, a blanked comment) may stand between a name and its `(` (XW14 fix 3). */
 const CALL_PHP = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
@@ -1527,7 +1545,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     // 0.2.9 item 10 (XW24): C# calls qualified by a type or a receiver (`Svc.Ping()`, `_svc?.RunPing(h)`,
     // `global::Svc.RunPing(h)`) to a same-file name are followed like bare ones (CALL skips a name after a `.`); an
     // unrelated `obj.Ping()` that shares the name is followed too (fail closed)
-    const callMatches = lang === "dotnet" ? [...bodyMasked.matchAll(CALL), ...bodyMasked.matchAll(CALL_QUAL_CS)] : bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL);
+    const callMatches = lang === "dotnet" ? [...bodyMasked.matchAll(CALL), ...bodyMasked.matchAll(CALL_QUAL_CS), ...bodyMasked.matchAll(CALL_GEN_CS)] :bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL);
     for (const m of callMatches) {
       if (work < 0) return;
       const defs = ix.byName.get(m[1]);
