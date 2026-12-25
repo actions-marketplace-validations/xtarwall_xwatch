@@ -2,22 +2,32 @@
 
 ## Unreleased
 
-- XW37 fix round (XW37B: automatic review items 1-3, 0.2.9 list items 30, 31). A base class that no project link names
-  is library code (not listed) only when it is known to be: a built-in, an `*Error` / `*Exception`, a name a library
-  import binds (JS `import { EventEmitter } from "events"`, `require("stream")`, PHP `use Vendor\Pkg\Base;` outside
-  the project's composer.json PSR-4 namespaces); any other base (`extends Mystery`, a project namespace that cannot be
-  read) is listed (calls_unread), as before XW37. TypeScript return-type annotations share one walk budget per file and
-  a 2,048-character cap each; past either, and at a `;` inside an open `<…>`, the helper is indexed with no body (a
-  tainted call is listed, never silent). C#: a controller route after an expression-bodied member of any length is
-  found (past ~250 continued lines every later route in the class was dropped with no coverage line, on 0.2.9 too);
-  an expression body with no `;` before the class closes lists the rest of the class (`unparsed_export`). Calls on an
-  injected field, property, constructor or primary-constructor parameter typed by a project type (`_svc.RunPing(h)`,
-  `this._svc.RunPing(h)`, `_svc?.RunPing(h)`) are followed into that type's files and, for a project interface or base,
-  into the classes deriving from it; a method found in none is listed. A partial class's other parts in other files
-  are read. When the linker's C# type table is partial (past 256 .cs files, its work budget, or an unreadable file),
-  a `Type.Method(` qualifier or a `using static` type missing from it (not a System / Microsoft / known framework
-  type) is listed instead of passed over. Still not followed: a method that the injected field's type does not define,
-  called through `?.` or `this.` (`_svc?.Missing(h)`, `this._svc.Missing(h)`: silent), and a same-file helper in a single source file over 1 MiB.
+- XW37 fix rounds (XW37B: automatic review items 1-3, 0.2.9 list items 30, 31; XW37C: automatic review items 4-10). A
+  base class that no project link names is library code (not listed) only when it is known to be: a built-in CLASS of
+  the language (PHP's get_declared_classes / interfaces / traits list, generated like the function list; JS globals;
+  Python's exact built-in types and exceptions; never the function list, so a PHP `extends Count` is listed, and never a
+  name suffix, so a bare `extends HttpException` or a project `AppException` is listed) or a name a library import
+  binds (JS `import { EventEmitter } from "events"`, `require("stream")`, Python `from flask.views import MethodView`,
+  PHP `use Vendor\Pkg\Base;` with positive evidence that the namespace is a dependency: a composer.lock package's
+  autoload namespace, a composer.json require / require-dev vendor or package name, or a known vendor such as
+  Illuminate or Symfony, compared case-insensitively). A namespace the project declares (composer.json PSR-4 / PSR-0
+  keys, any `namespace X;` line of its own files) is project code; with composer.json absent, unparsable or on classmap
+  / PSR-0, an unknown namespace is listed (calls_unread), as is any other base (`extends Mystery`). TypeScript
+  return-type annotations share one walk budget per file and a 2,048-character cap each; past either, and at a `;`
+  inside an open `<…>`, the helper is indexed with no body (a tainted call is listed, never silent). C#: a controller
+  route after an expression-bodied member of any length is found (past ~250 continued lines every later route in the
+  class was dropped with no coverage line, on 0.2.9 too); an expression body with no `;` before the class closes lists
+  the rest of the class (`unparsed_export`). Calls on an injected field, property, constructor or primary-constructor
+  parameter typed by a project type (`_svc.RunPing(h)`, `this._svc.RunPing(h)`, `_svc?.RunPing(h)`) are followed into
+  that type's files and, for a project interface or base, into the classes deriving from it; a method found in none is
+  listed, through `?.` and `this.` too. A project type named like a framework type (`Logger`, `Options`) is followed;
+  a name declared with several types (`Other s` in one method, a `Svc s` field) reaches all of their files. A partial
+  class's other parts in other files are read. When the linker's C# type table is partial (past 256 .cs files, its
+  work budget, or an unreadable file), a `Type.Method(` qualifier, a `using static` type or an injected field's type
+  missing from it (not a System / Microsoft / known framework or DI type such as ILogger or IConfiguration) is listed
+  instead of passed over. The C# base-class reader is a linear scanner (the regex it replaces was cubic on a long blank
+  run: a 1 MB file could stall the scan). A handler in a source file over 1 MiB (too large to index for helpers) lists
+  a bare call that carries input (over_budget) instead of passing it.
 
 - Silent-gap sweep (XW37, 0.2.9 list items 16, 17, 18, 20, 21, 25, 26, 27). TypeScript arrow helpers with a return-type
   annotation (`const f = (x: string): Promise<void> => ..`) are indexed, same file and across files (a call to one was
