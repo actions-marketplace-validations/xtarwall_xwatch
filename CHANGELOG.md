@@ -16,6 +16,14 @@
   to `case .. in X => y` or `rescue => e` inside a call argument no longer makes the argument a keyword-hash pair (it
   was routed to the wrong parameter and missed). New tests: a PHP statement cut in the SQL walk, and the bare-call
   chain walk's over-budget branch.
+  Final round (review of the walker): a chain is walked from its last link, so a chain longer than the line or
+  character cap, more than 4,000 blanks before its final operand, or the shared budget running out inside it still
+  records every target (before, the links past the cut were skipped and a template sink on the last target was
+  silent). Per-use statements tell a control-structure body (`if (..) {`, `for (..) {`, `else {`, Go `if x {`) from an
+  object / hash / initializer literal, closure, `match` or PHP `->{..}`: only a control body's `}` ends the statement
+  (`fill({ list: args }, req.query.h)` reads to the end of the call again, as on main), a write of a literal followed by
+  a continued line (`args[1] = { .. }⏎ + h`, `match (..) { .. }⏎ . $h`) reads that line, a literal running past the
+  window is a cut (listed), and a `}` whose `{` cannot be told reads on and lists the route if nothing is found.
 - Infrastructure (final fix round on the Pulumi YAML and IAM reading, fail closed): an invoker role
   (`roles/run.invoker`, `roles/cloudfunctions.invoker`) granted to `allUsers` / `allAuthenticatedUsers` on a whole
   project, folder or organization is a public-IAM finding again (it opens every service there); on one service or

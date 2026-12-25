@@ -32,6 +32,7 @@ function php(body: string, seed = true) {
   const at = src.indexOf("public function show"), end = src.lastIndexOf("\n}") + 1;
   return kinds(handlerSinks(p.code.slice(at, end), p.masked.slice(at, end), "php", { code: p.code, masked: p.masked }));
 }
+function go(src: string) { const p = prepare(src); return kinds(handlerSinks(p.code, p.masked, "go", { code: p.code, masked: p.masked })); }
 function js(src: string) { const p = prepare(src); return kinds(handlerSinks(p.code, p.masked, "js", { code: p.code, masked: p.masked })); }
 function rb(src: string) {
   const p = prepareRb(src), at = src.indexOf("def show");
@@ -170,4 +171,84 @@ test("item 8: the bare-call chain walk lists the route once the helper work budg
   assert.deepEqual(rb(unaligned(2000)), { kinds: [], skipped: "over_budget" });
   // twin: a few such lines stay under the budget (not listed: nothing carries input)
   assert.deepEqual(rb(unaligned(20)), QUIET);
+});
+
+/* ---------------- XW36B (REVIEW-AUTO-XW36 item 1): a cut chain still records every link ---------------- */
+
+const tpl = (v: string) => `require("child_process").execSync(${BT}${D}{${v}}${BT})`;
+test("XW36B item 1: a chain longer than the line cap writes its last target (JavaScript, a template sink)", () => {
+  const links = Array.from({ length: 40 }, (_, i) => `a${i} +=\n    `).join("");
+  // before: the chain was walked from its first link, cut at line 31, and every later link was skipped (silent)
+  assert.deepEqual(js(`function f(req) {\n  ${links}b += req.query.h;\n  ${tpl("b")};\n}`).kinds, ["cmd_injection"]);
+  // the first target still takes the input through the chain
+  assert.deepEqual(js(`function f(req) {\n  ${links}b += req.query.h;\n  ${tpl("a0")};\n}`).kinds, ["cmd_injection"]);
+  // quiet twin: the chain ends in a literal, input is read elsewhere
+  assert.deepEqual(js(`function f(req) {\n  ${links}b += "x";\n  let z = req.query.h;\n  ${tpl("b")};\n}`), QUIET);
+});
+
+test("XW36B item 1: a chain longer than the character cap writes its last target (PHP, a template sink)", () => {
+  const pad = "x".repeat(120);
+  const links = Array.from({ length: 40 }, (_, i) => `${D}v${i}_${pad} .=\n            `).join("");
+  // (the SQL walk reads each `.=` link on its own budget and lists the chain as over_budget, as on main)
+  assert.deepEqual(php(`${D}b = 'ping ';\n        ${links}${D}b .= ${D}h;\n        return shell_exec("x {${D}b}");`).kinds, ["cmd_injection"]);
+  assert.deepEqual(php(`${D}b = 'ping ';\n        ${links}${D}b .= 'x';\n        ${D}z = ${D}h;\n        return shell_exec("x {${D}b}");`).kinds, []);
+});
+
+test("XW36B item 1: more than 4000 blanks before the final operand of a chain", () => {
+  const gap = "\n" + " ".repeat(4500) + "\n    ";
+  assert.deepEqual(js(`function f(req) {\n  a += b +=${gap}req.query.h;\n  ${tpl("b")};\n}`).kinds, ["cmd_injection"]);
+  assert.deepEqual(js(`function f(req) {\n  a += b +=${gap}"x";\n  let z = req.query.h;\n  ${tpl("b")};\n}`), QUIET);
+  assert.deepEqual(php(`${D}a = ''; ${D}b = 'ping ';\n        ${D}a .= ${D}b .=${gap}${D}h;\n        return shell_exec("x {${D}b}");`), CMD);
+  assert.deepEqual(php(`${D}a = ''; ${D}b = 'ping ';\n        ${D}a .= ${D}b .=${gap}'x';\n        ${D}z = ${D}h;\n        return shell_exec("x {${D}b}");`), QUIET);
+});
+
+test("XW36B item 1: the shared work budget running out at any point of a chain never leaves its last target silent", () => {
+  // a nested flood before the chain spends the compound-write budget (each nested write reads to its own close); some
+  // sizes spend it inside the chain's walk. Every size must report the template sink on the last target or list it.
+  const chain = Array.from({ length: 2000 }, (_, i) => `a${i} += `).join("");
+  const seen = new Set<string>();
+  for (let m = 100; m <= 140; m += 1) {
+    const flood = "c += f(function () { ".repeat(m) + "1" + " })".repeat(m);
+    const r = js(`function f(req) { let c = "";\n  ${flood};\n  ${chain}b += req.query.h;\n  ${tpl("b")};\n}`);
+    assert.notDeepEqual(r, QUIET, `m=${m}`);
+    seen.add(JSON.stringify(r));
+  }
+  // both outcomes occur over the range: a plain hit (budget left) and a listing (budget spent)
+  assert.ok(seen.size > 1, [...seen].join(" | "));
+});
+
+/* ---------------- XW36B (REVIEW-AUTO-XW36 items 2-4): which `}` ends a per-use statement ---------------- */
+
+test("XW36B item 2: a use inside an object literal argument reads to the end of the call (regression vs main)", () => {
+  assert.deepEqual(js(shArgs(`fill({ list: args }, req.query.h);`)).kinds, ["cmd_injection"]);
+  assert.deepEqual(js(shArgs(`fill([{ list: args }], req.query.h);`)).kinds, ["cmd_injection"]);
+  assert.deepEqual(js(shArgs(`fill({ list: args }, "x");`)), QUIET);
+  // a closure body is not a control block either: the call it sits in goes on
+  assert.deepEqual(js(shArgs(`fill(function () { return args }, req.query.h);`)).kinds, ["cmd_injection"]);
+  assert.deepEqual(js(shArgs(`fill(function () { return args }, "x");`)), QUIET);
+  // a control block's `}` still ends it: the input read on the next line is not part of the use
+  assert.deepEqual(js(shArgs(`if (z) { fill(args) }\n  let y = req.query.h;`)), QUIET);
+  // a Go `if` header without parentheses opens a control body: a long body after the use is not a cut (quiet twin)
+  const goBody = '\t\tfmt.Println("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")\n'.repeat(110);
+  assert.deepEqual(go(`func h(w http.ResponseWriter, r *http.Request) {\n\tcmd := "uptime"\n\tz := r.URL.Query().Get("z")\n\tif cmd != "" {\n${goBody}\t}\n\texec.Command(cmd).Run()\n}`), QUIET);
+});
+
+test("XW36B items 3-4: object-literal / match / `->{..}` writes followed by a continued line carrying input", () => {
+  // JavaScript: an object literal is not a block: the continued `+` line is part of the write
+  assert.deepEqual(js(shArgs(`args[1] = { a: 1 }\n    + req.query.h;`)).kinds, ["cmd_injection"]);
+  assert.deepEqual(js(shArgs(`args[1] = { a: 1 }\n    + "x";`)), QUIET);
+  // PHP match and a dynamic property `->{..}` (an argv element written from input: a possible finding, never silent)
+  const pa = (stmt: string) => php(`${D}args = ['sh', '-c', 'uptime'];\n        ${stmt}\n        return proc_open(${D}args, [], ${D}p);`);
+  assert.deepEqual(pa(`${D}args[2] = match (${D}k) { 1 => 'a', default => 'b' }\n            . ${D}h;`).kinds, ["~cmd_injection"]);
+  assert.deepEqual(pa(`${D}args[2] = match (${D}k) { 1 => 'a', default => 'b' }\n            . 'x';\n        ${D}z = ${D}h;`), QUIET);
+  assert.deepEqual(pa(`${D}args[2] = ${D}o->{'p'}\n            . ${D}h;`).kinds, ["~cmd_injection"]);
+  assert.deepEqual(pa(`${D}args[2] = ${D}o->{'p'}\n            . 'x';\n        ${D}z = ${D}h;`), QUIET);
+});
+
+test("XW36B item 3: an object literal running past the window after a use is cut (listed), a control body is not", () => {
+  const big = `  a: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",\n`.repeat(120);
+  assert.deepEqual(js(shArgs(`args[1] = {\n${big}  b: req.query.h };`)), { kinds: [], skipped: "calls_unread" });
+  assert.deepEqual(js(shArgs(`args[1] = {\n${big}  b: 1 };`)), { kinds: [], skipped: "calls_unread" });
+  // twin: the same literal under the window is read whole
+  assert.deepEqual(js(shArgs(`args[1] = {\n  b: 1 };`)), QUIET);
 });

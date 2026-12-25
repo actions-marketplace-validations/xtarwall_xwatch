@@ -280,15 +280,19 @@ function compoundWrites(code: string, masked: string, lang?: SinkLang): Write[] 
       lhs.push(n[1]); starts.push(n.index + n[0].length);
     }
     const last = starts[starts.length - 1];
+    // XW36B (REVIEW-AUTO-XW36 item 1): the walk starts at the LAST link's right-hand side (only `name op=` and blanks
+    // stand between links, found by the sticky COMPOUND_LINK), so neither the line / char cap nor the budget can stop it
+    // before a link; the chain's own length is charged to the budget first. Every link is recorded, cut or not.
+    work.budget -= last - starts[0];
     if (work.budget < 0) for (const l of lhs) out.push({ lhs: l, code: "", masked: "", cut: true });
     else {
-      const { end, cut } = stmtEnd(masked, starts[0], lang, work);
+      const { end, cut } = stmtEnd(masked, last, lang, work);
       // the last link first: its right-hand side runs to the statement end; every earlier link's is only the text up
       // to the next link's own right-hand side (the next target's name: it takes that target's new value), so a chain
       // costs its length once and one taint pass carries input from the last link to the first
       for (let k = lhs.length - 1; k >= 0; k--) {
         const e = k === lhs.length - 1 ? end : starts[k + 1];
-        if (e > starts[k] && end > starts[k]) out.push({ lhs: lhs[k], code: code.slice(starts[k], e), masked: masked.slice(starts[k], e), cut });
+        if (e > starts[k] || cut) out.push({ lhs: lhs[k], code: code.slice(starts[k], e), masked: masked.slice(starts[k], e), cut });
       }
     }
     COMPOUND.lastIndex = last;
@@ -343,43 +347,115 @@ interface WalkOpts {
   table?: Int32Array;
   /** a work budget shared by several walks, one unit per character walked: past it the walk stops (cut and over) */
   work?: { budget: number };
+  /** statement mode (XW36B, REVIEW-AUTO-XW36 items 2-4): what the brace at this offset opens (braceKind): a `{`, or a
+   *  `}` whose `{` the caller looks up. Without it every unopened `}` ends the statement and no `{..}` is a control body. */
+  kind?: (at: number) => BraceKind;
+  /** the use is a write (`args[1] = {..}`): a `{` after it is never taken as a control body */
+  write?: boolean;
+}
+
+/** XW36B: what a `{` opens, read from the text before it. `control` = a control-structure body (`if (..) {`, `for (..)
+ *  {`, `else {`, `try {`, Go / Rust `if x {`): its `}` ends a statement. `expr` = an object / hash / initializer
+ *  literal, a closure or lambda body, a `match` arm list, PHP `->{..}`: the expression around it goes on. `unknown` =
+ *  neither could be told (a method body, a call with a trailing block): the statement reads on and is cut (listed). */
+type BraceKind = "control" | "expr" | "unknown";
+const CONTROL_HEAD = /^(?:if|elseif|for|foreach|while|switch|catch|using|lock|fixed|synchronized|unless|until)$/;
+const EXPR_HEAD = /^(?:function|fn|func|use|match|lambda|proc|when)$/;
+const BLOCK_WORD = /^(?:else|do|try|finally|loop|unsafe|checked|unchecked)$/;
+const EXPR_WORD = /^(?:return|yield|await|throw|new|in|of|case|match|default|then)$/;
+/** Go / Rust headers carry no parentheses: the line holding the `{` starts with a control keyword. */
+const GO_RS_HEAD = /^\s*(?:\}\s*)?(?:else\s+)?(?:if|for|while|switch|select|loop)\b/;
+/** look-back bound of braceKind (blanks and words before a brace): past it the kind is unknown, so floods stay linear */
+const KIND_BACK = 200;
+function braceKind(masked: string, open: number, rev: Int32Array, lang: SinkLang): BraceKind {
+  // Ruby braces are always blocks (closures) or hashes; its control structures use keywords and `end`
+  if (lang === "ruby") return "expr";
+  const stop = Math.max(0, open - KIND_BACK);
+  if (lang === "go" || lang === "rust") {
+    let s = open - 1; while (s >= stop && masked[s] !== "\n" && masked[s] !== ";" && masked[s] !== "{") s--;
+    if (s >= stop || stop === 0) { if (GO_RS_HEAD.test(masked.slice(s + 1, open))) return "control"; }
+  }
+  let q = open - 1; while (q >= stop && /\s/.test(masked[q])) q--;
+  if (q < 0) return "control";
+  if (q < stop) return "unknown";
+  const c = masked[q];
+  const wordBefore = (e: number): string => { let s = e; while (s >= stop && s > e - 64 && /[\w$]/.test(masked[s])) s--; return masked.slice(s + 1, e + 1); };
+  if (c === ")") {
+    const p = rev[q];
+    if (p < 0) return "unknown";
+    let w = p - 1; while (w >= stop && w > p - 64 && (masked[w] === " " || masked[w] === "\t")) w--;
+    const word = wordBefore(w);
+    if (CONTROL_HEAD.test(word)) return "control";
+    if (EXPR_HEAD.test(word)) return "expr";
+    // `function name(..) {` (a named function expression) and `-> (..) {`
+    if (word && /\bfunction\s+$/.test(masked.slice(Math.max(stop, w - word.length - 12), w - word.length + 1))) return "expr";
+    return "unknown";
+  }
+  if (c === ";" || c === "{" || c === "}") return "control";
+  if (/[\w$]/.test(c)) {
+    const word = wordBefore(q);
+    if (BLOCK_WORD.test(word)) return "control";
+    if (EXPR_WORD.test(word)) return "expr";
+    // `new Foo {` / `T{..}` initializers and composite / struct literals
+    if (lang === "dotnet" || lang === "jvm" || lang === "go" || lang === "rust") return "expr";
+    return "unknown";
+  }
+  // after `( , = : [ ? => -> | & + .` and the like: a literal, a lambda body or PHP `->{..}`
+  if (/[(\[,=:?>|&+\-*%!<^~.\]]/.test(c)) return "expr";
+  return "unknown";
 }
 function walkStmt(masked: string, from: number, lang: SinkLang | undefined, o: WalkOpts): { end: number; cut: boolean; over?: boolean } {
   // with firstLine the cap is set at the first line break, found in the same pass (no look-ahead search), so a flood of
   // one-line statements stays linear
   const first = !!o.firstLine && !o.table, work = o.work;
   let lim = first ? masked.length : Math.min(masked.length, from + MULTI_CHARS), capped = !first, depth = 0, lines = 0;
-  // statement mode (expr false): `outer` = the bracket opened at depth 0; `block` = a `{..}` body opened at depth 0 has
-  // closed (`if ($cmd) { .. }`): the next line break ends the statement, PHP included
-  let outer = "", block = false;
+  // statement mode (expr false): `outer` = the bracket opened at depth 0 and `ctl` = it is a control-structure body
+  // (o.kind, never after a write); `block` = such a body has closed (`if ($cmd) { .. }`) and nothing but blanks followed
+  // its `}` on that line: the next line break ends the statement (PHP included) unless the next line continues an
+  // expression. `unsure` = an unopened `}` whose `{` could not be told (XW36B): read on, and the walk is cut.
+  let outer = "", ctl = false, block = false, unsure = false;
   for (let i = from; i < lim; i++) {
     if (work && --work.budget < 0) return { end: Math.min(lim, i + 1), cut: true, over: true };
     const ch = masked[i];
     if (ch === "\n" && !capped) { capped = true; lim = Math.min(masked.length, i + MULTI_CHARS); }
+    if (block && ch !== "\n" && ch !== " " && ch !== "\t" && ch !== "\r") block = false;
     if (ch === "(" || ch === "[" || ch === "{") {
-      if (!o.table) { if (depth++ === 0) outer = ch; continue; }
+      if (!o.table) {
+        if (depth++ === 0) { outer = ch; ctl = ch === "{" && !o.expr && !o.write && !!o.kind && o.kind(i) === "control"; }
+        continue;
+      }
       const j = o.table[i];
       if (j > i && j < lim) { i = j; continue; }
       return { end: lim, cut: true };
     }
     if (ch === ")" || ch === "]" || ch === "}") {
-      if (depth > 0) { if (--depth === 0 && outer === "{" && !o.expr) block = true; }
-      else if (o.expr || ch === "}") return { end: i, cut: false };
-    } else if (ch === ";" && depth === 0) return { end: i, cut: false };
+      if (depth > 0) { if (--depth === 0 && ctl) block = true; }
+      else if (o.expr) return { end: i, cut: false };
+      else if (ch === "}") {
+        // XW36B (REVIEW-AUTO-XW36 item 2): only a control body's `}` ends the statement; an object literal, closure or
+        // match closing around the use (`fill({ list: args }, h)`) leaves the expression around it to read on
+        const k = o.kind ? o.kind(i) : "control";
+        if (k === "control") return { end: i, cut: unsure };
+        if (k === "unknown") unsure = true;
+      }
+    } else if (ch === ";" && depth === 0) return { end: i, cut: unsure };
     else if (ch === "\n" && depth === 0) {
-      if (block) return { end: i, cut: false };
       let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
       let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
-      if (!continues(masked, b, f, from, lim, lang)) return { end: i, cut: false };
+      // XW36B item 4: after a control body, end here unless the next line continues an expression (. + ? -> | & ;)
+      if (block && !(f < lim && (/[.+?|&;]/.test(masked[f]) || (masked[f] === "-" && masked[f + 1] === ">")))) return { end: i, cut: unsure };
+      block = false;
+      if (!continues(masked, b, f, from, lim, lang)) return { end: i, cut: unsure };
       if (++lines > MULTI_LINES && lang !== "php") return { end: i, cut: true };
       if (work) work.budget -= f - i;
       i = f - 1;
     }
   }
-  // statement mode: a `{..}` body opened at depth 0 that runs past the window ends there, not cut (the use's own
-  // expression was read whole; only the block after it is long), as the walk before 0.2.9 item 5 did
-  if (depth > 0 && outer === "{" && !o.expr) return { end: lim, cut: false };
-  return { end: lim, cut: lim < masked.length || depth > 0 };
+  // statement mode: a control body opened at depth 0 that runs past the window ends there, not cut (the use's own
+  // expression was read whole; only the block after it is long), as the walk before 0.2.9 item 5 did. Any other `{..}`
+  // (an object literal, a closure, a match) running past the window is a cut (XW36B item 3).
+  if (depth > 0 && ctl) return { end: lim, cut: unsure };
+  return { end: lim, cut: lim < masked.length || depth > 0 || unsure };
 }
 
 /** Exclusive end of the expression statement starting at `from` (a compound write's right-hand side): walkStmt with
@@ -585,9 +661,10 @@ class HandlerCtx {
       && !/^\s*\.\s*ArgumentList\s*\.\s*Add\s*\(/.test(this.masked.slice(p + v.length, p + v.length + 40)));
     u = { pos, n: [0], c: [0], wn: [0], wc: [0], x: [0], wx: [0] };
     for (let k = 0; k < pos.length; k++) {
-      const p = pos[k], { end: e, cut } = this.stmtEnd(p);
-      const carry = this.carries({ code: this.code.slice(p, e), masked: this.masked.slice(p, e) }) ? 1 : 0, unsure = cut && !carry ? 1 : 0;
+      const p = pos[k];
       const write = /^\s*(?:[.[]|[-+*/%|&^]?=(?!=)|<<)/.test(this.masked.slice(p + v.length, p + v.length + 4)) ? 1 : 0;
+      const { end: e, cut } = this.stmtEnd(p, write === 1);
+      const carry = this.carries({ code: this.code.slice(p, e), masked: this.masked.slice(p, e) }) ? 1 : 0, unsure = cut && !carry ? 1 : 0;
       u.n.push(k + 1); u.c.push(u.c[k] + carry); u.wn.push(u.wn[k] + write); u.wc.push(u.wc[k] + (write & carry));
       u.x.push(u.x[k] + unsure); u.wx.push(u.wx[k] + (write & unsure));
     }
@@ -598,9 +675,20 @@ class HandlerCtx {
    *  the call the use sits in (`f(cmd) + h`), up to a `;`, an unopened `}` or a line break that ends it; bounded by
    *  MULTI_CHARS after its first line break (the first line is read whole) and by the shared use budget. `cut` = it
    *  stopped at a bound. */
-  private stmtEnd(p: number): { end: number; cut: boolean } {
-    return walkStmt(this.masked, p, this.lang, { expr: false, firstLine: true, work: this.useWork });
+  private stmtEnd(p: number, write: boolean): { end: number; cut: boolean } {
+    return walkStmt(this.masked, p, this.lang, { expr: false, firstLine: true, work: this.useWork, write, kind: this.kindAt });
   }
+  /** XW36B: closer -> opener of the bracket table, built on first use (one pass) */
+  private rev?: Int32Array;
+  /** XW36B: what the brace at `at` opens (a `{`, or the `{` of the `}` at `at`); a `}` never opened ends the statement */
+  private kindAt = (at: number): BraceKind => {
+    if (!this.rev) {
+      this.rev = new Int32Array(this.table.length).fill(-1);
+      for (let i = 0; i < this.table.length; i++) if (this.table[i] >= 0) this.rev[this.table[i]] = i;
+    }
+    const open = this.masked[at] === "}" ? this.rev[at] : at;
+    return open < 0 ? "control" : braceKind(this.masked, open, this.rev, this.lang);
+  };
   /** one budget for every use's statement (4 characters per character of the handler, plus 100,000): a statement's
    *  first line is read whole (as the compound write reads it), so many uses on one long line stay linear; past the
    *  budget each statement is cut (unsure, listed) */
