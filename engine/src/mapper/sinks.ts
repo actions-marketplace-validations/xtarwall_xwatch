@@ -259,22 +259,49 @@ function carries(code: string, masked: string, taint: ReadonlySet<string>, R: Ru
 /** 0.2.8 item 15: a line break may follow the operator (`$c .=\n $h`), and the right-hand side is read to the end of
  *  its statement (stmtEnd), continued lines included (`$c .= 'x' .\n $h`). */
 const COMPOUND = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\.|\+|\?\?|\|\||&&|\||&|\^)=(?![=>])\s*/g;
+/** the same write, only where a chain link stands (`$a .= $b .= $h`: `$b .=` right after `$a .=`). */
+const COMPOUND_LINK = new RegExp(COMPOUND.source, "y");
 /** 0.2.9 item 2: `cut` = the right-hand side was read only in part (the line / char cap), so the name it writes is unsure. */
 type Write = { lhs: string; code: string; masked: string; cut: boolean };
+/** 0.2.9 item 3: a chain (`$a .= $b .= $h;`, `a += b += h`) writes every target in it: each link's right-hand side runs
+ *  from its own operator: the last link's to the one statement end (walked once for the whole chain), an earlier
+ *  link's to the next link's right-hand side (it takes the next target's new value), so a chain of any length is linear.
+ *  0.2.9 item 4: the next write is looked for from the start of the last right-hand side, not after it, so a write
+ *  nested in it (a multi-line callback: `out += xs.map(function () { c += h; .. })`) is recorded too. Overlapping walks
+ *  share one work budget (4 characters per character of text, plus 100,000): past it every later write is recorded as
+ *  cut (its name unsure: listed when it reaches a sink), never skipped, so floods stay linear. */
 function compoundWrites(code: string, masked: string, lang?: SinkLang): Write[] {
   const out: Write[] = [];
+  const work = { budget: 4 * masked.length + 100_000 };
   COMPOUND.lastIndex = 0;
   for (let m: RegExpExecArray | null; (m = COMPOUND.exec(masked)); ) {
-    const at = m.index + m[0].length, { end, cut } = stmtEnd(masked, at, lang);
-    if (end > at) out.push({ lhs: m[1], code: code.slice(at, end), masked: masked.slice(at, end), cut });
-    // the next write is looked for after this right-hand side, so each character is read once (linear)
-    COMPOUND.lastIndex = Math.max(end, at);
+    const lhs = [m[1]], starts = [m.index + m[0].length];
+    for (let n: RegExpExecArray | null; (COMPOUND_LINK.lastIndex = starts[starts.length - 1], n = COMPOUND_LINK.exec(masked)); ) {
+      lhs.push(n[1]); starts.push(n.index + n[0].length);
+    }
+    const last = starts[starts.length - 1];
+    // XW36B (REVIEW-AUTO-XW36 item 1): the walk starts at the LAST link's right-hand side (only `name op=` and blanks
+    // stand between links, found by the sticky COMPOUND_LINK), so neither the line / char cap nor the budget can stop it
+    // before a link; the chain's own length is charged to the budget first. Every link is recorded, cut or not.
+    work.budget -= last - starts[0];
+    if (work.budget < 0) for (const l of lhs) out.push({ lhs: l, code: "", masked: "", cut: true });
+    else {
+      const { end, cut } = stmtEnd(masked, last, lang, work);
+      // the last link first: its right-hand side runs to the statement end; every earlier link's is only the text up
+      // to the next link's own right-hand side (the next target's name: it takes that target's new value), so a chain
+      // costs its length once and one taint pass carries input from the last link to the first
+      for (let k = lhs.length - 1; k >= 0; k--) {
+        const e = k === lhs.length - 1 ? end : starts[k + 1];
+        if (e > starts[k] || cut) out.push({ lhs: lhs[k], code: code.slice(starts[k], e), masked: masked.slice(starts[k], e), cut });
+      }
+    }
+    COMPOUND.lastIndex = last;
   }
   return out;
 }
 
-/** 0.2.9 item 1: the ONE continuation test of both statement walkers (stmtEnd for compound writes, span for the SQL
- *  walk): does the line break between the last non-blank character before it (at `b`, none when b < from) and the
+/** 0.2.9 item 1: the ONE continuation test of the statement walker (walkStmt, used by compound writes, the SQL walk's
+ *  span and the handler's per-use statements): does the line break between the last non-blank character before it (at `b`, none when b < from) and the
  *  first one after it (at `f`, none when f >= lim) continue the statement? PHP: always (a PHP statement ends only at a
  *  top-level `;`, a `?>` close tag, which preparePhp writes as `;`, or a closer never opened). Elsewhere a trailing
  *  operator (`+ - * % ^ . | & = < , ( \`, `=>`, a ternary `?` / `:`, `??`) or a leading `+ . | & ? :` / `->` continues
@@ -303,29 +330,138 @@ function continues(masked: string, b: number, f: number, from: number, lim: numb
   return false;
 }
 
-/** Exclusive end of the expression statement starting at `from` (masked text: strings are blanked): a `;`, a closer that
- *  was never opened, or a line break that does not continue the expression (continues(), shared with the SQL walk's
- *  span). Line breaks inside brackets never end it. Bounded by MULTI_CHARS / MULTI_LINES after the first line break;
- *  `cut` = it stopped at a bound, not at the statement's real end (0.2.9 item 2; the end of the text is not a cut). */
-function stmtEnd(masked: string, from: number, lang?: SinkLang): { end: number; cut: boolean } {
-  // no cap before the first line break (the old one-line rule read the whole line); MULTI_CHARS more after it. Found in
-  // the same pass (no look-ahead search), so a flood of one-line writes stays linear.
-  let lim = masked.length, capped = false, depth = 0, lines = 0;
+/** 0.2.9 items 1, 5: the ONE statement walker. Its callers (compound writes' stmtEnd, the SQL walk's span, the
+ *  handler's per-use statements) share it and the one continuation test (continues()); only their bounds differ, and
+ *  those are explicit options. Walks masked text (strings are blanked) from `from` to the exclusive end of the
+ *  statement: a top-level `;`, a closer never opened (only `}` when `expr` is false: the statement holding a use goes
+ *  on past the call it sits in), or a line break that does not continue it. Line breaks inside brackets never end it.
+ *  `cut` = it stopped at a bound (MULTI_CHARS, MULTI_LINES except on PHP, a bracket that never closes, the work budget),
+ *  not at the statement's real end; the end of the text is not a cut. `over` = the shared work budget ran out. */
+interface WalkOpts {
+  /** an unopened `)` / `]` ends it (the end of an expression); else only an unopened `}` (the end of a block) does */
+  expr: boolean;
+  /** no MULTI_CHARS cap before the first line break (a compound write's first line is read whole, as the old one-line
+   *  rule did: FIX-LIST-XW17 item 2); else the cap runs from `from`. Only without `table` (a jump would hide the break). */
+  firstLine?: boolean;
+  /** the bracket table: a bracket is jumped (one step) when it closes inside the window, else the walk is cut */
+  table?: Int32Array;
+  /** a work budget shared by several walks, one unit per character walked: past it the walk stops (cut and over) */
+  work?: { budget: number };
+  /** statement mode (XW36B, REVIEW-AUTO-XW36 items 2-4): what the brace at this offset opens (braceKind): a `{`, or a
+   *  `}` whose `{` the caller looks up. Without it every unopened `}` ends the statement and no `{..}` is a control body. */
+  kind?: (at: number) => BraceKind;
+  /** the use is a write (`args[1] = {..}`): a `{` after it is never taken as a control body */
+  write?: boolean;
+}
+
+/** XW36B: what a `{` opens, read from the text before it. `control` = a control-structure body (`if (..) {`, `for (..)
+ *  {`, `else {`, `try {`, Go / Rust `if x {`): its `}` ends a statement. `expr` = an object / hash / initializer
+ *  literal, a closure or lambda body, a `match` arm list, PHP `->{..}`: the expression around it goes on. `unknown` =
+ *  neither could be told (a method body, a call with a trailing block): the statement reads on and is cut (listed). */
+type BraceKind = "control" | "expr" | "unknown";
+const CONTROL_HEAD = /^(?:if|elseif|for|foreach|while|switch|catch|using|lock|fixed|synchronized|unless|until)$/;
+const EXPR_HEAD = /^(?:function|fn|func|use|match|lambda|proc|when)$/;
+const BLOCK_WORD = /^(?:else|do|try|finally|loop|unsafe|checked|unchecked)$/;
+const EXPR_WORD = /^(?:return|yield|await|throw|new|in|of|case|match|default|then)$/;
+/** Go / Rust headers carry no parentheses: the line holding the `{` starts with a control keyword. */
+const GO_RS_HEAD = /^\s*(?:\}\s*)?(?:else\s+)?(?:if|for|while|switch|select|loop)\b/;
+/** look-back bound of braceKind (blanks and words before a brace): past it the kind is unknown, so floods stay linear */
+const KIND_BACK = 200;
+function braceKind(masked: string, open: number, rev: Int32Array, lang: SinkLang): BraceKind {
+  // Ruby braces are always blocks (closures) or hashes; its control structures use keywords and `end`
+  if (lang === "ruby") return "expr";
+  const stop = Math.max(0, open - KIND_BACK);
+  if (lang === "go" || lang === "rust") {
+    let s = open - 1; while (s >= stop && masked[s] !== "\n" && masked[s] !== ";" && masked[s] !== "{") s--;
+    if (s >= stop || stop === 0) { if (GO_RS_HEAD.test(masked.slice(s + 1, open))) return "control"; }
+  }
+  let q = open - 1; while (q >= stop && /\s/.test(masked[q])) q--;
+  if (q < 0) return "control";
+  if (q < stop) return "unknown";
+  const c = masked[q];
+  const wordBefore = (e: number): string => { let s = e; while (s >= stop && s > e - 64 && /[\w$]/.test(masked[s])) s--; return masked.slice(s + 1, e + 1); };
+  if (c === ")") {
+    const p = rev[q];
+    if (p < 0) return "unknown";
+    let w = p - 1; while (w >= stop && w > p - 64 && (masked[w] === " " || masked[w] === "\t")) w--;
+    const word = wordBefore(w);
+    if (CONTROL_HEAD.test(word)) return "control";
+    if (EXPR_HEAD.test(word)) return "expr";
+    // `function name(..) {` (a named function expression) and `-> (..) {`
+    if (word && /\bfunction\s+$/.test(masked.slice(Math.max(stop, w - word.length - 12), w - word.length + 1))) return "expr";
+    return "unknown";
+  }
+  if (c === ";" || c === "{" || c === "}") return "control";
+  if (/[\w$]/.test(c)) {
+    const word = wordBefore(q);
+    if (BLOCK_WORD.test(word)) return "control";
+    if (EXPR_WORD.test(word)) return "expr";
+    // `new Foo {` / `T{..}` initializers and composite / struct literals
+    if (lang === "dotnet" || lang === "jvm" || lang === "go" || lang === "rust") return "expr";
+    return "unknown";
+  }
+  // after `( , = : [ ? => -> | & + .` and the like: a literal, a lambda body or PHP `->{..}`
+  if (/[(\[,=:?>|&+\-*%!<^~.\]]/.test(c)) return "expr";
+  return "unknown";
+}
+function walkStmt(masked: string, from: number, lang: SinkLang | undefined, o: WalkOpts): { end: number; cut: boolean; over?: boolean } {
+  // with firstLine the cap is set at the first line break, found in the same pass (no look-ahead search), so a flood of
+  // one-line statements stays linear
+  const first = !!o.firstLine && !o.table, work = o.work;
+  let lim = first ? masked.length : Math.min(masked.length, from + MULTI_CHARS), capped = !first, depth = 0, lines = 0;
+  // statement mode (expr false): `outer` = the bracket opened at depth 0 and `ctl` = it is a control-structure body
+  // (o.kind, never after a write); `block` = such a body has closed (`if ($cmd) { .. }`) and nothing but blanks followed
+  // its `}` on that line: the next line break ends the statement (PHP included) unless the next line continues an
+  // expression. `unsure` = an unopened `}` whose `{` could not be told (XW36B): read on, and the walk is cut.
+  let outer = "", ctl = false, block = false, unsure = false;
   for (let i = from; i < lim; i++) {
+    if (work && --work.budget < 0) return { end: Math.min(lim, i + 1), cut: true, over: true };
     const ch = masked[i];
     if (ch === "\n" && !capped) { capped = true; lim = Math.min(masked.length, i + MULTI_CHARS); }
-    if (ch === "(" || ch === "[" || ch === "{") depth++;
-    else if (ch === ")" || ch === "]" || ch === "}") { if (depth === 0) return { end: i, cut: false }; depth--; }
-    else if (ch === ";" && depth === 0) return { end: i, cut: false };
+    if (block && ch !== "\n" && ch !== " " && ch !== "\t" && ch !== "\r") block = false;
+    if (ch === "(" || ch === "[" || ch === "{") {
+      if (!o.table) {
+        if (depth++ === 0) { outer = ch; ctl = ch === "{" && !o.expr && !o.write && !!o.kind && o.kind(i) === "control"; }
+        continue;
+      }
+      const j = o.table[i];
+      if (j > i && j < lim) { i = j; continue; }
+      return { end: lim, cut: true };
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth > 0) { if (--depth === 0 && ctl) block = true; }
+      else if (o.expr) return { end: i, cut: false };
+      else if (ch === "}") {
+        // XW36B (REVIEW-AUTO-XW36 item 2): only a control body's `}` ends the statement; an object literal, closure or
+        // match closing around the use (`fill({ list: args }, h)`) leaves the expression around it to read on
+        const k = o.kind ? o.kind(i) : "control";
+        if (k === "control") return { end: i, cut: unsure };
+        if (k === "unknown") unsure = true;
+      }
+    } else if (ch === ";" && depth === 0) return { end: i, cut: unsure };
     else if (ch === "\n" && depth === 0) {
       let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
       let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
-      if (!continues(masked, b, f, from, lim, lang)) return { end: i, cut: false };
+      // XW36B item 4: after a control body, end here unless the next line continues an expression (. + ? -> | & ;)
+      if (block && !(f < lim && (/[.+?|&;]/.test(masked[f]) || (masked[f] === "-" && masked[f + 1] === ">")))) return { end: i, cut: unsure };
+      block = false;
+      if (!continues(masked, b, f, from, lim, lang)) return { end: i, cut: unsure };
       if (++lines > MULTI_LINES && lang !== "php") return { end: i, cut: true };
+      if (work) work.budget -= f - i;
       i = f - 1;
     }
   }
-  return { end: lim, cut: lim < masked.length };
+  // statement mode: a control body opened at depth 0 that runs past the window ends there, not cut (the use's own
+  // expression was read whole; only the block after it is long), as the walk before 0.2.9 item 5 did. Any other `{..}`
+  // (an object literal, a closure, a match) running past the window is a cut (XW36B item 3).
+  if (depth > 0 && ctl) return { end: lim, cut: unsure };
+  return { end: lim, cut: lim < masked.length || depth > 0 || unsure };
+}
+
+/** Exclusive end of the expression statement starting at `from` (a compound write's right-hand side): walkStmt with
+ *  the first line read whole, then MULTI_CHARS / MULTI_LINES; `cut` = 0.2.9 item 2. */
+function stmtEnd(masked: string, from: number, lang?: SinkLang, work?: { budget: number }): { end: number; cut: boolean } {
+  return walkStmt(masked, from, lang, { expr: true, firstLine: true, work });
 }
 
 /** One assignment `lhs = rhs` of the handler, read once (offsets into the handler text). */
@@ -479,6 +615,7 @@ class HandlerCtx {
     this.taint = taintedNames(code, masked, this.assigns, R, lang, seed, mode);
     this.pathHintAt = PATH_HINT.exec(masked)?.index ?? -1;
     this.ssrfHintAt = SSRF_HINT.exec(masked)?.index ?? -1;
+    this.useWork.budget = 4 * masked.length + 100_000;
   }
 
   carries(a: { code: string; masked: string }): boolean { return carries(a.code, a.masked, this.taint, this.R, this.lang); }
@@ -512,35 +649,50 @@ class HandlerCtx {
     }
     return this.occ.get(v) ?? [];
   }
-  private uses = new Map<string, { pos: number[]; n: number[]; c: number[]; wn: number[]; wc: number[] }>();
+  private uses = new Map<string, { pos: number[]; n: number[]; c: number[]; wn: number[]; wc: number[]; x: number[]; wx: number[] }>();
   /** the name's appearances that are not bare command-call arguments, with prefix sums: n = count, c = carries
    *  request input (to the end of its statement), wn / wc = the same for write-looking ones only. A ProcessStartInfo
-   *  `.ArgumentList.Add(..)` is argv and never changes the program, so it is not counted. */
+   *  `.ArgumentList.Add(..)` is argv and never changes the program, so it is not counted. x / wx (0.2.9 item 5): the
+   *  same for statements read only in part (cut) that carry nothing in the part read: unsure, so the route is listed. */
   private otherUses(v: string) {
     let u = this.uses.get(v);
     if (u) return u;
     const pos = this.occurrences(v).filter((p) => !this.sinkArgs.has(p)
       && !/^\s*\.\s*ArgumentList\s*\.\s*Add\s*\(/.test(this.masked.slice(p + v.length, p + v.length + 40)));
-    u = { pos, n: [0], c: [0], wn: [0], wc: [0] };
+    u = { pos, n: [0], c: [0], wn: [0], wc: [0], x: [0], wx: [0] };
     for (let k = 0; k < pos.length; k++) {
-      const p = pos[k], e = this.stmtEnd(p);
-      const carry = this.carries({ code: this.code.slice(p, e), masked: this.masked.slice(p, e) }) ? 1 : 0;
+      const p = pos[k];
       const write = /^\s*(?:[.[]|[-+*/%|&^]?=(?!=)|<<)/.test(this.masked.slice(p + v.length, p + v.length + 4)) ? 1 : 0;
+      const { end: e, cut } = this.stmtEnd(p, write === 1);
+      const carry = this.carries({ code: this.code.slice(p, e), masked: this.masked.slice(p, e) }) ? 1 : 0, unsure = cut && !carry ? 1 : 0;
       u.n.push(k + 1); u.c.push(u.c[k] + carry); u.wn.push(u.wn[k] + write); u.wc.push(u.wc[k] + (write & carry));
+      u.x.push(u.x[k] + unsure); u.wx.push(u.wx[k] + (write & unsure));
     }
     this.uses.set(v, u);
     return u;
   }
-  /** end of the statement holding offset p: the next `;` or line break outside brackets (bounded). */
-  private stmtEnd(p: number): number {
-    const lim = Math.min(this.masked.length, p + 4000);
-    for (let i = p; i < lim; i++) {
-      const ch = this.masked[i];
-      if ((ch === "(" || ch === "[" || ch === "{") && this.table[i] > i) { i = this.table[i]; continue; }
-      if (ch === ";" || ch === "\n") return i;
-    }
-    return lim;
+  /** 0.2.9 item 5: the statement holding offset p, read by the one walker (walkStmt): continued lines included, past
+   *  the call the use sits in (`f(cmd) + h`), up to a `;`, an unopened `}` or a line break that ends it; bounded by
+   *  MULTI_CHARS after its first line break (the first line is read whole) and by the shared use budget. `cut` = it
+   *  stopped at a bound. */
+  private stmtEnd(p: number, write: boolean): { end: number; cut: boolean } {
+    return walkStmt(this.masked, p, this.lang, { expr: false, firstLine: true, work: this.useWork, write, kind: this.kindAt });
   }
+  /** XW36B: closer -> opener of the bracket table, built on first use (one pass) */
+  private rev?: Int32Array;
+  /** XW36B: what the brace at `at` opens (a `{`, or the `{` of the `}` at `at`); a `}` never opened ends the statement */
+  private kindAt = (at: number): BraceKind => {
+    if (!this.rev) {
+      this.rev = new Int32Array(this.table.length).fill(-1);
+      for (let i = 0; i < this.table.length; i++) if (this.table[i] >= 0) this.rev[this.table[i]] = i;
+    }
+    const open = this.masked[at] === "}" ? this.rev[at] : at;
+    return open < 0 ? "control" : braceKind(this.masked, open, this.rev, this.lang);
+  };
+  /** one budget for every use's statement (4 characters per character of the handler, plus 100,000): a statement's
+   *  first line is read whole (as the compound write reads it), so many uses on one long line stay linear; past the
+   *  budget each statement is cut (unsure, listed) */
+  private useWork = { budget: 0 };
   /** nothing follows the literal closed at `i - 1` but whitespace, `;` or a new statement (no `[1:]`, `.pop()`, `+ [h]`,
    *  `\` line continuation, or a `.subList(..)` chained on the next line). */
   private wholeAfter(i: number): boolean {
@@ -561,7 +713,7 @@ class HandlerCtx {
    *  `tainted` when it, or any statement touching it, carries request input.
    *  undefined when the argument is not a bare name. `shaped` = its last assignment is a container literal. */
   argvOf(a: { code: string; masked: string }, at: number):
-    { shaped: boolean; certain: boolean; tainted: boolean; touched: boolean; els?: Call["args"]; spread?: boolean } | undefined {
+    { shaped: boolean; certain: boolean; tainted: boolean; touched: boolean; unsure: boolean; els?: Call["args"]; spread?: boolean } | undefined {
     const v = a.masked.trim();
     if (!IDENT.test(v) && !/^\$\w+$/.test(v)) return undefined;
     this.readyPath();
@@ -574,9 +726,11 @@ class HandlerCtx {
     const extraCount = o.n[cut] - inLhs(o.n) + (o.wn[o.pos.length] - o.wn[cut]);
     const touched = o.c[cut] - inLhs(o.c) + (o.wc[o.pos.length] - o.wc[cut]) > 0;
     const tainted = this.carries(a) || touched;
+    // 0.2.9 item 5: a statement touching the name was read only in part and carried nothing in that part
+    const unsure = !tainted && o.x[cut] - inLhs(o.x) + (o.wx[o.pos.length] - o.wx[cut]) > 0;
     const lead = src ? src.rhsMasked.length - src.rhsMasked.trimStart().length : 0;
     const m = src ? containerAt(src.rhsMasked.slice(lead), this.lang) : null;
-    if (!src || !m) return { shaped: false, certain: false, tainted, touched };
+    if (!src || !m) return { shaped: false, certain: false, tainted, touched, unsure };
     const open = src.rhsAt + lead + m[0].length - 1, close = this.table[open];
     const plain = src.lhs === v && close > open && this.wholeAfter(close + 1);
     let els: Call["args"] | undefined, spread = false;
@@ -587,7 +741,7 @@ class HandlerCtx {
       const inner = { code: this.code.slice(open + 1, close), masked: this.masked.slice(open + 1, close) };
       els = [{ code: `[${inner.code}]`, masked: `[${inner.masked}]` }];
     }
-    return { shaped: true, certain: !!els && extraCount === 0, tainted, touched, els, spread };
+    return { shaped: true, certain: !!els && extraCount === 0 && !unsure, tainted, touched, unsure, els, spread };
   }
 
   private lastAssign(v: string, before: number): Assign | null {
@@ -691,26 +845,14 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
   const st = { budget: 4 * masked.length + 100_000, partial: false, unsure: false };
   /** set by span: the statement was cut before its real end. */
   let cut = false;
-  /** exclusive end of the statement starting at `from`, continuation-aware and bounded. */
+  /** exclusive end of the statement starting at `from`: the one walker (walkStmt), capped at MULTI_CHARS from `from`
+   *  (never the first-line exemption: a long chained `sb.append(..)` line would be read once per append), brackets
+   *  jumped by the table, every character charged to the shared budget. */
   const span = (from: number): number => {
-    cut = false;
-    const lim = Math.min(masked.length, from + MULTI_CHARS);
-    let lines = 0;
-    for (let i = from; i < lim; i++) {
-      if (--st.budget < 0) { st.partial = true; cut = true; return Math.min(lim, i + 1); }
-      const ch = masked[i];
-      if (ch === "(" || ch === "[" || ch === "{") { const j = table[i]; if (j > i && j < lim) { i = j; continue; } cut = true; return lim; }
-      if (ch === ";" || ch === ")" || ch === "]" || ch === "}") return i;
-      if (ch === "\n") {
-        let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
-        let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
-        if (!continues(masked, b, f, from, lim, lang)) return i;
-        if (++lines > MULTI_LINES && lang !== "php") { cut = true; return i; }
-        st.budget -= f - i; i = f - 1;
-      }
-    }
-    if (lim < masked.length) cut = true;
-    return lim;
+    const w = walkStmt(masked, from, lang, { expr: true, table, work: st });
+    cut = w.cut;
+    if (w.over) st.partial = true;
+    return w.end;
   };
   const piece = (s: number, e: number) => ({ code: code.slice(s, e), masked: masked.slice(s, e) });
   /** every name an expression may use (the same reads as usedTaint), for Set lookups in each pass: a name used only
@@ -886,6 +1028,8 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
   };
   const highCmd = () => { const h = out.get("cmd_injection"); return !!h && !h.weak; };
   const cmdList = [...calls(code, masked, R.cmdCalls, table)];
+  /** 0.2.9 item 5: an argv variable touched by a statement read only in part: listed unless the call is a hit anyway */
+  let argvUnsure = false;
   for (const c of cmdList) {
     let p = masked.indexOf("(", c.at + c.name.length) + 1;
     for (const a of c.args) { if (IDENT.test(a.masked.trim()) || /^\$\w+$/.test(a.masked.trim())) ctx.sinkArgs.add(p + a.masked.length - a.masked.trimStart().length); p += a.masked.length + 1; }
@@ -899,6 +1043,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
       const a = c.args[i];
       const r = a ? ctx.argvOf(a, c.at) : undefined;
       if (!r) continue;
+      if (r.unsure) argvUnsure = true;
       if (r.shaped) {
         args = [...args.slice(0, i), ...(r.els ?? [{ code: '""', masked: '""' }]), ...args.slice(i + 1)];
         if (!r.certain && r.tainted) { if (i > pi) shellVar ||= shellProg; else weak = true; }
@@ -908,7 +1053,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
     if (shellVar || cmdHit(args === c.args ? c : { ...c, args })) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
     if (weak && !out.has("cmd_injection")) out.set("cmd_injection", { kind: "cmd_injection", weak: true });
   }
-  if (unclosed(R.cmdCalls)) unread = true;
+  if (unclosed(R.cmdCalls) || (argvUnsure && !out.has("cmd_injection"))) unread = true;
   // .NET: new ProcessStartInfo { FileName = "bash", Arguments = "-c ..." + input } (the object-initializer form)
   if (lang === "dotnet" && !highCmd()) {
     for (const m of masked.matchAll(/\bnew\s+ProcessStartInfo\s*(\()?/g)) {
@@ -1300,14 +1445,20 @@ function rubyHashSlot(p: Params, n: number): number {
 /** XW20 item 2: whether a Ruby call argument belongs to the keyword hash, and its key: `name:` and `:name => v` and a
  *  quoted-symbol key `"name": v` give the name; any other `=>` pair (`"t" => v`, `:"a" => v`) or a quoted key that
  *  interpolates (`"#{k}": v`) gives "" (cannot be told); undefined for a positional argument. */
+const RUBY_EXPR_WORD = /(?<![\w$@:.])(?:case|in|rescue|begin|if|unless|while|until|do|def|lambda|proc|then|else|when)(?![\w?!:])/;
 function rubyHashKey(a: { code: string; masked: string }): string | undefined {
   const m = a.masked;
   const plain = /^\s*([A-Za-z_]\w*):(?!:)/.exec(m);
   if (plain) return plain[1];
   if (/^\s*(["'])x*\1:(?!:)/.test(m)) return /^\s*(["'])([A-Za-z_]\w*)\1:/.exec(a.code)?.[2] ?? "";
   // never the spaceship operator `a <=> b` (a positional argument)
-  if (topLevel(m, "=").some((i) => m[i + 1] === ">" && m[i - 1] !== "<")) return /^\s*:([A-Za-z_]\w*)\s*=>/.exec(m)?.[1] ?? "";
-  return undefined;
+  const pair = topLevel(m, "=").find((i) => m[i + 1] === ">" && m[i - 1] !== "<");
+  if (pair === undefined) return undefined;
+  // 0.2.9 item 7: a `=>` after a keyword that opens an expression (`case x in String => y`, `begin; ..; rescue => e`,
+  // `x => y` rightward assignment inside `if` / `while` / a block) belongs to that expression: the argument is
+  // positional. A hash key before `=>` is one term (a symbol, string, name, constant or number), never such a word.
+  if (RUBY_EXPR_WORD.test(m.slice(0, pair))) return undefined;
+  return /^\s*:([A-Za-z_]\w*)\s*=>/.exec(m)?.[1] ?? "";
 }
 
 /** words that may stand right before a call on the JVM / .NET packs (any other word there makes it a declaration).
