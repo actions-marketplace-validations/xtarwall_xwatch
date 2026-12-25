@@ -157,6 +157,8 @@ export function prepareCs(text: string): CsSource {
     /** XW25: the end of the line where a string ended on a quote inside a format clause (listed up to there; XW28: the end
      *  of the file for a quote run in a raw format clause) */
     let listTo = -1;
+    /** XW29: this literal already put the file on the broken list */
+    let fileListed = false;
     const holes: [number, number][] = [];
     const pushHole = (s: StrCtx, at: number) => {
       stack.push({ kind: "hole", depth: 0, par: 0, fmt: false, at, exprEnd: -1, outer: stack.length === 1, dollars: s.dollars, raw: s.raw > 0, regular: !s.raw && !s.verbatim });
@@ -240,6 +242,9 @@ export function prepareCs(text: string): CsSource {
           const q = runOf('"', j);
           if (s && s.kind === "str" && q >= s.raw) {
             stack.pop(); j += s.raw; endStr(j - s.raw);
+            // XW29: and the FILE is listed (unparsed_export), once per literal: routes written after this literal are read
+            // with code and text possibly swapped, so a later route is never passed on this file's reading alone
+            if (!fileListed) { fileListed = true; broken.push(start); }
             listTo = n;
             continue;
           }
@@ -279,7 +284,7 @@ export function prepareCs(text: string): CsSource {
       j++;
     }
     const end = Math.min(j, n);
-    if (stack.length) { bodyEnd = end; unsure = true; if (end >= n) broken.push(start); }
+    if (stack.length) { bodyEnd = end; unsure = true; if (end >= n && !fileListed) broken.push(start); }
     if (first.ctx.dollars) tpls.push(listTo > end ? { start, end, holes, unsure, to: Math.min(listTo, n) } : { start, end, holes, unsure });
     blank(bodyStart, bodyEnd, false);
     let value = text.slice(bodyStart, bodyEnd);

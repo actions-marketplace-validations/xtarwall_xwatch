@@ -828,9 +828,18 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
   // masked text: each interpolation is checked as code of its own with this text's input (before the early exit, as a
   // request read only inside an interpolation is blanked too). One that cannot be lined up, with input: listed.
   const tplHits: SinkHit[] = [];
-  let tplUnread = false;
+  let tplUnread = false, tplOver = false;
+  // XW29: unsure template text is charged to a fixed, linear work budget before it is read (past it: over_budget), and
+  // once one unsure text carries input the rest are not read (the route is listed already)
+  let tplWork = 2 * code.length + 64_000;
   for (const t of templates(code, masked, lang)) {
-    if (t.unsure || tplDepth >= MAX_TPL_DEPTH) { if (carries(t.code, t.masked, taint, R, lang)) tplUnread = true; continue; }
+    if (t.unsure || tplDepth >= MAX_TPL_DEPTH) {
+      if (tplUnread || tplOver) continue;
+      tplWork -= t.code.length;
+      if (tplWork < 0) { tplOver = true; continue; }
+      if (carries(t.code, t.masked, taint, R, lang)) tplUnread = true;
+      continue;
+    }
     // seeded with only the names the interpolation uses: each one costs its own length, never the whole taint set
     // seed: names the interpolation uses, plus every identifier in its RAW text that is tainted (a nested template's
     // names are blanked in the masked text); over-approximates, so it fails closed.
@@ -851,7 +860,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
       s = e < 0 ? -1 : masked.indexOf("`", e + 1);
     }
   }
-  if (!readsRequest(code, masked, R, lang) && taint.size === 0 && !tplHits.length && !tplUnread && !phpTicks.some((t) => R.source.test(t.code))) return { res: { hits: [] }, ctx };
+  if (!readsRequest(code, masked, R, lang) && taint.size === 0 && !tplHits.length && !tplUnread && !tplOver && !phpTicks.some((t) => R.source.test(t.code))) return { res: { hits: [] }, ctx };
   const out = new Map<SinkKind, SinkHit>();
   const has = (a: { code: string; masked: string } | undefined) => !!a && ctx.carries(a);
   // a sink call whose argument list never closes cannot be judged: the route is listed as not fully checked
@@ -990,7 +999,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
     if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
   }
   if (tplUnread) unread = true;
-  const res: SinkResult = { hits: [...out.values()], ...(unread ? { skipped: "calls_unread" as const } : {}) };
+  const res: SinkResult = { hits: [...out.values()], ...(tplOver ? { skipped: "over_budget" as const } : unread ? { skipped: "calls_unread" as const } : {}) };
   // past the multi-statement reading budget, or a query built from a statement read only in part: listed as not fully
   // checked, with that reason (never passed as clean)
   if (multi && !out.has("sql_concat")) {
@@ -1337,19 +1346,29 @@ function lexCs(t: string): ReturnType<typeof prepareCs> {
 function csTemplates(code: string, masked: string): Tpl[] {
   const out: Tpl[] = [];
   const src = lexCs(code);
-  const whole = (a: number, b: number) => { const t = code.slice(a, b); out.push({ code: t, masked: t, unsure: true }); };
+  // XW29: unsure literal ranges that overlap (each malformed raw literal lists to the end of the file) are merged and
+  // emitted once, so k such literals cost the text once, never k times; a hole whose text an emitted range already
+  // covers is not emitted again. Literals come in source order, so one pending range is enough (linear).
+  let ua = -1, ub = -1;
+  const flush = () => { if (ua >= 0) { const t = code.slice(ua, ub); out.push({ code: t, masked: t, unsure: true }); } ua = ub = -1; };
+  const whole = (a: number, b: number) => {
+    if (ua >= 0 && a <= ub) { if (b > ub) ub = b; return; }
+    flush(); ua = a; ub = b;
+  };
+  const covered = (a: number, b: number) => ua >= 0 && a >= ua && b <= ub;
   for (const t of src.tpls) {
     // XW25: an unsure literal is listed through `to` when the lexer gives one (a quote that ended it in a format clause)
     if (t.unsure || masked.slice(t.start, t.end) !== src.masked.slice(t.start, t.end)) { whole(t.start, Math.max(t.end, t.to ?? 0)); continue; }
     for (const [a, b] of t.holes) {
       const inner = code.slice(a, b);
       const p = lexCs(inner);
-      if (p.code.length !== inner.length || p.broken.length) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
+      if (p.code.length !== inner.length || p.broken.length) { if (!covered(a, b)) out.push({ code: inner, masked: inner, unsure: true }); continue; }
       if (PLAIN_TPL.test(p.code) || !CALLISH.test(p.code)) continue;
-      if (!balanced(p.masked)) { out.push({ code: inner, masked: inner, unsure: true }); continue; }
+      if (!balanced(p.masked)) { if (!covered(a, b)) out.push({ code: inner, masked: inner, unsure: true }); continue; }
       out.push({ code: p.code, masked: p.masked });
     }
   }
+  flush();
   return out;
 }
 function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
@@ -1629,7 +1648,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (work < 0) { over = true; return; }
       // XW21 item b: unsure text fails closed even with no visible input: one that reads the request or names ANY
       // same-file helper (`Svc.Ping()` may read Request.Query itself) lists the route (its masked text is its raw text)
-      if (t.unsure) { if (ctx.carries(t) || namesHelper(t.code)) over = true; continue; }
+      if (t.unsure) { if (!over && (ctx.carries(t) || namesHelper(t.code))) over = true; continue; }
       visit(t.code, t.masked, ctx, depth, bracketTable(t.masked));
       if (work < 0) return;
     }

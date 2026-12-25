@@ -43,6 +43,9 @@
   so code after it is never silent.
 - Mapper (C#): invalid format clauses are listed to the end of the file (a quote run that ends a raw string inside its
   clause), or as the whole literal (any quote in a raw clause, a `{` in any clause, white space before its closing brace).
+  A quote run that ends a raw string inside its clause also lists the file under "Not assessed" (its routes after that
+  literal are not passed on this reading alone). Overlapping listed ranges are read once, and listed text is charged to
+  a fixed reading budget, so many such literals in one file stay linear.
 - Mapper (C#): lexed C# bodies are reused between reads of the same helper or hole (work budgets unchanged).
 - Mapper: after an interpolation that cannot be read, reading never skips text that was not listed (a second long
   interpolation in a CRLF Kotlin raw string is listed, not silent).
