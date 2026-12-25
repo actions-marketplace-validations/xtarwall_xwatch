@@ -2063,7 +2063,9 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       // interface or abstract method) only when nothing else is there
       // an argument unpacked at the call (`*xs`, `**kw`, `...xs`, Go `xs...`): which parameter takes it is unknown
       const spread = args.map((a) => (lang === "js" || lang === "php" ? /^\s*\.\.\./ : lang === "go" ? /\.\.\.\s*$/ : lang === "python" || lang === "ruby" || lang === "jvm" ? /^\s*\*/ : /$^/).test(a.masked));
-      const fits = (d: HelperDef) => { const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean) || rkey.some((k) => k !== undefined) || spread.some(Boolean); };
+      // XW35C item 8: a C# definition whose parameter list cannot be lined up (open -1) fits any call, so a readable
+      // harmless overload never filters it out: it stays a candidate and a tainted call to it is listed (never silent)
+      const fits = (d: HelperDef) => { if (lang === "dotnet" && d.open < 0) return true; const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean) || rkey.some((k) => k !== undefined) || spread.some(Boolean); };
       let cands = defs.length === 1 ? defs : defs.filter(fits);
       // XW10 item 12: drop only candidates that certainly have no body (an interface / abstract declaration), and only
       // when another one is left; a body that merely cannot be lined up stays, so a tainted call to it is listed

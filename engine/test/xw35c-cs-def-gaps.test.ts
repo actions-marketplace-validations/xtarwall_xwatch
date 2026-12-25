@@ -75,3 +75,12 @@ test("XW35C 7: a C# interpolated hole carrying input into a sink is a hit (read 
   assert.deepEqual(run(body(`var s = $@"x {Svc.Spaced(h)} y";`), MK).kinds, ["cmd_injection"]);
   assert.deepEqual(run(body(`var s = $"x {Svc.Broken("8.8.8.8")} y";`), MK).kinds, []);
 });
+
+test("XW35C 8: an overload whose parameter list cannot be lined up is never filtered out by a readable harmless one (listed, never silent)", () => {
+  const two = `public class Svc\n{\n    public static string Run(string host)\n    {\n        return "ok";\n    }\n` +
+    `    public static string Run<T, Dictionary<string, int>(T host)\n` + SINK + `}\n\n`;
+  const r = run(body(`var x = Svc.Run(h);`, two), MK);
+  assert.ok(r.kinds.length > 0 || r.skipped !== undefined, `silent: ${JSON.stringify(r)}`);
+  const q = run(body(`var x = Svc.Run("8.8.8.8");`, two), MK);
+  assert.deepEqual(q.kinds, []);
+});
