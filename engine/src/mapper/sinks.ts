@@ -349,21 +349,25 @@ function walkStmt(masked: string, from: number, lang: SinkLang | undefined, o: W
   // one-line statements stays linear
   const first = !!o.firstLine && !o.table, work = o.work;
   let lim = first ? masked.length : Math.min(masked.length, from + MULTI_CHARS), capped = !first, depth = 0, lines = 0;
+  // statement mode (expr false): `outer` = the bracket opened at depth 0; `block` = a `{..}` body opened at depth 0 has
+  // closed (`if ($cmd) { .. }`): the next line break ends the statement, PHP included
+  let outer = "", block = false;
   for (let i = from; i < lim; i++) {
     if (work && --work.budget < 0) return { end: Math.min(lim, i + 1), cut: true, over: true };
     const ch = masked[i];
     if (ch === "\n" && !capped) { capped = true; lim = Math.min(masked.length, i + MULTI_CHARS); }
     if (ch === "(" || ch === "[" || ch === "{") {
-      if (!o.table) { depth++; continue; }
+      if (!o.table) { if (depth++ === 0) outer = ch; continue; }
       const j = o.table[i];
       if (j > i && j < lim) { i = j; continue; }
       return { end: lim, cut: true };
     }
     if (ch === ")" || ch === "]" || ch === "}") {
-      if (depth > 0) depth--;
+      if (depth > 0) { if (--depth === 0 && outer === "{" && !o.expr) block = true; }
       else if (o.expr || ch === "}") return { end: i, cut: false };
     } else if (ch === ";" && depth === 0) return { end: i, cut: false };
     else if (ch === "\n" && depth === 0) {
+      if (block) return { end: i, cut: false };
       let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
       let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
       if (!continues(masked, b, f, from, lim, lang)) return { end: i, cut: false };
@@ -372,6 +376,9 @@ function walkStmt(masked: string, from: number, lang: SinkLang | undefined, o: W
       i = f - 1;
     }
   }
+  // statement mode: a `{..}` body opened at depth 0 that runs past the window ends there, not cut (the use's own
+  // expression was read whole; only the block after it is long), as the walk before 0.2.9 item 5 did
+  if (depth > 0 && outer === "{" && !o.expr) return { end: lim, cut: false };
   return { end: lim, cut: lim < masked.length || depth > 0 };
 }
 

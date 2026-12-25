@@ -6,8 +6,10 @@
   check on each use of an argv variable now share one statement walker and one line-continuation rule (each keeps its
   own bounds). A use of an argv variable is read to the end of its statement across continued lines
   (`args[1] = "ping " +⏎ h` with `execFile("sh", args)` was silent), and a use read only in part (past the 30-line /
-  4,000-character cap) is listed, never passed as clean. A chained compound write (`$a .= $b .= $h;`, `a += b += h`)
-  writes every target (only the first was tainted), in one pass whatever the chain's length. A compound write nested
+  4,000-character cap) is listed, never passed as clean; it ends at the line break after a block's `}` (PHP too), and
+  a long block body after the use is not a cut. A chained compound write (`$a .= $b .= $h;`, `a += b += h`)
+  writes every target (only the first was tainted); the write reader walks a chain once whatever its length (the SQL
+  walk still lists a chain of hundreds of links as not fully read, as before). A compound write nested
   in another one's right-hand side (a multi-line callback: `out += xs.map(function () { c += h; .. })`) is recorded
   (before, only a bare `exec(c)` was caught there, through another path; a template or helper sink was silent); the
   overlapping reads share a work budget, and past it later writes are listed, never skipped. Ruby: a `=>` that belongs

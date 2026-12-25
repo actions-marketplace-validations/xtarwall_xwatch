@@ -63,6 +63,11 @@ test("item 3: a chained compound write taints every target (PHP and JavaScript)"
   // to the statement end on its own budget: a chain of hundreds is listed there as over_budget, never silent)
   const chain = Array.from({ length: 20 }, (_, i) => `${D}v${i} .= `).join("");
   assert.deepEqual(php(`${D}b = 'ping ';\n        ${chain}${D}b .= ${D}h;\n        return ${D}this->runPing(${D}v0);`), CMD);
+  // a chain of hundreds: the hit stays, the SQL walk lists the rest (as on main)
+  const long = Array.from({ length: 200 }, (_, i) => `${D}v${i} .= `).join("");
+  const r = php(`${D}b = 'ping ';\n        ${long}${D}b .= ${D}h;\n        return ${D}this->runPing(${D}v0);`);
+  assert.deepEqual(r.kinds, ["cmd_injection"]);
+  assert.ok(r.skipped !== undefined, JSON.stringify(r));
 });
 
 test("item 3: quiet twins: a chain of literals; input read elsewhere", () => {
@@ -106,6 +111,16 @@ test("item 5: a use statement read only in part (past the line cap) is listed, n
   assert.deepEqual(js(long("req.query.h")), { kinds: [], skipped: "calls_unread" });
   // quiet twin: the same statement under the cap
   assert.deepEqual(js(shArgs(`args[1] = "a" +\n    "b";`)), QUIET);
+});
+
+test("item 5: quiet twins: a use in a control header with a block body (short in PHP, long in JavaScript)", () => {
+  // the per-use statement ends at the line break after a block's `}` (PHP included), and a long block body after the
+  // use is not a cut (the use's own expression was read whole): both quiet on main, kept quiet
+  assert.deepEqual(php(`${D}cmd = 'uptime';\n        if (${D}cmd !== '') {\n            ${D}n = 1;\n        }\n        ${D}z = ${D}h;\n        return shell_exec(${D}cmd);`), QUIET);
+  assert.deepEqual(php(`${D}args = ['ping', 'x'];\n        if (${D}args) {\n            ${D}n = 1;\n        }\n        ${D}z = ${D}h;\n        return proc_open(${D}args, [], ${D}p);`), QUIET);
+  const body = '      console.log("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");\n'.repeat(110);
+  assert.deepEqual(js(`function f(req, res) {\n  const args = ["-c", "1", "example.com"];\n  const z = req.query.z;\n  for (const a of args) {\n${body}  }\n  execFile("ping", args);\n}`), QUIET);
+  assert.deepEqual(js(`function f(req, res) {\n  const args = ["-c", "uptime"];\n  const z = req.query.z;\n  for (const a of args) {\n${body}  }\n  execFile("sh", args);\n}`), QUIET);
 });
 
 test("items 1, 3-5: floods stay linear (chains, nested writes, comma writes, per-use statements)", { timeout: 120_000 }, () => {
