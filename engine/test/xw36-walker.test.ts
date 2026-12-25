@@ -1,0 +1,158 @@
+/**
+ * XWatch 0.2.9 list items 1-8 (card XW36, 25 Dec 2026): one statement walker.
+ * Items 1-2 (one continuation predicate; {end, cut} with cut writes listed) landed with XW18 (d1bb4d0,
+ * xw18-continuation.test.ts); this card finishes them:
+ * 1/5. walkStmt() is the ONE walker behind stmtEnd() (compound writes), the SQL walk's span() and HandlerCtx.stmtEnd
+ *      (the statement holding each use of an argv variable). The per-use walk now follows continued lines (it ended at
+ *      every line break), and a use read only in part that carries nothing in the part read lists the route.
+ * 3. A chained compound write (`$a .= $b .= $h;`) writes every target, linearly.
+ * 4. The next compound write is looked for inside the last right-hand side, so a write nested in a multi-line
+ *    callback is recorded (the fix-2b test in xw17 passed only through the argv `touched` path; it now asserts a
+ *    template sink, which only the recorded write reaches).
+ * 6. PHP cut coverage in the SQL walk (span): a continued PHP statement past the 4000-char cap is listed.
+ * 7. Ruby: a top-level `=>` from `case .. in X => y` / `rescue => e` inside a call argument is not a hash pair.
+ * 8. The Ruby bare-call chain walk's over_budget branch has a direct test.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { handlerSinks } from "../src/mapper/sinks.ts";
+import { preparePhp } from "../src/mapper/lang/php/source.ts";
+import { prepareRb } from "../src/mapper/lang/ruby/source.ts";
+import { prepare } from "../src/mapper/source.ts";
+
+const D = "$", BT = "`";
+const kinds = (r: { hits: { kind: string; weak?: boolean }[]; skipped?: string }) =>
+  ({ kinds: r.hits.map((h) => (h.weak ? `~${h.kind}` : h.kind)).sort(), skipped: r.skipped });
+/** a PHP controller with a same-file helper; `$h` holds request input unless `seed` is false. */
+function php(body: string, seed = true) {
+  const pre = seed ? `${D}h = ${D}request->query('h');\n        ` : "";
+  const src = `<?php\nclass C {\n    private function runPing(${D}host) {\n        return shell_exec('ping -c 1 ' . ${D}host);\n    }\n`
+    + `    public function show(Request ${D}request) {\n        ${pre}${body}\n    }\n}\n`;
+  const p = preparePhp(src);
+  const at = src.indexOf("public function show"), end = src.lastIndexOf("\n}") + 1;
+  return kinds(handlerSinks(p.code.slice(at, end), p.masked.slice(at, end), "php", { code: p.code, masked: p.masked }));
+}
+function js(src: string) { const p = prepare(src); return kinds(handlerSinks(p.code, p.masked, "js", { code: p.code, masked: p.masked })); }
+function rb(src: string) {
+  const p = prepareRb(src), at = src.indexOf("def show");
+  return kinds(handlerSinks(p.code.slice(at), p.masked.slice(at), "ruby", { code: p.code, masked: p.masked }));
+}
+const QUIET = { kinds: [], skipped: undefined };
+const CMD = { kinds: ["cmd_injection"], skipped: undefined };
+const SQL = { kinds: ["sql_concat"], skipped: undefined };
+/** time a run; returns ms */
+const time = (f: () => unknown) => { const t0 = performance.now(); f(); return performance.now() - t0; };
+/** 4x the input must take under 10x the time (linear ~4x, quadratic ~16x) */
+function linear(name: string, make: (n: number) => () => unknown, n: number) {
+  time(make(n / 8));
+  const small = time(make(n)), big = time(make(4 * n));
+  assert.ok(big < Math.max(40, small) * 10, `${name}: ${small.toFixed(1)} ms -> ${big.toFixed(1)} ms`);
+}
+
+/* ---------------- item 3: chained compound writes ---------------- */
+
+test("item 3: a chained compound write taints every target (PHP and JavaScript)", () => {
+  // `$b` is the inner target: before, only `$a` was recorded and these were silent
+  assert.deepEqual(php(`${D}a = ''; ${D}b = 'ping ';\n        ${D}a .= ${D}b .= ${D}h;\n        return ${D}this->runPing(${D}b);`), CMD);
+  assert.deepEqual(php(`${D}a = ''; ${D}b = 'ping ';\n        ${D}a .= ${D}b .= ${D}h;\n        return shell_exec("x {${D}b}");`), CMD);
+  assert.deepEqual(php(`${D}a = ''; ${D}b = 'ping ';\n        ${D}a .= ${D}b ??= ${D}h;\n        return ${D}this->runPing(${D}b);`), CMD);
+  // the outer target takes the inner one's new value
+  assert.deepEqual(php(`${D}a = ''; ${D}b = 'ping ';\n        ${D}a .= ${D}b .= ${D}h;\n        return ${D}this->runPing(${D}a);`), CMD);
+  assert.deepEqual(js(`function f(req) { let a = "", b = "ping ";\n  a += b += req.query.h;\n  require("child_process").execSync(${BT}${D}{b}${BT});\n}`).kinds, ["cmd_injection"]);
+  // a longer chain: input written at the end reaches the first target in one pass (the SQL walk reads each `.=` link
+  // to the statement end on its own budget: a chain of hundreds is listed there as over_budget, never silent)
+  const chain = Array.from({ length: 20 }, (_, i) => `${D}v${i} .= `).join("");
+  assert.deepEqual(php(`${D}b = 'ping ';\n        ${chain}${D}b .= ${D}h;\n        return ${D}this->runPing(${D}v0);`), CMD);
+});
+
+test("item 3: quiet twins: a chain of literals; input read elsewhere", () => {
+  assert.deepEqual(php(`${D}a = ''; ${D}b = 'ping ';\n        ${D}a .= ${D}b .= 'x';\n        ${D}z = ${D}h;\n        return ${D}this->runPing(${D}b);`), QUIET);
+  assert.deepEqual(php(`${D}a = ''; ${D}b = 'ping ';\n        ${D}a .= ${D}b .= 'x';\n        ${D}z = ${D}h;\n        return ${D}this->runPing(${D}a);`), QUIET);
+  assert.deepEqual(js(`function f(req) { let a = "", b = "ping ";\n  a += b += "x";\n  let z = req.query.h;\n  require("child_process").execSync(${BT}${D}{b}${BT});\n}`), QUIET);
+});
+
+/* ---------------- item 4: the resume point (a write nested in a right-hand side) ---------------- */
+
+const nested = (feed: string, sink: string) => `function run(x) { require("child_process").execSync(x); }\n`
+  + `function f(req) { let out = "";\n  out += [1].map(function () {\n    let c = "ping ";\n    c += ${feed};\n    ${sink};\n    return 1;\n  }).join("");\n  return out;\n}`;
+
+test("item 4: a compound write nested in a multi-line callback on a compound right-hand side is recorded", () => {
+  // a template sink and a helper call: only the recorded write `c += ..` makes `c` input (no argv `touched` path)
+  assert.deepEqual(js(nested("req.query.h", `require("child_process").execSync(${BT}${D}{c}${BT})`)).kinds, ["cmd_injection"]);
+  assert.deepEqual(js(nested("req.query.h", "run(c)")).kinds, ["cmd_injection"]);
+  // PHP: the same nesting in a closure
+  assert.deepEqual(php(`${D}out = '';\n        ${D}out .= implode('', array_map(function () use (${D}h) {\n            ${D}c = 'ping ';\n            ${D}c .= ${D}h;\n            return ${D}this->runPing(${D}c);\n        }, [1]));\n        return ${D}out;`).kinds, ["cmd_injection"]);
+});
+
+test("item 4: quiet twins: the nested write feeds a literal", () => {
+  assert.deepEqual(js(nested(`"8.8.8.8"`, `require("child_process").execSync(${BT}${D}{c}${BT})`)), QUIET);
+  assert.deepEqual(js(nested(`"8.8.8.8"`, "run(c)")), QUIET);
+});
+
+/* ---------------- items 1 / 5: the one walker, per-use statements ---------------- */
+
+const shArgs = (stmt: string) => `function f(req, res) {\n  const args = ["-c", "ping"];\n  let z = req.query.z;\n  ${stmt}\n  execFile("sh", args);\n}`;
+test("item 5: an argv variable touched by a continued statement carries the input written on a later line", () => {
+  // before: the per-use statement ended at the line break after `+` (silent: the literal list was all it saw)
+  assert.deepEqual(js(shArgs(`args[1] = "ping " +\n    req.query.h;`)).kinds, ["cmd_injection"]);
+  assert.deepEqual(js(shArgs(`args[1] = "ping "\n    + req.query.h;`)).kinds, ["cmd_injection"]);
+  // quiet twin: the continued line is a literal
+  assert.deepEqual(js(shArgs(`args[1] = "ping " +\n    "8.8.8.8";`)), QUIET);
+});
+
+test("item 5: a use statement read only in part (past the line cap) is listed, never passed as clean", () => {
+  const long = (tail: string) => shArgs(`args[1] = "a" +\n` + `    "a" +\n`.repeat(35) + `    ${tail};`);
+  assert.deepEqual(js(long(`"b"`)), { kinds: [], skipped: "calls_unread" });
+  assert.deepEqual(js(long("req.query.h")), { kinds: [], skipped: "calls_unread" });
+  // quiet twin: the same statement under the cap
+  assert.deepEqual(js(shArgs(`args[1] = "a" +\n    "b";`)), QUIET);
+});
+
+test("items 1, 3-5: floods stay linear (chains, nested writes, comma writes, per-use statements)", { timeout: 120_000 }, () => {
+  linear("php chain", (n) => () => php(`${D}c .= `.repeat(n) + `${D}h;\n        return ${D}this->runPing(${D}c);`), 4000);
+  linear("js chain", (n) => () => js(`function f(req) { let c = ""; ` + "c += ".repeat(n) + "req.query.h; }"), 4000);
+  linear("nested one line", (n) => () => js(`function f(req) { let c = ""; ` + "c += f(function () { ".repeat(n) + "req.query.h; }"), 3000);
+  linear("nested lines", (n) => () => js(`function f(req) { let c = "";\n` + "c += f(function () {\n".repeat(n) + "req.query.h; }"), 3000);
+  linear("comma writes", (n) => () => js(`function f(req) { let c = ""; ` + "c += x, ".repeat(n) + "req.query.h; }"), 3000);
+  linear("argv uses one line", (n) => () => js(`function f(req) { const args = ["a"]; ` + "args.length + ".repeat(n) + `1; require("child_process").execFile("ping", args); }`), 3000);
+  linear("argv uses php", (n) => () => php(`${D}args = ['a'];\n        ` + `${D}args\n        `.repeat(n) + `;\n        return proc_open(['ping', ...${D}args], [], ${D}p);`), 3000);
+});
+
+/* ---------------- item 6: PHP cut in the SQL walk ---------------- */
+
+test("item 6: a continued PHP statement past the 4000-char cap in the SQL walk is listed (quiet twins)", () => {
+  const pad = "'" + "a".repeat(5000) + "'";
+  assert.deepEqual(php(`${D}sql = "SELECT * FROM users WHERE a = " .\n            ${pad} . ${D}h;\n        return DB::select(${D}sql);`), { kinds: [], skipped: "calls_unread" });
+  // under the cap: a certain finding; no input anywhere: quiet
+  assert.deepEqual(php(`${D}sql = "SELECT * FROM users WHERE a = " .\n            ${D}h;\n        return DB::select(${D}sql);`), SQL);
+  assert.deepEqual(php(`${D}sql = "SELECT * FROM users WHERE a = " .\n            ${pad} . 'x';\n        return DB::select(${D}sql);`, false), QUIET);
+});
+
+/* ---------------- item 7: Ruby `=>` that is not a hash pair ---------------- */
+
+const def2 = `def run_ping(host, n, opts = {})\n  system("ping -c 1 " + host.to_s)\nend\n\n`;
+test("item 7: `case .. in X => y` / `rescue => e` inside a call argument is positional, not the keyword hash", () => {
+  // before: read as a hash pair, so the hash took slot 1 and `host` (slot 0) was never fed: silent
+  assert.deepEqual(rb(def2 + `def show\n  run_ping(case params[:h] in String => y then y end, 1)\nend\n`), CMD);
+  assert.deepEqual(rb(def2 + `def show\n  run_ping(begin; params[:h]; rescue => e; "x"; end, 1)\nend\n`), CMD);
+  assert.deepEqual(rb(def2 + `def show\n  run_ping(begin; params[:h]; rescue StandardError => e; "x"; end, 1)\nend\n`), CMD);
+});
+test("item 7: quiet twins: no input in the argument; a real `=>` pair still joins the hash", () => {
+  assert.deepEqual(rb(def2 + `def show\n  run_ping(case x in String => y then "8.8.8.8" end, 1)\n  z = params[:h]\nend\n`), QUIET);
+  assert.deepEqual(rb(def2 + `def show\n  run_ping(begin; "8.8.8.8"; rescue => e; "x"; end, 1)\n  z = params[:h]\nend\n`), QUIET);
+  // `:in => h` and `"case" => h` are pairs (a symbol / string key, not the keyword): the hash goes to slot 0 = host
+  assert.deepEqual(rb(`def run_ping(host, opts = {})\n  system("ping -c 1 " + host[:in].to_s)\nend\n\ndef show\n  run_ping(:in => params[:h])\nend\n`), CMD);
+  assert.deepEqual(rb(`def run_ping(host, opts = {})\n  system("ping -c 1 " + opts.to_s)\nend\n\ndef show\n  run_ping("case" => params[:h])\nend\n`), QUIET);
+});
+
+/* ---------------- item 8: the chain walk's over_budget branch ---------------- */
+
+const rrun = `def run_ping(host)\n  system("ping -c 1 " + host)\nend\n\n`;
+/** bare calls whose argument never lines up (an unclosed `[`): each start is charged up to MULTI_CHARS; no input on
+ *  those lines, so only the work budget can list the route */
+const unaligned = (n: number) => rrun + `def show\n  z = params[:h]\n` + "  run_ping [\n".repeat(n) + "end\n";
+test("item 8: the bare-call chain walk lists the route once the helper work budget is spent", { timeout: 60_000 }, () => {
+  assert.deepEqual(rb(unaligned(2000)), { kinds: [], skipped: "over_budget" });
+  // twin: a few such lines stay under the budget (not listed: nothing carries input)
+  assert.deepEqual(rb(unaligned(20)), QUIET);
+});

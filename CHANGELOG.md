@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Mapper (one statement walker, 0.2.9 list items 1-8): the compound-write reader, the multi-statement SQL walk and the
+  check on each use of an argv variable now share one statement walker and one line-continuation rule (each keeps its
+  own bounds). A use of an argv variable is read to the end of its statement across continued lines
+  (`args[1] = "ping " +⏎ h` with `execFile("sh", args)` was silent), and a use read only in part (past the 30-line /
+  4,000-character cap) is listed, never passed as clean. A chained compound write (`$a .= $b .= $h;`, `a += b += h`)
+  writes every target (only the first was tainted), in one pass whatever the chain's length. A compound write nested
+  in another one's right-hand side (a multi-line callback: `out += xs.map(function () { c += h; .. })`) is recorded
+  (before, only a bare `exec(c)` was caught there, through another path; a template or helper sink was silent); the
+  overlapping reads share a work budget, and past it later writes are listed, never skipped. Ruby: a `=>` that belongs
+  to `case .. in X => y` or `rescue => e` inside a call argument no longer makes the argument a keyword-hash pair (it
+  was routed to the wrong parameter and missed). New tests: a PHP statement cut in the SQL walk, and the bare-call
+  chain walk's over-budget branch.
 - Infrastructure (final fix round on the Pulumi YAML and IAM reading, fail closed): an invoker role
   (`roles/run.invoker`, `roles/cloudfunctions.invoker`) granted to `allUsers` / `allAuthenticatedUsers` on a whole
   project, folder or organization is a public-IAM finding again (it opens every service there); on one service or
