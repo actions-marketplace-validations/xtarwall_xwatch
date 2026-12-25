@@ -1166,6 +1166,8 @@ export interface HelperFile {
   code: string; masked: string;
   link?: (name: string, ns?: string) => XLink | undefined;
   nsNames?: ReadonlySet<string>;
+  /** XW37B: a base class this file names that is library code (a built-in, an *Error / *Exception, a library import) */
+  libBase?: (name: string, ns?: string) => boolean;
 }
 export type XLink = { file: HelperFile; name: string }[] | "unresolved" | "over_budget";
 /** cross-file hops followed from the handler's file (handler file -> helper file -> its helper file); a tainted call
@@ -1183,8 +1185,8 @@ export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
  *  hash (Ruby only, XW12 item 1): the last positional parameter, which takes keyword arguments as an implicit options
  *  hash (`def run_ping(host, opts = {})`) when the method declares no keyword parameter and no **opts (-1 otherwise). */
 interface Params { names: string[][]; partial: boolean[]; rest: number; kwrest: number; variadic: boolean; hash: number; dflt: ({ code: string; masked: string } | null)[] }
-interface HelperDef { arrow?: boolean; name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean; defaults?: { code: string; masked: string; unsure?: boolean } | null }
-interface HelperIndex { byName: Map<string, HelperDef[]>; table: Int32Array }
+interface HelperDef { arrow?: boolean; arrowAt?: number; name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean; defaults?: { code: string; masked: string; unsure?: boolean } | null }
+interface HelperIndex { byName: Map<string, HelperDef[]>; table: Int32Array; arrowBudget?: number }
 const NOT_NAME = new Set(["if", "for", "while", "switch", "catch", "synchronized", "using", "foreach", "lock", "fixed", "return", "new", "else", "throw", "case", "await", "yield", "when", "elif", "sizeof", "typeof", "function", "fn", "func", "def", "match", "loop", "unsafe", "do", "try", "in", "is", "as", "not", "and", "or"]);
 const DEFS: Record<SinkLang, RegExp> = {
   python: /^([ \t]*)(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)[ \t]*\(/gm,
@@ -1271,18 +1273,25 @@ const JS_BOUND = /(?:\b(?:const|let|var)[ \t]+|(?<![\w$.])(?:module\.)?exports\.
  *  part of the type). -1: not an arrow function (no `=>`, a `;`, or `,` `)` `]` `}` or a plain `=` at the top of the
  *  type); -2: an annotation that cannot be lined up within 4,000 characters (indexed with no body: a tainted call to it
  *  is listed, never silent). */
-function jsArrowAt(m: string, table: Int32Array, close: number): number {
+/** XW37B (review item 2): one annotation budget per file (steps of the walk below, shared by every typed arrow of the
+ *  file) and a small cap per annotation: a file with very many annotations stays linear; past either, -2 (listed). */
+const ARROW_FILE_BUDGET = 256 * 1024, ARROW_ANNOTATION_CAP = 2048;
+function jsArrowAt(m: string, ix: HelperIndex, close: number): number {
+  const table = ix.table;
   let i = skipBlanks(m, close + 1, false, m.length);
   if (m.startsWith("=>", i)) return i;
   if (m[i] !== ":") return -1;
-  // bounded: a type annotation longer than 4,000 characters is not lined up (-2: listed); a `;` ends it at any depth
-  // (a type's own `;` sits inside a jumped `{…}`), so an unclosed `<` on many lines never walks past its statement
-  const lim = Math.min(m.length, i + 1 + 4000);
+  // bounded: a type annotation longer than the cap is not lined up (-2: listed); a top-level `;` ends it (a type's own
+  // `;` sits inside a jumped `{…}`): inside an open `<…>` it is an annotation that cannot be lined up (-2: listed), at
+  // the top it is no arrow (-1), so an unclosed `<` on many lines never walks past its statement
+  if ((ix.arrowBudget ??= ARROW_FILE_BUDGET) <= 0) return -2;
+  const lim = Math.min(m.length, i + 1 + ARROW_ANNOTATION_CAP);
   let angle = 0;
   for (i++; i < lim; i++) {
+    if (--ix.arrowBudget! < 0) return -2;
     const c = m[i];
     if ((c === "(" || c === "[" || c === "{") && table[i] > i) { if (table[i] >= lim) return -2; i = table[i]; continue; }
-    if (c === ";") return -1;
+    if (c === ";") return angle > 0 ? -2 : -1;
     if (c === "=" && m[i + 1] === ">") { if (angle === 0) return i; i++; continue; }
     if (c === "<") angle++;
     else if (c === ">") { if (angle > 0) angle--; }
@@ -1330,9 +1339,10 @@ function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
     if (NOT_NAME.has(name) || close < 0) continue;
     const arrow = !/\bfunction\b/.test(d[0].slice(d[0].indexOf("=")));
     // `const x = (a + b)`: not a function; XW37 (item 16): a TS return type may stand before the `=>`
-    const ar = arrow ? jsArrowAt(m, ix.table, close) : 0;
+    const ar = arrow ? jsArrowAt(m, ix, close) : 0;
     if (ar === -1) continue;
-    const def: HelperDef = { name, at: d.index!, open, params: null, body: ar === -2 ? null : undefined, ...(arrow ? { arrow: true, headerCall: false } : {}) };
+    // XW37B: the `=>` found here is kept (bodyOf never walks the annotation again: the shared budget may be spent by then)
+    const def: HelperDef = { name, at: d.index!, open, params: null, body: ar === -2 ? null : undefined, ...(arrow ? { arrow: true, headerCall: false, ...(ar >= 0 ? { arrowAt: ar } : {}) } : {}) };
     let l = ix.byName.get(name); if (!l) ix.byName.set(name, (l = [])); l.push(def);
   }
   per.set(lang, ix);
@@ -1479,7 +1489,7 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
     const close = d.open >= 0 ? ix.table[d.open] : -1;
     // XW33C item 3: the `=>` and the body start are found by a linear scan (no fixed window): a body that does not
     // start within the handler-size limit cannot be lined up (null: a tainted call is listed)
-    const arAt = close > 0 ? jsArrowAt(m, ix.table, close) : -1;
+    const arAt = d.arrowAt ?? (close > 0 ? jsArrowAt(m, ix, close) : -1);
     if (arAt >= 0) {
       const oLim = Math.min(m.length, arAt + 2 + MAX_HANDLER_BYTES);
       const o = skipBlanks(m, arAt + 2, true, oLim);
@@ -2021,7 +2031,9 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
     const bci = classIndex(f);
     if (baseNs === undefined && (bci.classes.has(base) || bci.types.has(base) || bci.values.has(base) || !f.link)) return classTarget(f, ix, lang, base, depth + 1);
     const ln = f.link?.(base, baseNs);
-    if (ln === undefined) return "inert";
+    // XW37B (review item 1): a base no project link names runs library code only when it is known to be library code
+    // (a built-in, an *Error / *Exception, a library import); otherwise it cannot be read (null: listed)
+    if (ln === undefined) return f.libBase?.(base, baseNs) ? "inert" : null;
     if (typeof ln === "string" || ln.length !== 1) return null;
     const t = ln[0], tix = indexOf(t.file, lang);
     if (!tix || tix.byName.has(t.name)) return null;
