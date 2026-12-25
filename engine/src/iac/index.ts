@@ -79,7 +79,7 @@ export const IAC_REASONS: Record<string, string> = {
   bicep_stray_bracket: "a stray closing bracket was stepped over; the rest of the file was read",
   bicep_existing_not_read: "an existing resource declared in a [for ...] loop or another form the reader does not walk: child resources in its body are not read, so no-WAF is not concluded for Front Door here or in a caller",
   pulumi_get_not_lookup: "a Pulumi get: that is not an object with an id: the resource is checked as declared here, but it may be a lookup of a resource declared elsewhere",
-  coverage_cap: "more not-understood entries than the per-file cap (the number is the count left out); the entries that change a conclusion are always kept",
+  coverage_cap: "more not-understood entries of one kind than its per-file share (the number is the count left out); no-WAF and NetworkPolicy entries each have their own share, so other kinds never push them out",
   findings_cap: "more findings than the per-file or total cap; the rest are not listed",
 };
 

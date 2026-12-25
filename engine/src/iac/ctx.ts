@@ -5,8 +5,10 @@ export const MAX_FINDINGS_PER_FILE = 200;
 export const MAX_NOTES_PER_FILE = 50;
 export const MAX_BULK_NOTES = 20;
 const BULK_NOTES = new Set(["pulumi_properties_unresolved"]);
+/** each has a share of its own: the no-WAF / NetworkPolicy conclusion is never withheld silently. */
+const RESERVED_NOTES = new Set(["waf_not_concluded", "networkpolicy_not_concluded"]);
 const CONCLUSION_NOTES = new Set([
-  "waf_not_concluded", "networkpolicy_not_concluded", "pulumi_type_not_read", "pulumi_azure_native_not_read",
+  "pulumi_type_not_read", "pulumi_azure_native_not_read",
   "pulumi_yaml_no_resources", "pulumi_get_not_lookup", "bicep_existing_not_read", "tf_dir_partial", "dynamic_block_not_read",
 ]);
 
@@ -30,11 +32,12 @@ export class Ctx {
   /** notes past their share (listed as one `coverage_cap` entry with the count, never silently lost). */
   notesDropped = 0;
   private shares = new Map<string, number>();
-  /** Three shares, so one kind can never crowd out another: high-volume value notes (one per unevaluated Pulumi value)
-   *  get MAX_BULK_NOTES; notes that change a conclusion (no-WAF, NetworkPolicy, unread types and modules) get their own
-   *  MAX_NOTES_PER_FILE; everything else gets MAX_NOTES_PER_FILE. */
+  /** Separate shares, so one kind can never crowd out another: high-volume value notes (one per unevaluated Pulumi
+   *  value) get MAX_BULK_NOTES; waf_not_concluded and networkpolicy_not_concluded each get a reserved share of their own
+   *  (MAX_NOTES_PER_FILE), so unread types or modules can never push them out; the other notes that change a conclusion
+   *  (unread types and modules) share MAX_NOTES_PER_FILE; everything else gets MAX_NOTES_PER_FILE. */
   note(line: number, reason: string): void {
-    const share = BULK_NOTES.has(reason) ? "bulk" : CONCLUSION_NOTES.has(reason) || reason.startsWith("module_") ? "conclusion" : "other";
+    const share = BULK_NOTES.has(reason) ? "bulk" : RESERVED_NOTES.has(reason) ? reason : CONCLUSION_NOTES.has(reason) || reason.startsWith("module_") ? "conclusion" : "other";
     const n = this.shares.get(share) ?? 0;
     if (n >= (share === "bulk" ? MAX_BULK_NOTES : MAX_NOTES_PER_FILE)) { this.notesDropped++; return; }
     this.shares.set(share, n + 1);

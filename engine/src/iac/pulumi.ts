@@ -18,13 +18,16 @@
  *     source (never ours). Any other `get:` (a scalar, no id, an empty id) is checked as declared and listed.
  *   - `fn::secret` is unwrapped before the policy / container-definitions JSON test, so a wrapped JSON string is parsed.
  *     A string mixing literal text and `${...}` is checked for a secret shape with placeholders in (a password URL around
- *     a resolved host is found); under a secret name, one that is not concluded either way is listed.
+ *     a resolved host is found); under a secret name, one that is not concluded either way is listed. The password-URL
+ *     test uses a placeholder with no whitespace / `:` / `/` / `@` and needs literal text in the password segment
+ *     (`${user}:literalpw@` is found, `user:${ref}@` stays quiet). The strings inside a parsed policy /
+ *     container-definitions document get the same checks.
  *   - The finding label keeps Pulumi's own type token: `name (aws:s3:Bucket)`.
  * Programs in other runtimes (nodejs, python, go, dotnet, java) are not read here: listed as before.
  */
 import type { Ctx } from "./ctx.ts";
 import type { TfDir } from "./terraform.ts";
-import { BudgetExceeded, DepthExceeded, MAX_DEPTH, fromJson, get, secretName, secretShaped, str, type Value } from "./model.ts";
+import { BudgetExceeded, DepthExceeded, MAX_DEPTH, fromJson, get, getCI, secretName, secretShaped, str, type Value } from "./model.ts";
 
 /** normalized token (lowercase, `/sub` module segment dropped) → Terraform type. Only kinds with a positive test and a
  *  quiet twin in engine/test/iac-gaps.test.ts are rows; a WAF / Cloud Armor policy itself is a row with no check of its
@@ -147,11 +150,50 @@ function reference(text: string, refs: Map<string, string>, line: number, ctx: C
   if (text.length <= MAX_JSON_STRING) {
     INTERP.lastIndex = 0;
     const sub = text.replace(INTERP, PLACEHOLDER);
-    if (!sub.includes("${") && secretShaped(key ?? "", sub)) return { k: "str", v: sub, line };
+    const hit = sub.includes("${") ? undefined : mixedSecret(sub, key);
+    if (hit !== undefined) return { k: "str", v: hit, line };
     // under a secret name (DB_PASSWORD, API_TOKEN ...), a value that is part literal is not concluded: listed
     if (resolved && key !== undefined && secretName(key)) note(ctx, line);
   } else if (resolved) note(ctx, line);
   return { k: "unknown", ref: text.slice(0, 200), line };
+}
+
+/** stands in for an interpolation in the URL-password test only: no whitespace, `:`, `/` or `@`, so `${user}:pw@host`
+ *  keeps the URL shape. A private-use character, never written in a real value. */
+const URL_PLACEHOLDER = "\uE000";
+/** a URL with a user and a password segment (the same shape as model.ts's password-URL test, the password captured). */
+const PASSWORD_URL = /^[a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{1,128}:([^\s@/]{6,128})@/;
+
+/** `sub` = a mixed value with PLACEHOLDER for each `${...}`. The secret-shaped string to hand on to the map checks, or
+ *  undefined. A password URL counts only when its password segment holds literal text outside the placeholders
+ *  (`${user}:literalpw@` hits, `user:${ref}@` stays quiet: that password is not in the repo). */
+function mixedSecret(sub: string, key: string | undefined): string | undefined {
+  if (secretShaped(key ?? "", sub)) return sub;
+  if (sub.length > MAX_JSON_STRING) return undefined;
+  const u = sub.split(PLACEHOLDER).join(URL_PLACEHOLDER);
+  const m = PASSWORD_URL.exec(u.trim());
+  return m && m[1]!.split(URL_PLACEHOLDER).join("") !== "" ? u : undefined;
+}
+
+/** a parsed policy / container-definitions document: every string holding a placeholder (it came from `${...}`) gets
+ *  the same checks as a mixed value in the YAML (reference()): secret-shaped → handed on as a plain string; under a
+ *  secret name and not concluded → listed. `key` = the setting's name (the map key, or the `name` of a { name, value }). */
+function mixedInTree(v: Value, key: string | undefined, resolved: boolean, ctx: Ctx, depth: number): Value {
+  ctx.budget.spend();
+  if (depth > MAX_DEPTH) throw new DepthExceeded("depth");
+  if (v.k === "str") {
+    if (!v.v.includes(PLACEHOLDER)) return v;
+    const hit = mixedSecret(v.v, key);
+    if (hit !== undefined) return { k: "str", v: hit, line: v.line };
+    if (resolved && key !== undefined && secretName(key)) note(ctx, v.line);
+    return v;
+  }
+  if (v.k === "list") return { k: "list", items: v.items.map((x) => mixedInTree(x, undefined, resolved, ctx, depth + 1)), line: v.line };
+  if (v.k !== "obj") return v;
+  const pairName = str(getCI(v, "name"));
+  const m = new Map<string, Value>();
+  for (const [k, x] of v.entries) m.set(k, mixedInTree(x, k.toLowerCase() === "value" && pairName !== undefined ? pairName : k, resolved, ctx, depth + 1));
+  return { k: "obj", entries: m, line: v.line };
 }
 
 /** `fn::secret` only marks its argument secret: its argument, unwrapped (bounded). */
@@ -169,11 +211,14 @@ function unwrapSecret(v: Value): Value {
  *  parse that way (an interpolation outside a JSON string) or names something not in this file is listed. */
 function jsonString(v: { v: string; line: number }, refs: Map<string, string>, ctx: Ctx): Value {
   if (v.v.length > MAX_JSON_STRING) { note(ctx, v.line); return { k: "unknown", ref: v.v.slice(0, 200), line: v.line }; }
-  if (!allResolved(v.v, refs)) note(ctx, v.line);
+  const resolved = allResolved(v.v, refs);
+  if (!resolved) note(ctx, v.line);
   INTERP.lastIndex = 0;
   const text = v.v.replace(INTERP, PLACEHOLDER);
   if (text.includes("${")) { note(ctx, v.line); return { k: "unknown", ref: v.v.slice(0, 200), line: v.line }; }
-  try { return fromJson(JSON.parse(text), ctx.budget, 0, v.line); }
+  // the mixed strings inside get the same secret checks as a mixed value in the YAML (a password URL around a resolved
+  // host in containerDefinitions' environment is found; a secret-named part-literal value is listed)
+  try { return mixedInTree(fromJson(JSON.parse(text), ctx.budget, 0, v.line), undefined, resolved, ctx, 0); }
   catch (e) {
     if (e instanceof BudgetExceeded || e instanceof DepthExceeded) throw e;
     note(ctx, v.line); // the parse message can quote the file: never kept
