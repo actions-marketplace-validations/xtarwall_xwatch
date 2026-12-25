@@ -1011,8 +1011,21 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
 
 /* ------------------------------------------------------------------ helper calls (XW8) ------------------------------------------------------------------ */
 
-/** The comment-free / string-blanked text of the file that holds the handler (same rules as the handler text). */
-export interface HelperFile { code: string; masked: string }
+/** The comment-free / string-blanked text of the file that holds the handler (same rules as the handler text).
+ *  XW33: `link` resolves a name the file imports from ANOTHER file of the same project (`import { f } from ./db`,
+ *  `from .db import f`): a list of { file, name } targets, "unresolved" (a project import whose file or name cannot be
+ *  read: the call is listed), "over_budget" (the scan's cross-file budget is spent: listed), or undefined (not a project
+ *  import: a library, a built-in, a local name; nothing changes). `ns` is the qualifier of a module call (`db.f(x)`),
+ *  asked only for the names in `nsNames`. */
+export interface HelperFile {
+  code: string; masked: string;
+  link?: (name: string, ns?: string) => XLink | undefined;
+  nsNames?: ReadonlySet<string>;
+}
+export type XLink = { file: HelperFile; name: string }[] | "unresolved" | "over_budget";
+/** cross-file hops followed from the handler's file (handler file -> helper file -> its helper file); a tainted call
+ *  that needs one more hop is listed (over_budget). */
+export const MAX_XFILE_DEPTH = 2;
 /** helper bodies followed per handler, and how deep a chain of helpers is followed: a fixed, linear budget. A tainted
  *  call past either is listed under "Not assessed" (over_budget), never passed as clean. */
 export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
@@ -1025,7 +1038,7 @@ export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
  *  hash (Ruby only, XW12 item 1): the last positional parameter, which takes keyword arguments as an implicit options
  *  hash (`def run_ping(host, opts = {})`) when the method declares no keyword parameter and no **opts (-1 otherwise). */
 interface Params { names: string[][]; partial: boolean[]; rest: number; kwrest: number; variadic: boolean; hash: number; dflt: ({ code: string; masked: string } | null)[] }
-interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean; defaults?: { code: string; masked: string; unsure?: boolean } | null }
+interface HelperDef { arrow?: boolean; name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean; defaults?: { code: string; masked: string; unsure?: boolean } | null }
 interface HelperIndex { byName: Map<string, HelperDef[]>; table: Int32Array }
 const NOT_NAME = new Set(["if", "for", "while", "switch", "catch", "synchronized", "using", "foreach", "lock", "fixed", "return", "new", "else", "throw", "case", "await", "yield", "when", "elif", "sizeof", "typeof", "function", "fn", "func", "def", "match", "loop", "unsafe", "do", "try", "in", "is", "as", "not", "and", "or"]);
 const DEFS: Record<SinkLang, RegExp> = {
@@ -1034,13 +1047,21 @@ const DEFS: Record<SinkLang, RegExp> = {
   go: /\bfunc[ \t]+(?:\([^()\n]{0,200}\)[ \t]*)?([A-Za-z_]\w*)[ \t]*\(/g,
   php: /\bfunction[ \t]+&?([A-Za-z_]\w*)[ \t]*\(/g,
   rust: /\bfn[ \t]+([A-Za-z_]\w*)[ \t]*(?:<[^>{};\n]{0,200}>)?[ \t]*\(/g,
-  js: /\bfunction[ \t]*\*?[ \t]+([A-Za-z_$][\w$]*)[ \t]*\(/g,
+  // XW33C item 1: no two blank runs side by side (`function` + a long blank run was quadratic); `function *f(` too
+  js: /\bfunction(?:[ \t]*\*[ \t]*|[ \t]+)([A-Za-z_$][\w$]*)[ \t]*\(/g,
   // Kotlin `fun name(`, or a Java / C# method: a name after a return type (an identifier, `>` or `]`), body `{` after
   jvm: /\bfun[ \t]+(?:<[^>\n]{0,200}>[ \t]*)?(?:[\w.]+\.)?([A-Za-z_]\w*)[ \t]*\(|(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
   // XW25: a generic method (`string Gen<T>(T host)`, `T Run<T, U>(`) is a definition too
   dotnet: /(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*(?:<[\w\s,.?\[\]:<>]{0,200}>[ \t]*)?\(/g,
 };
 const helperIndex = new WeakMap<HelperFile, Map<SinkLang, HelperIndex>>();
+/** XW33C item 3: the first index at or after `i` that is not a blank (space, tab, CR; and line breaks when `newlines`),
+ *  or `lim`. Linear: no lookahead window. */
+function skipBlanks(m: string, i: number, newlines: boolean, lim: number): number {
+  for (; i < lim; i++) { const c = m[i]; if (c !== " " && c !== "\t" && c !== "\r" && !(newlines && c === "\n")) break; }
+  return i;
+}
+const JS_BOUND = /(?:\b(?:const|let|var)[ \t]+|(?<![\w$.])(?:module\.)?exports\.)([A-Za-z_$][\w$]*)[ \t]*=[ \t]*(?:async[ \t]+)?(?:function\b[ \t]*(?:\*[ \t]*)?(?:[A-Za-z_$][\w$]*[ \t]*)?)?\(/g;
 
 function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
   if (file.code.length !== file.masked.length || file.masked.length > 4 * MAX_HANDLER_BYTES) return null;
@@ -1068,8 +1089,23 @@ function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
     if ((lang === "jvm" || lang === "dotnet") && /\b(?:class|record|struct)[ \t]+$/.test(m.slice(Math.max(0, d.index! - 16), d.index!))) def.type = true;
     let l = ix.byName.get(name); if (!l) ix.byName.set(name, (l = [])); l.push(def);
   }
+  // XW33: JS / TS functions bound to a name (`export const f = (x) => ..`, `const f = async function (x) {..}`,
+  // `exports.f = (x) => ..`): indexed like `function f(`, so they are followed (same file and across files)
+  if (lang === "js") for (const d of m.matchAll(JS_BOUND)) {
+    const name = d[1], open = d.index! + d[0].length - 1, close = ix.table[open];
+    if (NOT_NAME.has(name) || close < 0) continue;
+    const arrow = !/\bfunction\b/.test(d[0].slice(d[0].indexOf("=")));
+    if (arrow && !m.startsWith("=>", skipBlanks(m, close + 1, false, m.length))) continue; // `const x = (a + b)`: not a function
+    const def: HelperDef = { name, at: d.index!, open, params: null, body: undefined, ...(arrow ? { arrow: true, headerCall: false } : {}) };
+    let l = ix.byName.get(name); if (!l) ix.byName.set(name, (l = [])); l.push(def);
+  }
   per.set(lang, ix);
   return ix;
+}
+
+/** XW33: whether a file defines a helper of this name (the same index the follower reads). */
+export function definesName(file: HelperFile, lang: SinkLang, name: string): boolean {
+  return indexOf(file, lang)?.byName.has(name) === true;
 }
 
 /** positions of `ch` outside brackets in `s` (masked text). */
@@ -1202,6 +1238,36 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
     }
     // past the line cap without the body's end: it cannot be lined up (never the rest of the file)
     body = lines >= 4000 ? null : { start: d.at, end, brace: -1 };
+  } else if (d.arrow) {
+    // XW33: an arrow function: a `{ .. }` body, or an expression body to the end of its statement
+    const close = d.open >= 0 ? ix.table[d.open] : -1;
+    // XW33C item 3: the `=>` and the body start are found by a linear scan (no fixed window): a body that does not
+    // start within the handler-size limit cannot be lined up (null: a tainted call is listed)
+    const arAt = close > 0 ? skipBlanks(m, close + 1, false, m.length) : -1;
+    if (arAt >= 0 && m.startsWith("=>", arAt)) {
+      const oLim = Math.min(m.length, arAt + 2 + MAX_HANDLER_BYTES);
+      const o = skipBlanks(m, arAt + 2, true, oLim);
+      if (o >= oLim) body = null;
+      else if (m[o] === "{") { const e = ix.table[o]; if (e > o) body = { start: d.at, end: e + 1, brace: o }; }
+      else {
+        let i = o, prev = "", nextAt = -1, lost = false;
+        const lim = Math.min(m.length, o + MAX_HANDLER_BYTES);
+        for (; i < lim; i++) {
+          const c = m[i];
+          if ((c === "(" || c === "[" || c === "{") && ix.table[i] > i) { i = ix.table[i]; prev = m[i]; continue; }
+          if (c === ";" || c === ")" || c === "]" || c === "}" || c === ",") break;
+          if (c === "\n") {
+            // a statement ends at a line break unless the expression visibly goes on (`+` at the end, `.x` next); the
+            // next non-blank is found once per blank run (linear), however long the run
+            if (nextAt <= i) nextAt = skipBlanks(m, i + 1, true, lim);
+            if (nextAt >= lim) { lost = lim < m.length; break; }
+            if (!/[-+*/%&|^!?:=<>,.(]/.test(prev) && !/[-+*/%&|^?:=<>.]/.test(m[nextAt])) break;
+          } else if (c !== " " && c !== "\t" && c !== "\r") prev = c;
+        }
+        if (!lost && i < lim && i > o) body = { start: d.at, end: i, brace: -1 };
+        else if (!lost && i === lim && lim === m.length && i > o) body = { start: d.at, end: i, brace: -1 };
+      }
+    }
   } else if ((lang === "jvm" || lang === "dotnet" || lang === "php") && /\babstract\b/.test(m.slice(m.lastIndexOf("\n", d.at) + 1, d.at))) {
     d.decl = true;
   } else {
@@ -1545,13 +1611,151 @@ export const HELPER_WORK = 4 * 1024 * 1024;
  * cannot be read, an argument no parameter takes (unless the last one is variadic), or a body that cannot be lined up
  * make the route over_budget; an overloaded name follows every candidate; destructured parameters take the input.
  */
+interface Scope { file: HelperFile; ix: HelperIndex; x: number }
+const fileIds = new WeakMap<HelperFile, number>();
+let nextFileId = 1;
+const fileId = (f: HelperFile) => { let n = fileIds.get(f); if (n === undefined) fileIds.set(f, (n = nextFileId++)); return n; };
+const EMPTY_IX: HelperIndex = { byName: new Map(), table: new Int32Array(0) };
+/** XW33 item 7: what a non-function name in another file is, for a call to it (cached per file + name: linear per scan):
+ *  "inert" = a type / interface / struct with no same-named value binding, or a class whose constructor (`constructor`,
+ *  `__init__`, `__construct`) makes no call (it only stores values); a definition = that constructor, followed like a
+ *  helper (it makes calls); null = anything else (a value binding: the caller lists a tainted call). */
+const typeCache = new WeakMap<HelperFile, Map<string, HelperDef | "inert" | null>>();
+function classTarget(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: string, depth = 0): HelperDef | "inert" | null {
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return null;
+  let cache = typeCache.get(f); if (!cache) typeCache.set(f, (cache = new Map()));
+  if (cache.has(name)) return cache.get(name)!;
+  if (depth > 8) return null; // a base chain too long to follow: listed
+  cache.set(name, null); // a class that extends itself (a cycle) is not known to be inert: listed
+  const v = classTargetOnce(f, ix, lang, name, depth);
+  cache.set(name, v);
+  return v;
+}
+/** XW33C item 2: the `{` that opens a JS / TS / PHP class body, walking from just after the class name: generics
+ *  (`<T extends { id: string }, U = () => void>`) and heritage brackets (`extends mixin({..})`) are jumped; -1 when it
+ *  cannot be lined up within the limit. `heritage` is the text between the name (and generics) and the brace. */
+function classBrace(m: string, table: Int32Array, from: number): { brace: number; heritage: string } {
+  let angle = 0, hStart = from;
+  const lim = Math.min(m.length, from + 4000);
+  for (let i = from; i < lim; i++) {
+    const c = m[i];
+    if ((c === "(" || c === "[" || (c === "{" && angle > 0)) && table[i] > i) { i = table[i]; continue; }
+    if (c === "<") angle++;
+    else if (c === ">" && m[i - 1] !== "=") { if (angle > 0 && --angle === 0) hStart = i + 1; }
+    else if (c === "{" && angle === 0) return { brace: i, heritage: m.slice(hStart, i) };
+    else if (c === ";" || c === "}") return { brace: -1, heritage: "" };
+  }
+  return { brace: -1, heritage: "" };
+}
+function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: string, depth: number): HelperDef | "inert" | null {
+  const m = f.masked, n = name.replace(/\$/g, "\\$");
+  // a value of the same name (TS allows `type F` beside `const F`): never suppressed by the type
+  if (new RegExp(`(?:^|[^\\w$.])(?:const|let|var|function)[ \\t]+${n}(?![\\w$])|(?:^|[^\\w$.])exports\\.${n}[ \\t]*=|^[ \\t]*${n}[ \\t]*=(?![=>])`, "m").test(m)) return null;
+  const cls = new RegExp(`(?:^|[^\\w$])class[ \\t]+${n}(?![\\w$])`).exec(m);
+  if (!cls) return new RegExp(`(?:^|[^\\w$])(?:interface|type|struct)[ \\t]+${n}(?![\\w$])`).test(m) ? "inert" : null;
+  const pos = cls.index + cls[0].lastIndexOf("class"); // the match may start at the character before `class`
+  let ctor: HelperDef | undefined, base: string | null | undefined; // undefined: no base; null: a base that cannot be followed
+  const afterName = cls.index + cls[0].length;
+  if (lang === "python") {
+    // XW33C item 2: `class F(Base):` with no __init__ of its own runs the base's: followed when the base is a class of
+    // this file, else listed; `class F:`, `class F():` and `class F(object):` have no base
+    const o = skipBlanks(m, afterName, false, m.length);
+    if (m[o] === "(") {
+      const e = ix.table[o];
+      if (e < 0) return null;
+      const bases = m.slice(o + 1, e).split(",").map((b) => b.trim()).filter((b) => b && b !== "object");
+      base = bases.length === 0 ? undefined : bases.length === 1 && /^[A-Za-z_]\w*$/.test(bases[0]) ? bases[0] : null;
+    }
+    const ls = m.lastIndexOf("\n", pos) + 1, indent = /^[ \t]*/.exec(m.slice(ls))![0].length;
+    let end = m.length;
+    for (let i = m.indexOf("\n", pos); i >= 0 && i < m.length;) {
+      const le = m.indexOf("\n", i + 1) < 0 ? m.length : m.indexOf("\n", i + 1), line = m.slice(i + 1, le);
+      if (line.trim() && /^[ \t]*/.exec(line)![0].length <= indent) { end = i + 1; break; }
+      i = le < m.length ? le : -1;
+    }
+    ctor = ix.byName.get("__init__")?.find((d) => d.at > pos && d.at < end);
+  } else if (lang === "js" || lang === "php") {
+    const cb = classBrace(m, ix.table, afterName), brace = cb.brace, end = brace >= 0 ? ix.table[brace] : -1;
+    if (end < 0) return null; // a class body that cannot be lined up: not known to be inert
+    // XW33C item 2: `extends X` with no constructor of its own runs X's: followed when X is a class of this file, else
+    // listed (`implements` alone has no constructor to run); a PHP trait (`use T;` in the body) may bring one: listed
+    const ext = /(?:^|[^\w$])extends(?![\w$])/.exec(cb.heritage);
+    if (ext) {
+      let b = cb.heritage.slice(ext.index + ext[0].length);
+      const im = /(?:^|[^\w$])implements(?![\w$])/.exec(b);
+      if (im) b = b.slice(0, im.index);
+      if (b.includes("<")) b = b.slice(0, b.indexOf("<"));
+      b = b.trim();
+      base = /^[A-Za-z_$][\w$]*$/.test(b) ? b : null;
+    }
+    if (lang === "php" && /(?:^|[;{}])[ \t\r\n]*use[ \t]+[\\A-Za-z_]/.test(m.slice(brace, end))) base ??= null;
+    if (lang === "php") ctor = ix.byName.get("__construct")?.find((d) => d.at > brace && d.at < end);
+    else for (let i = brace + 1; i < end; i++) {
+      const c = m[i];
+      if ((c === "(" || c === "[" || c === "{") && ix.table[i] > i) { i = ix.table[i]; continue; }
+      if (c === "c" && m.startsWith("constructor", i) && !/[\w$.]/.test(m[i - 1] ?? "")) {
+        const o = /^constructor[ \t]*\(/.exec(m.slice(i, i + 40));
+        if (o) { ctor = { name: "constructor", at: i, open: i + o[0].length - 1, params: null, body: undefined }; break; }
+      }
+    }
+  } else return "inert"; // Go has no classes; Ruby `Foo.new(..)` is not a call to `Foo(`
+  if (!ctor) {
+    if (base === undefined) return "inert"; // no constructor of its own and no base: nothing runs but field set-up
+    if (base === null || base === name) return null;
+    return classTarget(f, ix, lang, base, depth + 1); // the base's constructor runs (a base not in this file: null, listed)
+  }
+  const body = bodyOf(f, ix, ctor, lang), close = ctor.open >= 0 ? ix.table[ctor.open] : -1;
+  if (!body || close < 0) return ctor; // cannot be lined up: the follower lists a tainted call
+  return /[\w$>\]?)][ \t]*\(|`/.test(f.code.slice(close + 1, body.end)) ? ctor : "inert";
+}
+/** XW33: a module-qualified call (`db.findUser(id)`, `repo.find(uid)`, Go `store.Get(id)`, `Helpers::run(x)`). */
+const QCALL_DOTTED = /(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*){1,8})\.([A-Za-z_]\w*)[ \t]*\(/g;
+const QCALL = /(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*(?:\.|::)[ \t]*([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
+
 function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, masked: string, lang: SinkLang, file: HelperFile): SinkResult {
-  const ix = indexOf(file, lang);
-  if (!ix || ix.byName.size === 0) return own.res;
+  const ix0 = indexOf(file, lang);
+  if (!ix0 && !file.link) return own.res;
+  if ((!ix0 || ix0.byName.size === 0) && !file.link) return own.res;
+  const root: Scope = { file, ix: ix0 ?? EMPTY_IX, x: 0 };
   const R = RULES[lang];
   const out = new Map<SinkKind, SinkHit>(own.res.hits.map((h) => [h.kind, h]));
-  let skipped = own.res.skipped, followed = 0, over = false, work = HELPER_WORK;
+  let skipped = own.res.skipped, followed = 0, over = false, unread = false, work = HELPER_WORK;
   const memo = new Set<string>();
+  /** XW33: the definitions a call names, in the scope's own file, else through its imports into another project file
+   *  (a barrel / re-export is one more hop). "unresolved" / "over_budget": listed when the call carries input. */
+  const lookup = (name: string, sc: Scope, ns?: string): { defs: HelperDef[]; sc: Scope }[] | "unresolved" | "over_budget" | undefined => {
+    if (ns === undefined) { const l = sc.ix.byName.get(name); if (l) return [{ defs: l, sc }]; }
+    const go = (f: HelperFile, n: string, q: string | undefined, x: number, seen: Set<string>): { defs: HelperDef[]; sc: Scope }[] | "unresolved" | "over_budget" | undefined => {
+      const ln = f.link?.(n, q);
+      if (ln === undefined || ln === "unresolved" || ln === "over_budget") return ln;
+      if (x + 1 > MAX_XFILE_DEPTH) return "over_budget";
+      const found: { defs: HelperDef[]; sc: Scope }[] = [];
+      let types = 0;
+      for (const t of ln) {
+        const key = `${fileId(t.file)}:${t.name}`;
+        if (seen.has(key)) continue; // an import cycle: each file + name is looked at once
+        seen.add(key);
+        const tix = indexOf(t.file, lang);
+        if (!tix) return "unresolved"; // too large or unreadable: listed
+        const l = tix.byName.get(t.name);
+        if (l) { found.push({ defs: l, sc: { file: t.file, ix: tix, x: x + 1 } }); continue; }
+        // a class / type of that name (`MyForm(request.POST)`, `new User(body)`): a type, or a class whose constructor
+        // makes no call, is inert; a constructor that makes calls is followed like a helper (XW33 item 7)
+        const ct = classTarget(t.file, tix, lang, t.name);
+        if (ct === "inert") { types++; continue; }
+        if (ct) { found.push({ defs: [ct], sc: { file: t.file, ix: tix, x: x + 1 } }); continue; }
+        // not defined there: re-exported from yet another file (`export { f } from ./impl`), else unreadable here
+        // (`export const f = () => ..`, `exports.f = ..`): listed
+        const r = go(t.file, t.name, undefined, x + 1, seen);
+        if (r === undefined) return "unresolved";
+        if (typeof r === "string") return r;
+        found.push(...r);
+      }
+      if (!found.length && types) return undefined;
+      return found.length ? found : "unresolved"; // a re-export loop, or nothing to read: listed
+    };
+    return go(sc.file, name, ns, sc.x, new Set());
+  };
   const merge = (h: SinkHit) => {
     const guardAt = h.kind === "ssrf" ? own.ctx.ssrfHintAt : h.kind === "path_traversal" ? own.ctx.pathHintAt : -1;
     const hit: SinkHit = guardAt >= 0 ? { kind: h.kind, weak: true, guardAt } : h.weak ? { kind: h.kind, weak: true } : { kind: h.kind };
@@ -1559,16 +1763,31 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
   };
   const reads = (d: HelperDef, hCode: string, hMasked: string) => (d.reads ??= readsRequest(hCode, hMasked, R, lang));
-  const namesHelper = (t: string) => { for (const m of t.matchAll(/[A-Za-z_$][\w$]*([!?])?/g)) if (ix.byName.has(m[0]) || (m[1] && ix.byName.has(m[0].slice(0, -1)))) return true; return false; };
-  const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table) => {
+  const namesHelper = (t: string, sc: Scope) => { for (const m of t.matchAll(/[A-Za-z_$][\w$]*([!?])?/g)) if (sc.ix.byName.has(m[0]) || (m[1] && sc.ix.byName.has(m[0].slice(0, -1))) || sc.file.link?.(m[0]) !== undefined) return true; return false; };
+  /** XW33: a call into another file that cannot be followed: listed when it carries input */
+  const notFollowed = (r: "unresolved" | "over_budget", ctx: HandlerCtx, bodyCode: string, bodyMasked: string, open: number, end: number) => {
+    const e = end > open ? end : Math.min(bodyMasked.length, open + 4000);
+    if (ctx.carries({ code: bodyCode.slice(open, e), masked: bodyMasked.slice(open, e) })) { if (r === "unresolved") unread = true; else over = true; }
+  };
+  const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table, sc: Scope = root) => {
+    const ix = sc.ix;
     // 0.2.9 item 10 (XW24): C# calls qualified by a type or a receiver (`Svc.Ping()`, `_svc?.RunPing(h)`,
     // `global::Svc.RunPing(h)`) to a same-file name are followed like bare ones (CALL skips a name after a `.`); an
     // unrelated `obj.Ping()` that shares the name is followed too (fail closed)
-    const callMatches = lang === "dotnet" ? [...bodyMasked.matchAll(CALL), ...bodyMasked.matchAll(CALL_QUAL_CS), ...bodyMasked.matchAll(CALL_GEN_CS)] :bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL);
+    const callMatches = lang === "dotnet" ? [...bodyMasked.matchAll(CALL), ...bodyMasked.matchAll(CALL_QUAL_CS), ...bodyMasked.matchAll(CALL_GEN_CS)] : bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL);
     for (const m of callMatches) {
       if (work < 0) return;
-      const defs = ix.byName.get(m[1]);
-      if (!defs) continue;
+      let defs = ix.byName.get(m[1]);
+      let groups: { defs: HelperDef[]; sc: Scope }[] | null = defs ? [{ defs, sc }] : null;
+      if (!defs) {
+        // XW33: a name imported from another project file (never `this.x(` / `self.x(`: a method of this file's type)
+        if (!sc.file.link || /^(?:self\.|this\.|\$this->|self::|static::|cls\.)/.test(m[0])) continue;
+        const r = lookup(m[1], sc);
+        if (r === undefined) continue;
+        if (typeof r === "string") { const open = m.index! + m[0].length - 1; work -= 1; notFollowed(r, ctx, bodyCode, bodyMasked, open, table[open]); continue; }
+        groups = r; defs = r[0]?.defs;
+        if (!defs) continue;
+      }
       // a declaration, not a call: `def ping(`, `fun ping(`, `function ping(`, or a Java / C# `String ping(`
       const pre = bodyMasked.slice(Math.max(0, m.index! - 40), m.index!);
       if (/(?:^|[^\w$])(?:def|fn|func|function|fun)[ \t]+$/.test(pre)) continue;
@@ -1585,7 +1804,35 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         if (ctx.carries({ code: bodyCode.slice(open, e), masked: bodyMasked.slice(open, e) })) over = true;
         continue;
       }
-      if (site(defs, args, ctx, depth)) return;
+      for (const g of groups!) if (site(g.defs, args, ctx, depth, g.sc)) return;
+    }
+    // XW33: a module-qualified call into another project file (`db.findUser(id)`, `from . import repo; repo.find(uid)`)
+    if (sc.file.link && sc.file.nsNames?.size) for (const m of bodyMasked.matchAll(QCALL)) {
+      if (work < 0) return;
+      if (!sc.file.nsNames.has(m[1])) continue;
+      const open = m.index! + m[0].length - 1, end = table[open];
+      work -= 1 + (end > open ? end - open : Math.min(4000, bodyMasked.length - open));
+      if (work < 0) { over = true; return; }
+      const r = lookup(m[2], sc, m[1]);
+      if (r === undefined) continue;
+      if (typeof r === "string") { notFollowed(r, ctx, bodyCode, bodyMasked, open, end); continue; }
+      const args = end > open ? callArgs(bodyCode, bodyMasked, open, table) : null;
+      if (!args) { notFollowed("over_budget", ctx, bodyCode, bodyMasked, open, end); continue; }
+      for (const g of r) if (site(g.defs, args, ctx, depth, g.sc)) return;
+    }
+    // XW33 item 3: a call through a dotted module name (`import app.net` then `app.net.run_ping(h)`)
+    if (lang === "python" && sc.file.link && sc.file.nsNames?.size) for (const m of bodyMasked.matchAll(QCALL_DOTTED)) {
+      if (work < 0) return;
+      if (!sc.file.nsNames.has(m[1])) continue;
+      const open = m.index! + m[0].length - 1, end = table[open];
+      work -= 1 + (end > open ? end - open : Math.min(4000, bodyMasked.length - open));
+      if (work < 0) { over = true; return; }
+      const r = lookup(m[2], sc, m[1]);
+      if (r === undefined) continue;
+      if (typeof r === "string") { notFollowed(r, ctx, bodyCode, bodyMasked, open, end); continue; }
+      const args = end > open ? callArgs(bodyCode, bodyMasked, open, table) : null;
+      if (!args) { notFollowed("over_budget", ctx, bodyCode, bodyMasked, open, end); continue; }
+      for (const g of r) if (site(g.defs, args, ctx, depth, g.sc)) return;
     }
     // XW12 item 3: a Ruby call without brackets at a statement start (`run_ping params[:h]`)
     // 0.2.9 item 7: then along a chain of bare calls (`puts run_ping h`, `if run_ping h`), each hop past the last
@@ -1603,8 +1850,11 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         work -= 1 + (from - hop);
         if (work < 0) { over = true; return; }
         if (from > walked) walked = from;
-        const defs = ix.byName.get(name);
-        if (defs) {
+        // XW33 item 6: a name from a require_relative file is followed too; one that cannot be read is listed
+        const own = ix.byName.get(name);
+        let groups: { defs: HelperDef[]; sc: Scope }[] | null = own ? [{ defs: own, sc }] : null, miss: "unresolved" | "over_budget" | null = null;
+        if (!own && sc.file.link) { const r = lookup(name, sc); if (Array.isArray(r)) groups = r; else if (typeof r === "string") miss = r; }
+        if (groups || miss) {
           const amb = { from: -1, to: -1 };
           const to = rubyArgsEnd(bodyMasked, table, from, bodyCode, amb);
           work -= 1 + (to > from ? to - from : Math.min(MULTI_CHARS, bodyMasked.length - from));
@@ -1623,7 +1873,8 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
             else if (c === ",") { args.push({ code: bodyCode.slice(s, i), masked: bodyMasked.slice(s, i) }); s = i + 1; }
           }
           if (bodyMasked.slice(s, to).trim()) args.push({ code: bodyCode.slice(s, to), masked: bodyMasked.slice(s, to) });
-          if (site(defs, args, ctx, depth)) return;
+          if (miss) { if (ctx.carries({ code: bodyCode.slice(from, to), masked: bodyMasked.slice(from, to) })) { if (miss === "unresolved") unread = true; else over = true; } }
+          else for (const g of groups!) if (site(g.defs, args, ctx, depth, g.sc)) return;
         }
         RUBY_NEXT.lastIndex = from;
         const n = RUBY_NEXT.exec(bodyMasked);
@@ -1635,11 +1886,14 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     // carries input (never parsed further)
     if (lang === "ruby") for (const m of bodyMasked.matchAll(RUBY_AMBIG)) {
       if (work < 0) return;
-      if (!ix.byName.has(m[1])) continue;
+      // XW33 item 6: a name from a require_relative file too (listed as unread when it cannot be read)
+      let kind: "over" | "unread" | null = ix.byName.has(m[1]) ? "over" : null;
+      if (!kind && sc.file.link) { const r = lookup(m[1], sc); kind = r === undefined ? null : r === "unresolved" ? "unread" : "over"; }
+      if (!kind) continue;
       const from = m.index! + m[0].length, nl = bodyMasked.indexOf("\n", from), e = Math.min(nl < 0 ? bodyMasked.length : nl, from + MULTI_CHARS);
       work -= 1 + (e - from);
       if (work < 0) { over = true; return; }
-      if (ctx.carries({ code: bodyCode.slice(from, e), masked: bodyMasked.slice(from, e) })) over = true;
+      if (ctx.carries({ code: bodyCode.slice(from, e), masked: bodyMasked.slice(from, e) })) { if (kind === "unread") unread = true; else over = true; }
     }
     // XW12 item 2: a call inside a string template (`"${ping(h)}"`, `"#{ping(h)}"`, `f"{ping(h)}"`) is read as code
     for (const t of templates(bodyCode, bodyMasked, lang)) {
@@ -1648,13 +1902,14 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (work < 0) { over = true; return; }
       // XW21 item b: unsure text fails closed even with no visible input: one that reads the request or names ANY
       // same-file helper (`Svc.Ping()` may read Request.Query itself) lists the route (its masked text is its raw text)
-      if (t.unsure) { if (!over && (ctx.carries(t) || namesHelper(t.code))) over = true; continue; }
-      visit(t.code, t.masked, ctx, depth, bracketTable(t.masked));
+      if (t.unsure) { if (!over && (ctx.carries(t) || namesHelper(t.code, sc))) over = true; continue; }
+      visit(t.code, t.masked, ctx, depth, bracketTable(t.masked), sc);
       if (work < 0) return;
     }
   };
   /** one call site: the same-file definitions of its name and its arguments; true = out of work (stop). */
-  const site = (defs: HelperDef[], args: Call["args"], ctx: HandlerCtx, depth: number): boolean => {
+  const site = (defs: HelperDef[], args: Call["args"], ctx: HandlerCtx, depth: number, sc: Scope): boolean => {
+    const file = sc.file, ix = sc.ix, fid = fileId(file);
     {
       const tainted = args.map((a) => ctx.carries(a));
       const anyTaint = tainted.some(Boolean);
@@ -1723,7 +1978,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         const dv = fed.size ? defaultsOf(file, ix, d, lang) : null;
         if (dv?.unsure) over = true; // an interpolated default that cannot be lined up: listed
         if (dv) {
-          const dkey = `${d.at}:=${[...fed].sort().join(",")}`;
+          const dkey = `${fid}:${d.at}:=${[...fed].sort().join(",")}`;
           if (!memo.has(dkey)) {
             if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) over = true;
             else {
@@ -1734,7 +1989,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
                 const r = sinksOnce(dv.code, dv.masked, lang, [...fed], 0, own.ctx.mode);
                 for (const h of r.res.hits) merge(h);
                 if (r.res.skipped && !skipped) skipped = r.res.skipped;
-                visit(dv.code, dv.masked, r.ctx, depth + 1);
+                visit(dv.code, dv.masked, r.ctx, depth + 1, undefined, sc);
                 if (work < 0) return true;
               }
             }
@@ -1754,20 +2009,21 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         if ((lang === "jvm" || lang === "dotnet") && body.brace >= 0 && (d.inert ??= !/[\w$>\]?)][ \t]*\(|`/.test(file.code.slice(body.brace + 1, body.end - 1)))) continue;
         const hCode = file.code.slice(body.start, body.end), hMasked = file.masked.slice(body.start, body.end);
         if (fed.size === 0 && !reads(d, hCode, hMasked)) continue;
-        const key = `${d.at}:${[...fed].sort().join(",")}`;
+        const key = `${fid}:${d.at}:${[...fed].sort().join(",")}`;
         if (memo.has(key)) continue;
         if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) { over = true; continue; }
         memo.add(key); followed++;
         const r = sinksOnce(hCode, hMasked, lang, [...fed], 0, own.ctx.mode);
         for (const h of r.res.hits) merge(h);
         if (r.res.skipped && !skipped) skipped = r.res.skipped;
-        visit(hCode, hMasked, r.ctx, depth + 1);
+        visit(hCode, hMasked, r.ctx, depth + 1, undefined, sc);
         if (work < 0) return true;
       }
     }
     return false;
   };
-  visit(code, masked, own.ctx, 0);
+  visit(code, masked, own.ctx, 0, own.ctx.table, root);
+  if (unread && !skipped) skipped = "calls_unread";
   if (over && !skipped) skipped = "over_budget";
   return { hits: [...out.values()], ...(skipped ? { skipped } : {}) };
 }
