@@ -280,7 +280,7 @@ function substitute(v: Value & { k: "str" }, refs: Map<string, string>, lits: Li
     const t = json ? JSON.stringify(s).slice(1, -1) : s;
     len += t.length - m.length;
     if (len > MAX_JSON_STRING) { over = true; return m; }
-    ctx.budget.spend(1 + (t.length >> 6)); // one unit per 64 characters copied: many long values end in too_complex
+    ctx.budget.spend(1 + t.length); // every character copied is work: many long values end the file as too_complex
     return t;
   });
   if (over) { note(ctx, v.line); return { k: "unknown", ref: v.v.slice(0, 200), line: v.line }; }

@@ -209,7 +209,13 @@ test("XW34B-2: literal expansion is bounded (a literal over 4096 characters, an 
   const r = scan([{ path: "Pulumi.yaml", text: proj(`variables:\n  big: ${long}\n`, res("site", "aws:s3:Bucket", { acl: I("big") })) }]);
   assert.ok(unresolved(r), "a literal over 4096 characters stays listed");
   const many = Array.from({ length: 70 }, () => I("v")).join("");
-  const r2 = scan([{ path: "Pulumi.yaml", text: proj(`variables:\n  v: ${"y".repeat(4000)}\n`, res("site", "aws:s3:Bucket", { acl: many })) }]);
+  const text2 = proj(`variables:\n  v: ${"y".repeat(4000)}\n`, res("site", "aws:s3:Bucket", { acl: many }));
+  // each character put in is charged to the file's work budget: a small file ends as too_complex (listed, not silent)
+  const small = scan([{ path: "Pulumi.yaml", text: text2 }]);
+  assert.deepEqual(small.findings, []);
+  assert.deepEqual(small.notUnderstood.map((c) => c.reason), ["too_complex"]);
+  // with budget to spare (a long comment adds no nodes), the value past 256 KiB is not built: listed at its line
+  const r2 = scan([{ path: "Pulumi.yaml", text: "# " + "p".repeat(12000) + "\n" + text2 }]);
   assert.deepEqual(r2.findings, []);
   assert.ok(unresolved(r2), "an expansion past 256 KiB is listed");
   // twin: a short literal still resolves (nothing listed)
