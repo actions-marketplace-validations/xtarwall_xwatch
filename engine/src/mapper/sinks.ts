@@ -1268,18 +1268,21 @@ const JS_BOUND = /(?:\b(?:const|let|var)[ \t]+|(?<![\w$.])(?:module\.)?exports\.
 /** 0.2.9 item 16 (XW37): the `=>` of an arrow function whose parameter list closes at `close`, past an optional
  *  TypeScript return-type annotation (`(x: string): Promise<Map<string, number>> =>`). The type is walked once (linear):
  *  (…) […] {…} groups are jumped with the bracket table, `<` / `>` are counted (a function type's `=>` inside `<…>` is
- *  part of the type). -1: not an arrow function (no `=>`, or `;` `,` `)` `]` `}` or a plain `=` at the top of the type);
- *  -2: an annotation that cannot be lined up within the handler-size limit (indexed with no body: a tainted call to it
+ *  part of the type). -1: not an arrow function (no `=>`, a `;`, or `,` `)` `]` `}` or a plain `=` at the top of the
+ *  type); -2: an annotation that cannot be lined up within 4,000 characters (indexed with no body: a tainted call to it
  *  is listed, never silent). */
 function jsArrowAt(m: string, table: Int32Array, close: number): number {
   let i = skipBlanks(m, close + 1, false, m.length);
   if (m.startsWith("=>", i)) return i;
   if (m[i] !== ":") return -1;
-  const lim = Math.min(m.length, i + 1 + MAX_HANDLER_BYTES);
+  // bounded: a type annotation longer than 4,000 characters is not lined up (-2: listed); a `;` ends it at any depth
+  // (a type's own `;` sits inside a jumped `{…}`), so an unclosed `<` on many lines never walks past its statement
+  const lim = Math.min(m.length, i + 1 + 4000);
   let angle = 0;
   for (i++; i < lim; i++) {
     const c = m[i];
-    if ((c === "(" || c === "[" || c === "{") && table[i] > i) { i = table[i]; continue; }
+    if ((c === "(" || c === "[" || c === "{") && table[i] > i) { if (table[i] >= lim) return -2; i = table[i]; continue; }
+    if (c === ";") return -1;
     if (c === "=" && m[i + 1] === ">") { if (angle === 0) return i; i++; continue; }
     if (c === "<") angle++;
     else if (c === ">") { if (angle > 0) angle--; }

@@ -47,7 +47,7 @@ test("XW37-16: a typed arrow helper in another file is followed (it was listed a
 test("XW37-16: a value in brackets is not a function; an annotation past the limit is listed, never silent", () => {
   // `const x = (a): ...` is not valid outside a ternary: a parenthesised value followed by an operator is not indexed
   assert.deepEqual(at(mapFiles([pkg, jsApp(`const n = (1 + 2);\nconst runPing = (host: string): Buffer => execSync("ping " + host);`, "String(n) + runPing(h)")])), HIT);
-  const huge = `const runPing = (host: string): Promise<${"A | ".repeat(80_000)}B> => execSync("ping " + host);`;
+  const huge = `const runPing = (host: string): Promise<${"A | ".repeat(2_000)}B> => execSync("ping " + host);`;
   const r = at(mapFiles([pkg, jsApp(huge, "runPing(h)")]));
   assert.ok(r.kinds.includes("cmd_injection") || r.skipped.length > 0, JSON.stringify(r));
 });
@@ -59,6 +59,14 @@ test("XW37-16: walking return types stays linear on a flood of typed arrows", ()
   const ms = performance.now() - t0;
   assert.deepEqual(r, HIT);
   assert.ok(ms < 5000, `took ${ms} ms`);
+  // malformed: an unclosed `<` on every line, with and without `;` (each walk ends at its `;` or its 4,000-char cap)
+  for (const tail of [";", ""]) {
+    const bad = Array.from({ length: 20_000 }, (_, i) => `const g${i} = (a): Promise<${tail}`).join("\n");
+    const t1 = performance.now();
+    mapFiles([pkg, jsApp(bad, "String(h)")]);
+    const ms1 = performance.now() - t1;
+    assert.ok(ms1 < 5000, `unclosed generics${tail ? " with ;" : ""}: took ${ms1} ms`);
+  }
 });
 
 /* ---------------- 26 + 27: C# expression-bodied helpers; minimal-API helpers in another file ---------------- */
@@ -79,7 +87,8 @@ test("XW37-26: a C# expression-bodied helper is followed to its `;` (it was list
   }
   // a harmless expression body is read (quiet), no longer listed
   assert.deepEqual(at(mapFiles([csproj, ctl(`    static string Wrap(string h) => h.Trim();\n`, "Wrap(h)")])), QUIET);
-  // a long multi-line expression body is read to its `;` (a file the route reader skips for size is counted there)
+  // a long multi-line expression body is read to its `;` (past ~250 continued lines the C# route itself is lost before
+  // this reader runs, on main too: XWATCH-0.2.9-LIST item 30)
   assert.deepEqual(at(mapFiles([csproj, ctl(`    static string Wrap(string h) => RunPing(h +\n${"            h +\n".repeat(150)}            h);\n`, "Wrap(h)")])), HIT);
 });
 
