@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.9 (25 December 2026)
 
 - Silent-gap sweep (XW37, 0.2.9 list items 16, 17, 18, 20, 21, 25, 26, 27). TypeScript arrow helpers with a return-type
   annotation (`const f = (x: string): Promise<void> => ..`) are indexed, same file and across files (a call to one was
