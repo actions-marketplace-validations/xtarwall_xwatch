@@ -104,14 +104,23 @@ test("XW38-3: the same receivers reach a defined method (followed: hit); twins q
       assert.deepEqual(at(mapFiles([csproj, ctl(recv + call.replace("(h)", `("8.8.8.8")`)), svc2])), QUIET, `twin ${JSON.stringify(recv + call)}`);
     }
   }
+  // any blank run or a masked comment before `(` or `<`, and after `>` (main's `\s*\(` had no cap either)
+  for (const gap of [" ".repeat(100), " /* " + "x".repeat(300) + " */ ", "\n\n\n            "]) {
+    assert.deepEqual(at(mapFiles([csproj, ctl(`_svc.RunPing${gap}(h)`), svc2])), HIT, JSON.stringify(gap));
+    assert.deepEqual(at(mapFiles([csproj, ctl(`_svc.Missing${gap}(h)`), svc2])), LISTED, JSON.stringify(gap));
+    assert.deepEqual(at(mapFiles([csproj, ctl(`_svc.Missing<string>${gap}(h)`), svc2])), LISTED, JSON.stringify(gap));
+    assert.deepEqual(at(mapFiles([csproj, ctl(`_svc.Missing${gap}("x")`), svc2])), QUIET, JSON.stringify(gap));
+  }
   // a library receiver (not an injected project field) stays quiet
   assert.deepEqual(at(mapFiles([csproj, ctl("Console.Out!.WriteLine(h)"), svc2])), QUIET);
 });
 
-test("XW38-3: many qualified names with unclosed generic arguments stay linear", { timeout: 30_000 }, () => {
+test("XW38-3: many qualified names with unclosed generic arguments or long blank runs stay linear", { timeout: 30_000 }, () => {
   const call = "_svc.Missing<string" + " _svc.Run<".repeat(20_000) + "(h)";
+  const blanks = ("_svc.Missing" + " ".repeat(2_000)).repeat(100) + "x";
   const t0 = Date.now();
   mapFiles([csproj, ctl(call), svc2]);
+  mapFiles([csproj, ctl(blanks), svc2]);
   assert.ok(Date.now() - t0 < 10_000, `took ${Date.now() - t0} ms`);
 });
 

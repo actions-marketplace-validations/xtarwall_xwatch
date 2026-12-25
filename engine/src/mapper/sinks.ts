@@ -2060,12 +2060,15 @@ const QCALL = /(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*(?:\.|::)[ \t]*([A-Za-z_$][\
 /** XW37C: C# also calls an injected field through `this.` and `?.` (`this._svc.Run(h)`, `_svc?.Run(h)`, `this._svc?.Run(h)`).
  *  XWATCH-0.2.10 item 3 (XW38): the receiver and method of a C# qualified call, before its `(` is lined up by
  *  csOpenAfter: the null-forgiving `!.` (`_svc!.Run(h)`), a receiver and `.` on separate lines (`_svc⏎    .Run(h)`, one
- *  line break on each side of the `.`) and generic arguments (`_svc.Run<string>(h)`, `_svc?.Run<T>(h)`) were silent. */
+ *  line break on each side of the `.`) and generic arguments (`_svc.Run<string>(h)`, `_svc?.Run<T>(h)`) were silent. A
+ *  receiver split over more lines (`_svc⏎⏎    .Run(h)`) is not a qualified call here; it was not one on 0.2.9 either. */
 const QNAME_CS = /(?<![\w$.>:])(?:this[ \t]*(?:\r?\n[ \t]*)?\.[ \t]*(?:\r?\n[ \t]*)?)?([A-Za-z_$][\w$]*)[ \t]*(?:\r?\n[ \t]*)?(?:!?\??\.|::)[ \t]*(?:\r?\n[ \t]*)?([A-Za-z_$][\w$]*)(?![\w$])/g;
 /** C# qualified calls in `m` as { index, recv, name, open }: one regex pass plus a bounded scan per name (linear). */
 function* csQualifiedCalls(m: string): Generator<{ index: number; recv: string; name: string; open: number }> {
   for (const q of m.matchAll(QNAME_CS)) {
-    const open = csOpenAfter(m, q.index! + q[0].length, 64, true);
+    // blanks (a masked comment is blanks) before `<` / `(` and after `>` are skipped with no cap, as `\s*\(` did: linear,
+    // as matches never overlap and each blank run is read from the one name or `>` before it
+    const open = csOpenAfter(m, q.index! + q[0].length, MAX_HANDLER_BYTES, true);
     if (open >= 0) yield { index: q.index!, recv: q[1], name: q[2], open };
   }
 }

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- C# silent gaps (XW38, 0.2.10 list items 10, 11, 3, 7; app shapes from the 26 Dec stranger test). A C# handler
+  parameter is request input by its type, whatever its name: a minimal-API `(HttpRequest req) => Wrap(req.Query["host"])`
+  (also `request`, `r`, `ctx`), a `[AsParameters] PingRequest request` DTO and an `IQueryCollection` are input (before,
+  the names `req`, `request`, `r`, `ctx` were dropped as they are in untyped languages, so the query read reached
+  `Process.Start` with no hit and no listing). With that, top-level static local functions in Program.cs
+  (expression- and block-bodied) and helpers in another .cs file (`Svc.Wrap(h)`, `using static`) called from a
+  minimal-API lambda are followed (hit). A call on an injected field is lined up through the null-forgiving `!.`, a
+  receiver or `.` on another line (`_svc⏎    .Run(h)`) and generic arguments (`_svc.Missing<string>(h)`,
+  `_svc?.Run<T>(h)`, `this._svc.Missing<string>(h)`): a method the field's type defines is followed, one it does not is
+  listed (calls_unread); they were silent. A handler file that cannot be read again or prepared (the read or the lexer
+  throws) lists its route (calls_unread) when the handler makes any call, as a same-file helper it cannot see may carry
+  or read the input; before, the route was passed with no coverage line. (The command line reads each file once up
+  front, so there the trigger is a lexer that throws; a caller of the mapper whose file text fails on a later read is
+  listed the same way.)
+
 - XW37 fix rounds (XW37B: automatic review items 1-3, 0.2.9 list items 30, 31; XW37C: automatic review items 4-10). A
   base class that no project link names is library code (not listed) only when it is known to be: a built-in CLASS of
   the language (PHP's get_declared_classes / interfaces / traits list, generated like the function list; JS globals;
@@ -20,7 +35,8 @@
   the rest of the class (`unparsed_export`). Calls on an injected field, property, constructor or primary-constructor
   parameter typed by a project type (`_svc.RunPing(h)`, `this._svc.RunPing(h)`, `_svc?.RunPing(h)`) are followed into
   that type's files and, for a project interface or base, into the classes deriving from it; a method found in none is
-  listed, through `?.` and `this.` too (not yet for a generic call `_svc.Missing<T>(h)`). A project type named like a framework type (`Logger`, `Options`) is followed;
+  listed, through `?.` and `this.` too (XW38 SUPERSEDES "not yet for a generic call `_svc.Missing<T>(h)`": it is
+  listed now, see above). A project type named like a framework type (`Logger`, `Options`) is followed;
   a name declared with several types (`Other s` in one method, a `Svc s` field) reaches all of their files. A partial
   class's other parts in other files are read. When the linker's C# type table is partial (past 256 .cs files, its
   work budget, or an unreadable file), a `Type.Method(` qualifier, a `using static` type or an injected field's type
