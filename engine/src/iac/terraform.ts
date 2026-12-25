@@ -368,7 +368,7 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
 const GCP_IAM_ANY = /^google_([a-z0-9_]{1,80})_iam_(member|binding)$/;
 const gcpIamTarget = (t: string): string | undefined => { const m = GCP_IAM_ANY.exec(t); return m && m[1] !== "storage_bucket" ? m[1] : undefined; };
 const BASIC_ROLES = new Set(["roles/owner", "roles/editor"]);
-/** roles people grant to everyone on purpose to publish an endpoint: never a finding on their own. */
+/** roles people grant to everyone on purpose to publish an endpoint: not a finding on a resource or in a policy document. */
 const INVOKER_ROLES = new Set(["roles/run.invoker", "roles/cloudfunctions.invoker"]);
 const EVERYONE = new Set(["allUsers", "allAuthenticatedUsers"]);
 /** why a grant is too wide, in our words plus the role name, or "" when it is not.
@@ -379,8 +379,9 @@ export function gcpGrant(role: string | undefined, members: string[], mode: "sco
   const everyone = members.find((m) => EVERYONE.has(m.trim()));
   const domain = members.some((m) => m.trim().startsWith("domain:"));
   const basic = role !== undefined && BASIC_ROLES.has(role);
-  // the invoker exception holds in every mode (a public Cloud Run service / function is granted exactly this way)
-  if (everyone && (role === undefined || !INVOKER_ROLES.has(role))) return `${r} granted to ${everyone.trim()}${mode === "scope" ? " on the whole project, folder or organization" : ""}`;
+  // the invoker exception holds for a resource grant and a policy document only (a public Cloud Run service / function
+  // is granted exactly this way); on a project, folder or organization it opens every service there: flagged (XW34B)
+  if (everyone && (mode === "scope" || role === undefined || !INVOKER_ROLES.has(role))) return `${r} granted to ${everyone.trim()}${mode === "scope" ? " on the whole project, folder or organization" : ""}`;
   if (basic && domain && mode !== "data") return `${r} granted to a whole domain`;
   return "";
 }

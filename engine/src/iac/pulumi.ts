@@ -32,6 +32,7 @@
  */
 import type { Ctx } from "./ctx.ts";
 import type { TfDir } from "./terraform.ts";
+import { SKIPPED_KEYS } from "./yaml.ts";
 import { BudgetExceeded, DepthExceeded, MAX_DEPTH, fromJson, get, getCI, secretName, secretShaped, str, type Value } from "./model.ts";
 
 /** normalized token (lowercase, `/sub` module segment dropped) → Terraform type. Only kinds with a positive test and a
@@ -262,18 +263,27 @@ const scalarText = (v: Value): string => (v.k === "str" || v.k === "num" || v.k 
  *  keeps the literal's kind (`publiclyAccessible: ${pub}` stays a boolean); inside a longer string the text is put in
  *  (JSON-escaped inside a policy / container-definitions JSON string, so it can never add structure). A resource name
  *  always wins over a literal of the same name. Anything else is left for reference() to resolve or list. */
-function substitute(v: Value & { k: "str" }, refs: Map<string, string>, lits: Literals, json: boolean): Value {
+function substitute(v: Value & { k: "str" }, refs: Map<string, string>, lits: Literals, json: boolean, ctx: Ctx): Value {
   if (lits.size === 0) return v;
   const known = (name: string) => { const n = name.trim(); return refs.has(n.split(".")[0]!) ? undefined : lits.get(n); };
   const whole = json ? null : WHOLE_REF.exec(v.v);
   if (whole) { const lit = known(whole[1]!); if (lit) return { ...lit, line: v.line } as Value; }
+  // bounded (XW34B, REVIEW-AUTO-XW34 item 2): every literal is at most MAX_LITERAL long, each expansion is charged to the
+  // file's work budget, and an output past MAX_JSON_STRING is not built: the value is listed as not evaluated
+  let len = v.v.length, over = false;
   INTERP.lastIndex = 0;
   const text = v.v.replace(INTERP, (m, name: string) => {
+    if (over) return m;
     const lit = known(name);
     if (!lit) return m;
-    const t = scalarText(lit);
-    return json ? JSON.stringify(t).slice(1, -1) : t;
+    const s = scalarText(lit);
+    const t = json ? JSON.stringify(s).slice(1, -1) : s;
+    len += t.length - m.length;
+    if (len > MAX_JSON_STRING) { over = true; return m; }
+    ctx.budget.spend(1 + (t.length >> 6)); // one unit per 64 characters copied: many long values end in too_complex
+    return t;
   });
+  if (over) { note(ctx, v.line); return { k: "unknown", ref: v.v.slice(0, 200), line: v.line }; }
   return text === v.v ? v : { k: "str", v: text, line: v.line };
 }
 
@@ -283,7 +293,7 @@ function convert(v: Value, free: boolean, refs: Map<string, string>, ctx: Ctx, d
   if (depth > MAX_DEPTH) throw new DepthExceeded("depth");
   if (v.k === "str") {
     if (!v.v.includes("${")) return v;
-    const sub = substitute(v, refs, lits, false);
+    const sub = substitute(v, refs, lits, false, ctx);
     return sub.k === "str" && sub.v.includes("${") ? reference(sub.v, refs, v.line, ctx, key) : sub;
   }
   if (v.k === "unknown") { note(ctx, v.line); return v; } // a YAML alias (*name) or a tag: never expanded, so listed
@@ -309,7 +319,7 @@ function convert(v: Value, free: boolean, refs: Map<string, string>, ctx: Ctx, d
     const inner = JSON_STRING_KEYS.has(k) ? unwrapSecret(x) : x;
     const json = inner.k === "str" && JSON_STRING_KEYS.has(k) && inner.v.includes("${") && /^\s*[[{]/.test(inner.v);
     const out = plural?.[k] ?? PLURAL[k] ?? snake(k);
-    if (json && inner.k === "str") { const sub = substitute(inner, refs, lits, true); m.set(out, sub.k === "str" ? jsonString(sub, refs, ctx) : sub); continue; }
+    if (json && inner.k === "str") { const sub = substitute(inner, refs, lits, true, ctx); m.set(out, sub.k === "str" ? jsonString(sub, refs, ctx) : sub); continue; }
     m.set(out, convert(x, FREE_FORM.has(k), refs, ctx, depth + 1, name, lits, plural));
   }
   return { k: "obj", entries: m, line: v.line };
@@ -318,8 +328,10 @@ function convert(v: Value, free: boolean, refs: Map<string, string>, ctx: Ctx, d
 /** one file of a Pulumi YAML project: Pulumi.yaml itself, and the Main.yaml / Main.json holding (part of) its program. */
 export interface PulumiPart { doc: Value; ctx: Ctx }
 
+/** the longest literal that `${name}` is replaced with (XW34B): a longer one stays listed, never expanded. */
+const MAX_LITERAL = 4096;
 const literal = (v: Value | undefined): Value | undefined =>
-  v && ((v.k === "str" && !v.v.includes("${")) || v.k === "num" || v.k === "bool") ? v : undefined;
+  v && ((v.k === "str" && !v.v.includes("${") && v.v.length <= MAX_LITERAL) || v.k === "num" || v.k === "bool") ? v : undefined;
 
 /** what `${name}` stands for when it is a literal in the repo (XW34, 0.2.9-LIST item 15):
  *   - `config:` (Pulumi.yaml's project config, or the program's `config:` / legacy `configuration:`): a literal
@@ -354,14 +366,21 @@ export function pulumiLiterals(parts: PulumiPart[], overridden: Set<string> | "a
   return lits;
 }
 
-/** the config keys a stack settings file (Pulumi.<stack>.yaml) sets, with the `<project>:` prefix also stripped. */
-export function stackConfigKeys(doc: Value | undefined, project: string | undefined, into: Set<string>): void {
-  const c = get(doc, "config");
-  if (!c || c.k !== "obj") return;
+/** the config keys a stack settings file (Pulumi.<stack>.yaml) sets, with the `<project>:` prefix also stripped.
+ *  false = the keys cannot all be known (fail closed, XW34B, REVIEW-AUTO-XW34 item 6): the root is not a map, `config`
+ *  is neither a map nor empty (an alias, a list, a tag), or the root or `config` dropped a merge key (`<<`) or a complex
+ *  key while reading. An empty file sets nothing (true). */
+export function stackConfigKeys(doc: Value | undefined, project: string | undefined, into: Set<string>): boolean {
+  if (doc === undefined || doc.k === "null") return true;
+  if (doc.k !== "obj" || SKIPPED_KEYS.has(doc)) return false;
+  const c = doc.entries.get("config");
+  if (c === undefined || c.k === "null") return true;
+  if (c.k !== "obj" || SKIPPED_KEYS.has(c)) return false;
   for (const k of c.entries.keys()) {
     into.add(k);
     if (project !== undefined && k.startsWith(project + ":")) into.add(k.slice(project.length + 1));
   }
+  return true;
 }
 
 /** a Pulumi type with no TOKENS row that is a Google Cloud IAM member / binding (`gcp:artifactregistry:RepositoryIamMember`)

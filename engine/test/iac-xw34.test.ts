@@ -189,3 +189,84 @@ test("XW34-12: Pulumi Front Door profile and security policy are rows together; 
   assert.deepEqual(inv.findings, []);
   assert.deepEqual(inv.notUnderstood, []);
 });
+
+// ---- XW34B (REVIEW-AUTO-XW34 items 1-6, final round for PR #36) ----
+const unresolved = (r: ReturnType<typeof scan>) => r.notUnderstood.some((c) => c.reason === "pulumi_properties_unresolved");
+
+test("XW34B-1: an invoker role to everyone on a whole project, folder or organization is found (Terraform and Pulumi)", () => {
+  for (const t of ["google_project_iam_member", "google_folder_iam_member", "google_organization_iam_member"]) {
+    assert.deepEqual(rules(tf(iam(t, "roles/run.invoker", "allUsers"))), ["XW-IAC-PUBLIC-IAM"], t);
+    assert.deepEqual(rules(tf(iam(t, "roles/cloudfunctions.invoker", "allAuthenticatedUsers"))), ["XW-IAC-PUBLIC-IAM"], t);
+  }
+  assert.deepEqual(rules([{ path: "Pulumi.yaml", text: proj("", res("o", "gcp:organizations:IAMMember", { orgId: "1", role: "roles/run.invoker", member: "allUsers" })) }]), ["XW-IAC-PUBLIC-IAM"]);
+  // twin: the same role on one service, and in a policy document, stays quiet
+  assert.deepEqual(scan(tf(iam("google_cloud_run_v2_service_iam_member", "roles/run.invoker", "allUsers"))).findings, []);
+  assert.deepEqual(scan(tf(`data "google_iam_policy" "p" {\n  binding {\n    role    = "roles/run.invoker"\n    members = ["allUsers"]\n  }\n}\n`)).findings, []);
+});
+
+test("XW34B-2: literal expansion is bounded (a literal over 4096 characters, an output past 256 KiB: listed, not built)", () => {
+  const long = "public-read" + "x".repeat(5000);
+  const r = scan([{ path: "Pulumi.yaml", text: proj(`variables:\n  big: ${long}\n`, res("site", "aws:s3:Bucket", { acl: I("big") })) }]);
+  assert.ok(unresolved(r), "a literal over 4096 characters stays listed");
+  const many = Array.from({ length: 70 }, () => I("v")).join("");
+  const r2 = scan([{ path: "Pulumi.yaml", text: proj(`variables:\n  v: ${"y".repeat(4000)}\n`, res("site", "aws:s3:Bucket", { acl: many })) }]);
+  assert.deepEqual(r2.findings, []);
+  assert.ok(unresolved(r2), "an expansion past 256 KiB is listed");
+  // twin: a short literal still resolves (nothing listed)
+  const ok = scan([{ path: "Pulumi.yaml", text: proj("variables:\n  v: private\n", res("site", "aws:s3:Bucket", { acl: I("v") })) }]);
+  assert.deepEqual(ok.notUnderstood, []);
+});
+
+test("XW34B-3: a Main.yaml shared by several projects is parsed once and reported once; past the cap it is listed", () => {
+  const main = { path: "shared/Main.yaml", text: "resources:\n" + res("site", "aws:s3:Bucket", { acl: "public-read" }) };
+  const p = (d: string) => ({ path: `${d}/Pulumi.yaml`, text: proj("main: ../shared\n") });
+  const r = scan([p("a"), p("b"), main]);
+  assert.deepEqual(at(r), ["XW-IAC-PUBLIC-STORAGE@shared/Main.yaml:4"]);
+  assert.deepEqual(r.notUnderstood, []);
+  assert.equal(r.formats.pulumi, 3);
+  // a broken shared Main is listed once, not once per project
+  const broken = scan([p("a"), p("b"), { path: "shared/Main.yaml", text: "resources: [\n" }]);
+  assert.deepEqual(broken.notUnderstood.map((c) => `${c.reason}@${c.file}`), ["yaml_unparsed@shared/Main.yaml"]);
+  // past MAX_PROJECTS_PER_MAIN (8): the ninth project lists the cap at its main: line
+  const nine = scan([...Array.from({ length: 9 }, (_, i) => p(`p${i}`)), main]);
+  assert.equal(nine.findings.length, 1);
+  assert.deepEqual(nine.notUnderstood.map((c) => c.reason), ["pulumi_main_shared_cap"]);
+});
+
+test("XW34B-4/5: a stackConfigDir: needs a stack file read there, and a skipped folder (build/, .github/, folded) or a symlink resolves no default", () => {
+  const site = res("site", "aws:s3:Bucket", { acl: I("acl") });
+  const cfg = (dir: string, def = "private") => `stackConfigDir: ${dir}\n` + proj(`config:\n  acl:\n    default: ${def}\n`, site);
+  const other = "config:\n  app:other: 1\n";
+  const listed = (r: ReturnType<typeof scan>, why: string) => { assert.deepEqual(r.findings, [], why); assert.ok(unresolved(r), why); };
+  listed(scan([{ path: "Pulumi.yaml", text: cfg("build") }, { path: "build/Pulumi.prod.yaml", text: other }]), "build/ (SOFT_SKIP)");
+  listed(scanIacFiles([{ path: "Pulumi.yaml", text: cfg("build/stacks") }], [{ file: "build", line: 2, reason: "iac_skipped_path" }]), "iac_skipped_path parent");
+  listed(scan([{ path: "Pulumi.yaml", text: cfg(".github/stacks") }, { path: ".github/stacks/Pulumi.prod.yaml", text: other }]), ".github/ (DENY)");
+  listed(scanIacFiles([{ path: "Pulumi.yaml", text: cfg("stacks") }], [{ file: "stacks", line: 0, reason: "symlink" }]), "symlinked folder: no stack file read");
+  listed(scan([{ path: "Pulumi.yaml", text: cfg("stacks") }]), "no stack file in the stack folder");
+  listed(scanIacFiles([{ path: "Pulumi.yaml", text: cfg("stacks") }, { path: "stacks/Pulumi.prod.yaml", text: other }], [{ file: "12 more folder(s)", line: 0, reason: "iac_skipped_path" }]), "folded skipped folders");
+  // twin: a read stack folder that does not set the key resolves the default (found), and no stackConfigDir needs no stack file
+  assert.deepEqual(rules([{ path: "Pulumi.yaml", text: cfg("stacks", "public-read") }, { path: "stacks/Pulumi.prod.yaml", text: other }]), ["XW-IAC-PUBLIC-STORAGE"]);
+  assert.deepEqual(rules([{ path: "Pulumi.yaml", text: proj("config:\n  acl:\n    default: public-read\n", site) }]), ["XW-IAC-PUBLIC-STORAGE"]);
+});
+
+test("XW34B-6: a stack file whose keys cannot all be known (alias, merge key, root not a map) resolves no default", () => {
+  const site = res("site", "aws:s3:Bucket", { acl: I("acl") });
+  const cfg = (def: string) => proj(`config:\n  acl:\n    default: ${def}\n`, site);
+  for (const [stack, why] of [
+    ["base: &base\n  app:acl: public-read\nconfig: *base\n", "config is an alias"],
+    ["base: &base\n  app:acl: public-read\nconfig:\n  <<: *base\n", "merge key in config"],
+    ["<<: {config: {app:acl: public-read}}\n", "merge key at the root"],
+    ["config:\n  ? [a, b]\n  : 1\n", "complex key in config"],
+    ["- config\n", "root is a list"],
+    ["config: [app:acl]\n", "config is a list"],
+    ["config: {}\n---\nconfig:\n  app:acl: public-read\n", "two documents"],
+  ]) {
+    const r = scan([{ path: "Pulumi.yaml", text: cfg("private") }, { path: "Pulumi.prod.yaml", text: stack }]);
+    assert.deepEqual(r.findings, [], why);
+    assert.ok(unresolved(r), why);
+  }
+  // twins: an empty stack file and `config:` with nothing set it nothing (the default resolves: found)
+  for (const stack of ["", "config:\n", "config: {}\n"]) {
+    assert.deepEqual(rules([{ path: "Pulumi.yaml", text: cfg("public-read") }, { path: "Pulumi.prod.yaml", text: stack }]), ["XW-IAC-PUBLIC-STORAGE"], JSON.stringify(stack));
+  }
+});
