@@ -6,9 +6,11 @@
   the lexer looked for a closing run of three or more quotes, missed the real end and silently swallowed the code
   after it (a sink, a route). Many unsure interpolated literals on one line (`$"{:"` repeated) now share one scan to
   the line's end (was quadratic). Generic calls after `this.` (`this.Gen<string>(h)`), `this.` calls with white space
-  or a line break before `(` or around the `.`, and tuple type arguments (`Gen<(string, int)>(h)`) are followed; a
-  same-file helper name followed by `<` that no call pattern lines up (`n < Gen<string>(h)`, white space or generic
-  arguments past the patterns' bounds) lists the route when its statement carries input, never silent.
+  or a line break before `(` or around the `.`, and tuple type arguments (`Gen<(string, int)>(h)`) are followed. A
+  generic method with a generic return type (`Task<string> RunAsync<T>(`) is indexed (before, `Task` was taken for
+  the method and `RunAsync` hidden). A same-file helper name followed by `(` or `<` that no call pattern lines up
+  (`n < Gen<string>(h)`, white space, line breaks or generic arguments past the patterns' bounds, `RunPing⏎(h)`) lists
+  the route when its statement carries input, never silent.
 - Mapper (XW33 last review round): the JS definition patterns no longer have two blank runs side by side (`function`
   or `const f = function` followed by a long run of blanks took over 10 s; now linear), and `function *gen(` is
   indexed. A class with no constructor of its own that `extends` another (or a Python class with a base other than

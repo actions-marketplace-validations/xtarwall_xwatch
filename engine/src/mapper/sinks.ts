@@ -1052,7 +1052,9 @@ const DEFS: Record<SinkLang, RegExp> = {
   // Kotlin `fun name(`, or a Java / C# method: a name after a return type (an identifier, `>` or `]`), body `{` after
   jvm: /\bfun[ \t]+(?:<[^>\n]{0,200}>[ \t]*)?(?:[\w.]+\.)?([A-Za-z_]\w*)[ \t]*\(|(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
   // XW25: a generic method (`string Gen<T>(T host)`, `T Run<T, U>(`) is a definition too
-  dotnet: /(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*(?:<[\w\s,.?\[\]:<>]{0,200}>[ \t]*)?\(/g,
+  // XW35 (0.2.9 item 11): a `>` inside the type parameters is never followed by a name, so a generic RETURN type is not
+  // read as the method's type parameters (`Task<string> RunAsync<T>(` indexed `Task` and hid `RunAsync`)
+  dotnet: /(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*(?:<(?:[\w\s,.?\[\]:<]|>(?![ \t]*[A-Za-z_])){0,200}>[ \t]*)?\(/g,
 };
 const helperIndex = new WeakMap<HelperFile, Map<SinkLang, HelperIndex>>();
 /** XW33C item 3: the first index at or after `i` that is not a blank (space, tab, CR; and line breaks when `newlines`),
@@ -1594,11 +1596,12 @@ const CALL_QUAL_CS = new RegExp(String.raw`(?=[A-Za-z_])(?<=[\w\])>][\s!]{0,64}\
 /** XW25: a bare C# call with explicit generic arguments (`RunPing<string>(h)`); CALL reads only `name(`.
  *  XW35 (0.2.9 items 11 + 24): also after `this.` with white space or line breaks anywhere (`this.Gen<string>(h)`,
  *  `this.RunPing⏎    (h)`, `this . RunPing(h)`); the plain `this.name(` form stays CALL's (never matched twice). A
- *  same-file helper name followed by `<` that no pattern lines up is listed when its statement carries input
- *  (unalignedGeneric in visit). */
+ *  same-file helper name followed by `(` or `<` that no pattern lines up is listed when its statement carries input
+ *  (the csCallAt check in visit). */
 const CALL_GEN_CS = new RegExp(String.raw`(?<![\w$.>:])(?=this\s*\.|[A-Za-z_]\w*\s{0,16}<)(?!this\.[A-Za-z_]\w*[ \t]*\()(?:this\s*\.\s*)?(?=[A-Za-z_])([A-Za-z_]\w*)` + CS_GENERIC + String.raw`\s{0,16}\(`, "g");
-/** XW35: a C# name followed by `<` (candidate generic call); linear: one start per name, the lookbehind blocks the rest */
-const NAME_LT_CS = /(?<![\w$])([A-Za-z_]\w*)\s*</g;
+/** XW35: a C# name followed by `(` or `<` across any white space (a candidate call); linear: one start per name, the
+ *  lookbehind blocks the rest */
+const NAME_CALLISH_CS = /(?<![\w$])([A-Za-z_]\w*)\s*[(<]/g;
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
 /** PHP: any white space (line breaks, a blanked comment) may stand between a name and its `(` (XW14 fix 3). */
 const CALL_PHP = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
@@ -1784,14 +1787,14 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     // unrelated `obj.Ping()` that shares the name is followed too (fail closed)
     const callMatches = lang === "dotnet" ? [...bodyMasked.matchAll(CALL), ...bodyMasked.matchAll(CALL_QUAL_CS), ...bodyMasked.matchAll(CALL_GEN_CS)] : bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL);
     /** XW35: where each lined-up C# call's name starts (past a `this .` prefix) */
-    const named = lang === "dotnet" ? new Set<number>() : null;
+    const csCallAt = lang === "dotnet" ? new Set<number>() : null;
     for (const m of callMatches) {
       if (work < 0) return;
-      if (named) {
+      if (csCallAt) {
         // one visit per call site: `this. RunPing(h)` lines up under CALL, CALL_QUAL_CS and CALL_GEN_CS alike
         const at = m.index! + (/^(?:this\s*\.\s*|self\.|\$this->|self::|static::|cls\.)/.exec(m[0])?.[0].length ?? 0);
-        if (named.has(at)) continue;
-        named.add(at);
+        if (csCallAt.has(at)) continue;
+        csCallAt.add(at);
       }
       let defs = ix.byName.get(m[1]);
       let groups: { defs: HelperDef[]; sc: Scope }[] | null = defs ? [{ defs, sc }] : null;
@@ -1822,12 +1825,12 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       }
       for (const g of groups!) if (site(g.defs, args, ctx, depth, g.sc)) return;
     }
-    // XW35 (0.2.9 items 11 + 24): a same-file helper name followed by `<` that no call pattern lined up (a comparison
-    // before a generic call `n < Gen<string>(h)`, white space or generic arguments past the patterns' bounds): its
-    // statement (up to `;`, `{` or `}`) is listed when it carries input, never silent
-    if (named && !over) for (const m of bodyMasked.matchAll(NAME_LT_CS)) {
+    // XW35 (0.2.9 items 11 + 24): a same-file helper name followed by `(` or `<` that no call pattern lined up (a
+    // comparison before a generic call `n < Gen<string>(h)`, white space, line breaks or generic arguments past the
+    // patterns' bounds, `RunPing⏎(h)`): its statement (up to `;`, `{` or `}`) is listed when it carries input, never silent
+    if (csCallAt && !over) for (const m of bodyMasked.matchAll(NAME_CALLISH_CS)) {
       if (work < 0) return;
-      if (named.has(m.index!) || !ix.byName.has(m[1])) continue;
+      if (csCallAt.has(m.index!) || !ix.byName.has(m[1])) continue;
       const from = m.index! + m[0].length;
       let e = from;
       const cap = Math.min(bodyMasked.length, from + 4000);

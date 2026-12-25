@@ -19,7 +19,7 @@ function run(src: string, marker: string) {
   const r = handlerSinks(p.code.slice(at), p.masked.slice(at), "dotnet", { code: p.code, masked: p.masked });
   return { kinds: r.hits.map((h) => (h.weak ? `~${h.kind}` : h.kind)).sort(), skipped: r.skipped };
 }
-const svc = `public class Svc\n{\n    public static string RunPing(string host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return "";\n    }\n    public static string Gen<T>(T host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return "";\n    }\n}\n\n`;
+const svc = `public class Svc\n{\n    public static string RunPing(string host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return "";\n    }\n    public static string Gen<T>(T host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return "";\n    }\n    public static Task<string> RunAsync<T>(T host)\n    {\n        Process.Start("/bin/sh", "-c \\"ping -c 1 " + host + "\\"");\n        return null;\n    }\n}\n\n`;
 const head = (params: string) => svc + `public class C\n{\n    [HttpGet("/x")]\n    public IActionResult Handler(${params})\n    {\n`;
 const body = (stmts: string, params = "[FromQuery] string h") => head(params) + `        ${stmts}\n        return Ok();\n    }\n}\n`;
 const MK = '[HttpGet("/x")]';
@@ -116,6 +116,23 @@ test("11: a helper name followed by `<` that cannot be lined up while its statem
   // twins without input stay quiet
   NONE(body(`var b = n < Gen<string>("8.8.8.8");`));
   NONE(body(`var b = n < 3; var c = h.Length;`));
+});
+
+test("11: a generic method with a generic return type is indexed and followed (hit)", () => {
+  CMD(body(`var s = RunAsync<string>(h);`));
+  CMD(body(`var s = RunAsync(h);`));
+  CMD(body(`var s = Svc.RunAsync<int>(h);`));
+  NONE(body(`var s = RunAsync<string>("8.8.8.8");`));
+});
+
+test("11: calls past the patterns' white-space bounds are listed when they carry input, never silent", () => {
+  LISTED(body(`var s = Svc${" ".repeat(70)}.RunPing(h);`));
+  LISTED(body(`var s = Svc.RunPing${"\n".repeat(20)}(h);`));
+  LISTED(body(`var s = this.RunPing${"\n".repeat(20)}(h);`));
+  const bare = run(body(`var s = RunPing\n            (h);`), MK);
+  assert.ok(bare.kinds.length > 0 || bare.skipped === "over_budget", JSON.stringify(bare));
+  NONE(body(`var s = Svc.RunPing${"\n".repeat(20)}("8.8.8.8");`));
+  NONE(body(`var s = RunPing\n            ("8.8.8.8");`));
 });
 
 test("24: generic-call scanning stays bounded on `this`, white space and `<` floods", () => {
