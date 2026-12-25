@@ -106,6 +106,11 @@ test("XW37-27: a minimal-API handler calling a helper from another file (using s
   assert.deepEqual(at(mapFiles([csproj, minimal("using App;", "Net.RunPing(h)"), net()])), HIT);
   // a controller calling the same type's helper
   assert.deepEqual(at(mapFiles([csproj, ctl("", "Net.RunPing(h)"), net()])), HIT);
+  // fully qualified and generic calls (reached by the method name through the type's files)
+  for (const call of ["App.Net.RunPing(h)", "global::App.Net.RunPing(h)", "Net.RunPing<string>(h)", "Net .RunPing(h)"]) {
+    assert.deepEqual(at(mapFiles([csproj, minimal("", call), net()])), HIT, call);
+    assert.deepEqual(at(mapFiles([csproj, minimal("", call.replace("(h)", `("8.8.8.8")`)), net()])), QUIET, `twin ${call}`);
+  }
   // twins: a literal argument; a library type (`Console.WriteLine(h)`) is not a project file (not listed)
   assert.deepEqual(at(mapFiles([csproj, minimal("using static App.Net;", `RunPing("8.8.8.8")`), net()])), QUIET);
   assert.deepEqual(at(mapFiles([csproj, minimal("using App;", `Net.RunPing("8.8.8.8")`), net()])), QUIET);
@@ -168,10 +173,12 @@ test("XW37-17: many distinct class names called into a large imported file stay 
   const big: F = { path: "src/models.ts", text: Array.from({ length: N }, (_, i) => `export class M${i} {}\n`).join("") + "// pad\nconst pad = 1;\n".repeat(20_000) };
   const names = Array.from({ length: N }, (_, i) => `M${i}`);
   const t0 = performance.now();
-  const r = mapFiles([pkg, jsApp(`import { ${names.join(", ")} } from "./models";`, "[" + names.map((n) => `String(new ${n}(h))`).join(", ") + "]"), big]);
+  // through a namespace import, so each name reaches the class lookup in the imported file
+  const r = mapFiles([pkg, jsApp(`import * as models from "./models";`, "[" + names.map((n) => `String(new models.${n}(h))`).join(", ") + "]"), big]);
   const ms = performance.now() - t0;
   assert.deepEqual(at(r), QUIET);
-  assert.ok(ms < 10_000, `took ${ms} ms`);
+  // main (three regexes per name over the whole file) took ~2.9 s on the Mac; one pass per file takes ~65 ms
+  assert.ok(ms < 1500, `took ${ms} ms`);
 });
 
 /* ---------------- 20 + 25 + 21: Pulumi IAM tokens; an unparsable Main.yaml ---------------- */

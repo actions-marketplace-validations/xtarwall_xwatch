@@ -7,9 +7,11 @@
   silent; the type is walked once with the bracket table and angle depth; an annotation past the limit is indexed with no
   body, so a tainted call is listed). C# expression-bodied members (`static string Wrap(string h) => RunPing(h);`) are
   read from `=>` to the top-level `;` and followed (they were listed over_budget). C# helpers in another project file are
-  followed: through `using static App.Net;` and through a project type named before the call (`Net.RunPing(h)`), from
+  followed within the scan's cross-file caps: through `using static App.Net;` and through a project type named before
+  the call (`Net.RunPing(h)`, `App.Net.RunPing(h)`, `global::App.Net.RunPing(h)`, `Net.RunPing<string>(h)`), from
   controllers and minimal-API lambdas alike (they were silent); a project type whose files do not define the method is
-  listed (calls_unread). A class whose base sits in another file (PHP `extends` through a required file, JS `extends
+  listed (calls_unread). Still not followed (0.2.9 list item 31): calls on an injected instance (`_svc.RunPing(h)`),
+  types past the first 256 .cs files or the linker's work budget, and a partial class split across files. A class whose base sits in another file (PHP `extends` through a required file, JS `extends
   Base` imported, JS `extends ns.Base`) runs the base's constructor and is followed there; a class of the handler's own
   file (JS, PHP) is now followed too (it was silent), a store-only class stays quiet, a library / built-in base (`extends
   Error`) is not listed, `extends mixin(Base)` is listed. The class lookups read one index per file (one pass) instead

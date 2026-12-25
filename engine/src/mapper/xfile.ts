@@ -419,10 +419,17 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         const fs = own.has(t) ? undefined : csTypeFiles(t)?.filter((p) => p !== path);
         if (fs?.length) L.star.push(...fs);
       }
-      for (const m of masked.matchAll(/(?<![\w$.>:])([A-Za-z_]\w*)[ \t]*\.[ \t]*[A-Za-z_]\w*[ \t]*\(/g)) {
-        if (L.ns.has(m[1]) || own.has(m[1])) continue;
+      // a fully qualified (`App.Net.RunPing(h)`, `global::App.Net.RunPing(h)`) or generic (`Net.Run<string>(h)`) call
+      // is reached by its method name: the type's files join the wildcard pool (a same-named method elsewhere is
+      // followed too: fail closed, as for same-file C# names)
+      const pooled = new Set<string>();
+      for (const m of masked.matchAll(/(?<![\w$])([A-Za-z_]\w*)[ \t]*\.[ \t]*[A-Za-z_]\w*[ \t]*[(<]/g)) {
+        if (own.has(m[1])) continue;
         const fs = csTypeFiles(m[1])?.filter((p) => p !== path);
-        if (fs?.length) addNs(m[1], fs);
+        if (!fs?.length) continue;
+        const pre = masked[m.index! - 1];
+        if (pre !== "." && pre !== ":" && pre !== ">" && !L.ns.has(m[1]) && masked[m.index! + m[0].length - 1] === "(") addNs(m[1], fs);
+        if (!pooled.has(m[1])) { pooled.add(m[1]); for (const f of fs) if (!L.star.includes(f)) L.star.push(f); }
       }
     } else if (lang === "ruby") {
       for (const m of code.matchAll(/\brequire_relative[ \t(]*(["'])([^"'\n]{1,300})\1/g)) {
