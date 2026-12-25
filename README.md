@@ -250,9 +250,11 @@ same with or without these files.
 
 **What is read:** Terraform (`.tf`), CloudFormation (YAML / JSON, SAM included), CDK output (`cdk.out/*.template.json`),
 ARM JSON, Bicep, Kubernetes manifests, Helm `values.yaml` and Pulumi YAML (the `resources:` of a `Pulumi.yaml` whose
-runtime is `yaml`, checked by the same rules as Terraform; the finding names Pulumi's own type, for example
-`site (aws:s3:Bucket)`). Folders named `test`, `tests`, `fixtures`, `testdata`,
-`node_modules`, `vendor`, `.terraform` and `.github` are skipped.
+runtime is `yaml` and of its `Main.yaml` / `Main.json`, beside it or in its `main:` folder, checked by the same rules as
+Terraform; `${name}` naming a literal `config:` default or `variables:` entry is checked with that value; the finding
+names Pulumi's own type, for example `site (aws:s3:Bucket)`). `node_modules`, `vendor`, `.terraform`, `.git` and
+`.github` are never read; fixture and build-output folders are skipped and listed (see **Paths** below); `test/` and
+`tests/` are read.
 
 **What is found.** Each kind below has a planted example and a safe twin in the tests for every format it applies to: fixture files for Terraform on AWS, Google Cloud and Azure, CloudFormation, CDK output, ARM, Bicep, Kubernetes and Helm values, and inline cases (`engine/test/iac-gaps.test.ts`) for the newer rows: Google Cloud IAM, CloudFront, local modules and every Pulumi YAML resource type that is read. Some resource types in the examples are checked by the same code but not yet planted in a fixture of their own: EFS, Redshift and ElastiCache encryption, `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule`, Cloud Functions, App Service settings, classic Front Door and CloudFormation API Gateway stages.
 
@@ -290,10 +292,11 @@ size, findings) is listed, never silent.
 language and stack settings files (`Pulumi.<stack>.yaml`) (noted; the program code is read by the language packs, not as
 infrastructure), Pulumi YAML resource types with no mapping yet (`azure-native` included; the classic `azure` provider is
 read), and Pulumi values that are not evaluated, each listed at its line: `fn::` calls other than `fn::toJSON` and
-`fn::secret` (whose literal argument is checked, since it sits in plain text in the repo), a `${...}` that names config, a
-variable or anything not declared in the same file, and YAML aliases (a policy JSON string with `${...}` is parsed with
-a placeholder for each, so its statements are still checked; a resource with `get:` is a lookup and is not checked); a
-Pulumi YAML project whose program sits in `Main.yaml` or a `main:` folder (listed, and no-WAF is not concluded for it),
+`fn::secret` (whose literal argument is checked, since it sits in plain text in the repo), a `${...}` that names config
+with no literal default (or a default a `Pulumi.<stack>.yaml` sets), a variable that is not a literal, or anything not
+declared in the project, and YAML aliases (a policy JSON string with `${...}` is parsed with a placeholder for each, so
+its statements are still checked; a resource with `get:` is a lookup and is not checked); a Pulumi YAML `main:` folder
+outside the scanned folder or with no `Main.yaml` / `Main.json` read (listed, and no-WAF is not concluded for it),
 Terraform JSON (`.tf.json`; its folder counts as partial, so no-WAF is not concluded there and a module call into it is
 not followed), remote modules
 (Terraform registry, git and URL sources, Bicep `br:` / `ts:` modules) and local modules past one level (local Terraform

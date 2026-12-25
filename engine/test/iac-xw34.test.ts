@@ -76,3 +76,95 @@ test("XW34-14: cross-module conclusions are unchanged (association fed from an i
   assert.deepEqual(r.findings, []);
   assert.equal(r.notUnderstood.filter((c) => c.reason === "waf_not_concluded").length, 2);
 });
+
+// ---- 15: Pulumi YAML Main.yaml / main: folder read as the program; literal config defaults and variables resolve ----
+const res = (name: string, type: string, props?: unknown) => `  ${name}:\n    type: ${type}\n` + (props === undefined ? "" : `    properties: ${JSON.stringify(props)}\n`);
+const proj = (head: string, resources = "") => `name: app\nruntime: yaml\n${head}` + (resources ? `resources:\n${resources}` : "");
+const I = (s: string) => "${" + s + "}";
+const at = (r: ReturnType<typeof scan>) => r.findings.map((f) => `${f.rule}@${f.file}:${f.line}`);
+
+test("XW34-15: a main: folder's Main.yaml is the program (findings at its own lines); a resource in Pulumi.yaml resolves there", () => {
+  const r = scan([{ path: "infra/Pulumi.yaml", text: proj("main: ./src\n") }, { path: "infra/src/Main.yaml", text: "resources:\n" + res("site", "aws:s3:Bucket", { acl: "public-read" }) }]);
+  assert.deepEqual(at(r), ["XW-IAC-PUBLIC-STORAGE@infra/src/Main.yaml:4"]);
+  assert.deepEqual(r.notUnderstood, []);
+  assert.equal(r.formats.pulumi, 2);
+  // one program across the two files: ${b.id} / ${b.arn} name Pulumi.yaml's bucket, the policy in Main.yaml is checked
+  const pol = { bucket: I("b.id"), policy: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"${I("b.arn")}/*"}]}` };
+  const x = scan([{ path: "Pulumi.yaml", text: proj("", res("b", "aws:s3:BucketV2")) }, { path: "Main.yaml", text: "resources:\n" + res("pol", "aws:s3:BucketPolicy", pol) }]);
+  assert.deepEqual(at(x), ["XW-IAC-PUBLIC-STORAGE@Main.yaml:4"]);
+  assert.deepEqual(x.notUnderstood, []);
+});
+
+test("XW34-15 quiet twins: a main: folder outside the scan root or with no Main file is listed, never read as clean", () => {
+  assert.deepEqual(reasons([{ path: "infra/Pulumi.yaml", text: proj("main: ../../elsewhere\n") }]), ["pulumi_yaml_no_resources"]);
+  assert.deepEqual(reasons([{ path: "infra/Pulumi.yaml", text: proj("main: ./src\n") }, { path: "infra/Main.yaml", text: "resources:\n" + res("site", "aws:s3:Bucket", { acl: "public-read" }) }]), ["pulumi_yaml_no_resources"]);
+  const broken = scan([{ path: "infra/Pulumi.yaml", text: proj("main: src\n") }, { path: "infra/src/Main.yaml", text: "resources: [\n" }]);
+  assert.deepEqual(broken.findings, []);
+  assert.deepEqual(broken.notUnderstood.map((c) => `${c.reason}@${c.file}`), ["yaml_unparsed@infra/src/Main.yaml"]);
+});
+
+test("XW34-15: ${name} to a literal config default or variable is checked (kind kept, inside a longer string, inside policy JSON)", () => {
+  // config default (long form) and shorthand
+  assert.deepEqual(rules([{ path: "Pulumi.yaml", text: proj("config:\n  acl:\n    type: string\n    default: public-read\n", res("site", "aws:s3:Bucket", { acl: I("acl") })) }]), ["XW-IAC-PUBLIC-STORAGE"]);
+  assert.deepEqual(rules([{ path: "Pulumi.yaml", text: proj("config:\n  acl: public-read\n", res("site", "aws:s3:Bucket", { acl: I("acl") })) }]), ["XW-IAC-PUBLIC-STORAGE"]);
+  // a boolean variable stays a boolean
+  const pab = (v: string) => proj(`variables:\n  open: ${v}\n`, res("pab", "aws:s3:BucketPublicAccessBlock", { bucket: "x", blockPublicAcls: I("open"), blockPublicPolicy: true, ignorePublicAcls: true, restrictPublicBuckets: true }));
+  assert.deepEqual(rules([{ path: "Pulumi.yaml", text: pab("false") }]), ["XW-IAC-PUBLIC-STORAGE"]);
+  const shut = scan([{ path: "Pulumi.yaml", text: pab("true") }]);
+  assert.deepEqual(shut.findings, []);
+  assert.deepEqual(shut.notUnderstood, []);
+  // inside a longer string
+  assert.deepEqual(rules([{ path: "Pulumi.yaml", text: proj("variables:\n  kind: public\n", res("site", "aws:s3:Bucket", { acl: I("kind") + "-read" })) }]), ["XW-IAC-PUBLIC-STORAGE"]);
+  // inside a policy JSON string (JSON-escaped)
+  const policy = (who: string) => proj(`variables:\n  who: ${JSON.stringify(who)}\n`, res("pol", "aws:s3:BucketPolicy", { bucket: "x", policy: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"${I("who")}","Action":"s3:GetObject","Resource":"arn:aws:s3:::x/*"}]}` }));
+  assert.deepEqual(rules([{ path: "Pulumi.yaml", text: policy("*") }]), ["XW-IAC-PUBLIC-STORAGE"]);
+  // a value with quotes cannot add JSON structure (escaped into one string): quiet, nothing listed
+  const inj = scan([{ path: "Pulumi.yaml", text: policy(`x","Principal":"*`) }]);
+  assert.deepEqual(inj.findings, []);
+  assert.deepEqual(inj.notUnderstood, []);
+});
+
+test("XW34-15 quiet twins: a default a stack file sets, config with no default and non-literal variables stay listed", () => {
+  const site = res("site", "aws:s3:Bucket", { acl: I("acl") });
+  const stacked = scan([{ path: "Pulumi.yaml", text: proj("config:\n  acl:\n    default: public-read\n", site) }, { path: "Pulumi.prod.yaml", text: "config:\n  app:acl: private\n" }]);
+  assert.deepEqual(stacked.findings, []);
+  assert.deepEqual(stacked.notUnderstood.map((c) => c.reason).sort(), ["pulumi_program_not_read", "pulumi_properties_unresolved"]);
+  // a stack file that cannot be read: no default resolves
+  assert.deepEqual(scan([{ path: "Pulumi.yaml", text: proj("config:\n  acl: public-read\n", site) }, { path: "Pulumi.dev.yaml", text: "config: [\n" }]).findings, []);
+  assert.ok(reasons([{ path: "Pulumi.yaml", text: proj("config:\n  acl:\n    type: string\n", site) }]).includes("pulumi_properties_unresolved"));
+  assert.ok(reasons([{ path: "Pulumi.yaml", text: proj("variables:\n  acl:\n    fn::invoke:\n      function: x\n", site) }]).includes("pulumi_properties_unresolved"));
+  assert.ok(reasons([{ path: "Pulumi.yaml", text: proj("variables:\n  acl: ${other}\n", site) }]).includes("pulumi_properties_unresolved"));
+  // ${name.attr} on a literal is not a literal
+  assert.ok(reasons([{ path: "Pulumi.yaml", text: proj("variables:\n  acl: public-read\n", res("site", "aws:s3:Bucket", { acl: I("acl.x") })) }]).includes("pulumi_properties_unresolved"));
+});
+
+// ---- 12 rest: the remaining Pulumi type rows, each with a hit and a quiet twin ----
+const PW = ["Sup3r", "Secret", "Value", "91"].join("-");
+const ROWS: [string, string, unknown, unknown, string][] = [
+  ["S3 account PAB", "aws:s3:AccountPublicAccessBlock", { blockPublicAcls: false }, { blockPublicAcls: true, blockPublicPolicy: true, ignorePublicAcls: true, restrictPublicBuckets: true }, "XW-IAC-PUBLIC-STORAGE"],
+  ["Cloud Run v1", "gcp:cloudrun:Service", { location: "us", template: { spec: { containers: [{ image: "i", envs: [{ name: "DB_PASSWORD", value: PW }] }] } } }, { location: "us", template: { spec: { containers: [{ image: "i", envs: [{ name: "LOG_LEVEL", value: "debug" }] }] } } }, "XW-IAC-PLAIN-SECRET"],
+  ["Functions v2", "gcp:cloudfunctionsv2:Function", { location: "us", serviceConfig: { environmentVariables: { DB_PASSWORD: PW } } }, { location: "us", serviceConfig: { environmentVariables: { LOG_LEVEL: "debug" } } }, "XW-IAC-PLAIN-SECRET"],
+  ["App Gateway", "azure:network:ApplicationGateway", { sku: { name: "Standard_v2", tier: "Standard_v2" }, frontendIpConfigurations: [{ name: "f", publicIpAddressId: "/subscriptions/x/pip" }] }, { sku: { name: "WAF_v2", tier: "WAF_v2" }, frontendIpConfigurations: [{ name: "f", publicIpAddressId: "/subscriptions/x/pip" }] }, "XW-IAC-PUBLIC-ENTRY-NO-WAF"],
+  ["Container App", "azure:containerapp:App", { template: { containers: [{ name: "c", image: "i", envs: [{ name: "DB_PASSWORD", value: PW }] }] } }, { template: { containers: [{ name: "c", image: "i", envs: [{ name: "LOG_LEVEL", value: "debug" }] }] } }, "XW-IAC-PLAIN-SECRET"],
+  ["GCP IAM (any type)", "gcp:artifactregistry:RepositoryIamMember", { repository: "r", role: "roles/artifactregistry.writer", member: "allUsers" }, { repository: "r", role: "roles/artifactregistry.writer", member: "group:ci@example.com" }, "XW-IAC-PUBLIC-IAM"],
+];
+for (const [label, token, bad, good, rule] of ROWS) {
+  test(`XW34-12: Pulumi ${token} (${label}) is read: hit and quiet twin`, () => {
+    const hit = scan([{ path: "infra/Pulumi.yaml", text: proj("", res("x", token, bad)) }]);
+    assert.deepEqual(hit.findings.map((f) => f.rule), [rule], JSON.stringify(hit.notUnderstood));
+    const quiet = scan([{ path: "infra/Pulumi.yaml", text: proj("", res("x", token, good)) }]);
+    assert.deepEqual(quiet.findings, []);
+    assert.deepEqual(quiet.notUnderstood, []);
+  });
+}
+
+test("XW34-12: Pulumi Front Door profile and security policy are rows together; invoker on Cloud Run v2 IAM is quiet", () => {
+  const fd = res("fd", "azure:cdn:FrontdoorProfile", { skuName: "Premium_AzureFrontDoor" });
+  assert.deepEqual(rules([{ path: "Pulumi.yaml", text: proj("", fd) }]), ["XW-IAC-PUBLIC-ENTRY-NO-WAF"]);
+  const both = scan([{ path: "Pulumi.yaml", text: proj("", fd + res("sp", "azure:cdn:FrontdoorSecurityPolicy", { cdnFrontdoorProfileId: I("fd.id") })) }]);
+  assert.deepEqual(both.findings, []);
+  assert.deepEqual(both.notUnderstood, []);
+  const inv = scan([{ path: "Pulumi.yaml", text: proj("", res("i", "gcp:cloudrunv2:ServiceIamMember", { name: "s", role: "roles/run.invoker", member: "allUsers" })) }]);
+  assert.deepEqual(inv.findings, []);
+  assert.deepEqual(inv.notUnderstood, []);
+});

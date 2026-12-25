@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Infrastructure (follow-ups): Google Cloud IAM grants are read on every `google_*_iam_member` / `_iam_binding` type
+  (Artifact Registry, Cloud Run v2, Compute and the rest; bucket grants keep the public-storage finding), and an invoker
+  role granted to everyone (`roles/run.invoker`, `roles/cloudfunctions.invoker`) is never a finding on its own in any
+  mode. A Terraform module followed by many callers is summarised once instead of copied into each (1,998 callers of a
+  20,000-resource module: about 0.9 s and 430 MB down to about 45 ms and 50 MB). Pulumi YAML: the program in
+  `Main.yaml` / `Main.json` (beside `Pulumi.yaml` or in its `main:` folder) is read with it as one program, and
+  `${name}` naming a literal `config:` default or `variables:` entry is checked with that value (a default that a
+  `Pulumi.<stack>.yaml` sets stays listed). Newly read Pulumi types: S3 account public access block, Cloud Run v1,
+  Cloud Functions v2, Azure Application Gateway, Container Apps, Front Door profile with its security policy, and every
+  Google Cloud `*IamMember` / `*IamBinding`. The README no longer says `test/` folders are skipped (they are read).
 - Infrastructure (last fix round, fail closed): a Pulumi password URL with an interpolated user and a literal password
   (`${user}:literalpw@host`) is a plain secret, while one whose password is only an interpolation stays quiet. The
   strings inside a parsed policy or container-definitions JSON get the same mixed-value secret check (a password URL
