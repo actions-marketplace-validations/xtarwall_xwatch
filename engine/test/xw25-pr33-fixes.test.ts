@@ -6,7 +6,8 @@
  * 2. (HIGH) A qualified C# helper call is followed with a null-forgiving `!`, white space or line breaks around the
  *    `.`, and explicit generic arguments before `(` (`_svc!.RunPing(h)`, `Svc⏎ .RunPing(h)`, `Svc.RunPing<string>(h)`).
  * 3. (MEDIUM) A `//` comment ends at any C# line terminator: LF, a bare CR, U+0085, U+2028, U+2029.
- * 4. (LOW, invalid C# only) A line break in any format clause and a multi-dollar literal without raw quotes are listed.
+ * 4. (LOW, invalid C# only) A line break in a regular string's format clause and a multi-dollar literal without raw
+ *    quotes are listed. (XW27: a line break in a verbatim or raw format clause is valid C#, read as text: a hit.)
  * 5. (LOW, perf) Lexed C# bodies are reused (no re-lex per call); budgets unchanged.
  */
 import { test } from "node:test";
@@ -136,10 +137,26 @@ test("3: a regular string ends at any line terminator (unsure, listed)", () => {
 });
 
 /* item 4: invalid C# is listed, never masked silently */
-test("4: a multi-dollar literal without raw quotes, and a line break in any format clause, are listed", () => {
+test("4: a multi-dollar literal without raw quotes, and a line break in a regular format clause, are listed", () => {
   LISTED(cs(`$$"{{RunPing(h)}}"`));
-  LISTED(cs(`$@"{d:a\n RunPing(h)}"`));
-  LISTED(cs(`$"""\n            {d:a\n RunPing(h)}\n            """`));
+  // invalid C# (a regular string cannot hold a line break): never silent, a hit or listed
+  const r = run(cs(`$"{d:yy\nMM} {RunPing(h)}"`), MK);
+  assert.ok(r.kinds.includes("cmd_injection") || r.skipped === "over_budget" || r.skipped === "calls_unread", JSON.stringify(r));
+});
+/* XW27 (review round 2, finding 6): a line break in a verbatim or raw format clause is valid C#: text, a later hole is read */
+test("4 (XW27): a line break in a verbatim or raw format clause is text; a tainted call in a later hole is a hit", () => {
+  CMD(cs(`$@"{d:yy\nMM} {RunPing(h)}"`));
+  CMD(cs(`$"""\n            {d:yy\nMM} {RunPing(h)}\n            """`));
+  CMD(body(`var s = $@"{d:yy\nMM} x";\n        Process.Start("/bin/sh", "-c " + h);`));
+});
+
+/* XW27: with line breaks now text in a raw format clause, a clause that runs into its string's closing quote run is the
+ * string's end (C# rejects it): unsure, rest of the line listed, and code after the literal is read (never silent) */
+test("4 (XW27): a raw format clause that runs into the closing quotes ends the string; code after it is read", () => {
+  const t = (stmts: string) => assert.ok(run(body(stmts), MK).kinds.includes("cmd_injection"), stmts);
+  t(`var s = $"""\n            {d:yy\n            """;\n        Process.Start("/bin/sh", "-c " + h); // }`);
+  t(`var s = $"""\n            {d:yy\n            """;\n        Process.Start("/bin/sh", "-c " + h); // }\n        var t = """\n            ok\n            """;`);
+  t(`var s = $"""\n            {d:yy"""; Process.Start("/bin/sh", "-c " + h); var u = 1; }\n            """;`);
 });
 
 /* item 5: the lexed body is reused; results do not change between calls */

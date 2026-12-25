@@ -28,16 +28,19 @@
   format clause lists the rest of its line too.
 - Mapper (C#): a call qualified by a type or receiver (`Svc.Ping()`, `_svc?.RunPing(h)`, `_svc!.RunPing(h)`,
   `global::Svc.RunPing(h)`) to a helper defined in the same file is now followed like a bare call, in templates and in
-  plain code, also with white space or a line break around the `.` (fluent `Svc⏎    .RunPing(h)`) and with explicit
-  generic arguments (`Svc.RunPing<string>(h)`, `Svc.Ping<int>()`, a bare `RunPing<string>(h)`). Generic helper
-  definitions (`string Gen<T>(T host)`) are found too. Before, such calls were never followed, so an argument-less
-  helper that reads the request itself, or a tainted argument to one, was silent.
+  plain code, also with white space or a line break around the `.` (up to 64 characters, and up to 16 before `(` / `<`;
+  fluent `Svc⏎    .RunPing(h)`) and with explicit generic arguments (`Svc.RunPing<string>(h)`, `Svc.Ping<int>()`, a
+  bare `RunPing<string>(h)`). Generic helper definitions (`string Gen<T>(T host)`) are found too, except one with a
+  generic return type. Before, such calls were never followed, so an argument-less helper that reads the request
+  itself, or a tainted argument to one, was silent.
 - Mapper (C#): a `//` comment and a preprocessor line (`#region`, `#pragma`, …) end at every C# line terminator (a bare
   CR, U+0085, U+2028, U+2029 as well as LF), and so does a regular string. Before, code after a bare CR or U+2028 was
   read as comment or directive text and never checked.
 - Mapper (C#): two kinds of invalid C# that hid text with no listing are now listed when they carry input: a
-  multi-dollar literal without raw quotes (`$$"{{RunPing(h)}}"`) and a line break inside any format clause. (Still on
-  the 0.2.9 list: a raw format clause that runs past the closing `"""` is read as text up to the next `}`.)
+  multi-dollar literal without raw quotes (`$$"{{RunPing(h)}}"`) and a line break inside a regular string's format
+  clause. A line break inside a verbatim or raw format clause is valid C# and is read as text; a raw
+  format clause that runs into its string's closing quotes ends the string there and is listed through the end of its
+  line, so code after it is still read.
 - Mapper (C#): lexed C# bodies are reused between reads of the same helper or hole (work budgets unchanged).
 - Mapper: after an interpolation that cannot be read, reading never skips text that was not listed (a second long
   interpolation in a CRLF Kotlin raw string is listed, not silent).

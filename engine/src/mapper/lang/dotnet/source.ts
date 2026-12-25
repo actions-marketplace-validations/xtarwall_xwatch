@@ -26,8 +26,9 @@ export interface CsSource extends Source {
    *  up to an alignment `,` or a format `:` at the hole's top level, never the closing braces). `unsure` = something
    *  C# would reject or this lexer cannot line up (a hole that never closes, an opening brace run of twice the dollars
    *  or more, a short closing run in a `$$` hole, a regular string or a format clause that ends at a line break, a
-   *  line break in any format clause, an unescaped quote in a non-raw format clause (XW25: `\"` in a regular one and
-   *  `""` in a verbatim one are escapes, read as text), two or more dollars without raw quotes, a
+   *  line break in a regular string's format clause (XW27: in a verbatim or raw one it is text, valid C#), an
+   *  unescaped quote in a non-raw format clause (XW25: `\"` in a regular one and `""` in a verbatim one are escapes,
+   *  read as text), a quote run in a raw format clause as long as its string's closing run, two or more dollars without raw quotes, a
    *  raw string closed by too many quotes, the file ending inside it): the caller then reads the whole literal as
    *  unsure text (listed when it carries input), never its holes. Holes of strings nested in a hole are part of that
    *  hole's code (found when the hole is read as code of its own). */
@@ -217,7 +218,22 @@ export function prepareCs(text: string): CsSource {
             j += 2; continue;
           }
           if (isCsNl(d)) { unsure = true; stack.pop(); endStr(j); continue; }
-        } else if (isCsNl(d)) { unsure = true; j++; continue; } // review item 4: a line break in a verbatim / raw format clause (rejected)
+        }
+        // XW27 (review round 2, finding 6): a line break in a verbatim or raw format clause is valid C# (`$@"{d:yy⏎MM}"`
+        // compiles and prints the break): it is text, read on like any other character.
+        // A raw format clause cannot hold a quote run as long as its string's closing run (C# rejects it): the string
+        // ends there, unsure, and the rest of its line is listed, as for an unescaped quote below
+        if (d === '"' && top.raw) {
+          const s = stack[stack.length - 2];
+          const q = runOf('"', j);
+          if (s && s.kind === "str" && q >= s.raw) {
+            unsure = true; stack.pop(); j += s.raw; endStr(j - s.raw);
+            let e = j; while (e < n && !isCsNl(text[e])) e++;
+            if (e > listTo) listTo = e;
+            continue;
+          }
+          j += q; continue;
+        }
         if (d === '"' && !top.raw) {
           // a verbatim string's `""` is a doubled, escaped quote: text
           if (!top.regular && text[j + 1] === '"') { j += 2; continue; }
