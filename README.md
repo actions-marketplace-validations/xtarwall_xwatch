@@ -293,9 +293,25 @@ wildcards (Google Cloud has no `*` permission), CloudFront, Pulumi YAML resource
 
 XWatch is not the full engine: no hosted checks on every push, no live protection, and its findings output is redacted (no proof-of-concept, only a digest prefix). The harness behind the numbers above and the ledger verifier are not public yet. None of those results come from a customer's app. [All stated gaps](https://xtarwall.com/#not-yet).
 
-The app check (`xwatch check`) reads each route handler's own code and the helper functions in the same file that it
-hands request input to (a fixed budget). SQL built in a repository or helper in another file is not seen by its local
-SQL check.
+The app check (`xwatch check`) reads each route handler's own code and the helper functions it hands request input to
+(a fixed budget). Since the next release (unreleased on main) that includes helpers in **other files of the same
+project**, up to 2 file hops from the handler, when the helper is reached through:
+- **JavaScript / TypeScript:** `import { f } from "./x"` (also `as`, default, `* as ns`), `require("./x")`, barrel
+  re-exports (`export { f } from`, `export * from`), tsconfig / jsconfig `paths` aliases such as `@/lib/db`, and a
+  `.js` specifier for a `.ts` file;
+- **Python:** relative imports (`from .x import f`, `from ..pkg.x import f`, `from . import x`), imports of a package
+  inside the project (`from pkg.x import f`, `import pkg.x as x`) and `from .x import *`;
+- **Go:** functions in the other files of the same package, and packages of the same module (`go.mod`);
+- **PHP:** functions in a file pulled in with `require` / `include` (`_once` too) of a literal path;
+- **Ruby:** methods in a file pulled in with `require_relative`.
+
+A project import that cannot be read (a missing file, an `export const f = () => ..` arrow function or a lambda, a
+`@/` alias no config resolves) is listed under "Not assessed" (calls_unread) when the call carries request input; a
+chain past 2 file hops, or past the scan's cross-file budget (256 files, 16 MB), is listed as over_budget. A class
+from another file is treated like a class in the same file (its constructor is not followed). Library imports are not
+followed. Not followed across files yet: Java / Kotlin same-package classes, C# same-namespace classes, PHP classes
+autoloaded through composer.json PSR-4, Rust modules, Ruby bare calls without brackets, and method calls on objects
+(`repo.find(id)` where `repo` is an instance rather than an imported module).
 
 ## Add it to your coding agent
 

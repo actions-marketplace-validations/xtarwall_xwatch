@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Mapper (XW33): request input handed to a helper in **another file of the same project** is now followed, up to 2
+  file hops from the handler and within the existing helper budget (8 bodies, 3 deep per handler) plus a per-scan
+  cross-file budget (256 files, 16 MB). Resolved: JS / TS imports, `require`, barrel re-exports and tsconfig `paths`
+  aliases; Python relative and package-local imports; Go same-package files and same-module packages; PHP `require` /
+  `include` of a literal path; Ruby `require_relative`. Before, such a call was silently not read. A project import
+  that cannot be read (missing file, arrow-function or lambda export, unresolved alias) lists the route as
+  calls_unread when the call carries input; past the hop limit or the scan budget it is over_budget. Library imports
+  are unchanged. Not yet: Java / Kotlin, C#, PHP PSR-4 classes, Rust modules.
 - Mapper: compound writes and the multi-statement SQL reading now share one rule for when a statement goes on past a
   line break. A ternary split over lines (`x ?\n a :\n b`, `x\n ? a\n : b`), `??`, and more trailing operators
   (`-`, `*`, `%`, `^`, `=`, `<`, `=>`) or a leading `&&` / `->` now keep reading; before, input on a later line was
