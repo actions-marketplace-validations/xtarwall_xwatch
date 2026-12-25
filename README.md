@@ -251,11 +251,13 @@ same with or without these files.
 
 **What is read:** Terraform (`.tf`), CloudFormation (YAML / JSON, SAM included), CDK output (`cdk.out/*.template.json`),
 ARM JSON, Bicep, Kubernetes manifests, Helm `values.yaml` and Pulumi YAML (the `resources:` of a `Pulumi.yaml` whose
-runtime is `yaml`, checked by the same rules as Terraform; the finding names Pulumi's own type, for example
-`site (aws:s3:Bucket)`). Folders named `test`, `tests`, `fixtures`, `testdata`,
-`node_modules`, `vendor`, `.terraform` and `.github` are skipped.
+runtime is `yaml` and of its `Main.yaml` / `Main.json`, beside it or in its `main:` folder, checked by the same rules as
+Terraform; `${name}` naming a literal `config:` default or `variables:` entry is checked with that value; the finding
+names Pulumi's own type, for example `site (aws:s3:Bucket)`). `node_modules`, `vendor`, `.terraform`, `.git` and
+`.github` are never read; fixture and build-output folders are skipped and listed (see **Paths** below); `test/` and
+`tests/` are read.
 
-**What is found.** Each kind below has a planted example and a safe twin in the tests for every format it applies to: fixture files for Terraform on AWS, Google Cloud and Azure, CloudFormation, CDK output, ARM, Bicep, Kubernetes and Helm values, and inline cases (`engine/test/iac-gaps.test.ts`) for the newer rows: Google Cloud IAM, CloudFront, local modules and every Pulumi YAML resource type that is read. Some resource types in the examples are checked by the same code but not yet planted in a fixture of their own: EFS, Redshift and ElastiCache encryption, `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule`, Cloud Functions, App Service settings, classic Front Door and CloudFormation API Gateway stages.
+**What is found.** Each kind below has a planted example and a safe twin in the tests for every format it applies to: fixture files for Terraform on AWS, Google Cloud and Azure, CloudFormation, CDK output, ARM, Bicep, Kubernetes and Helm values, and inline cases (`engine/test/iac-gaps.test.ts`, `engine/test/iac-xw34.test.ts`) for the newer rows: Google Cloud IAM, CloudFront, local modules and every Pulumi YAML resource type that is read. Some resource types in the examples are checked by the same code but not yet planted in a fixture of their own: EFS, Redshift and ElastiCache encryption, `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule`, Cloud Functions, App Service settings, classic Front Door and CloudFormation API Gateway stages.
 
 | Finding | Examples of what triggers it |
 |---|---|
@@ -264,7 +266,7 @@ runtime is `yaml`, checked by the same rules as Terraform; the finding names Pul
 | Admin or database port open to the internet | `0.0.0.0/0`, `::/0`, `*` or `Internet` on SSH, RDP, WinRM, VNC, MySQL, Postgres, SQL Server, Oracle, MongoDB, Redis, Elasticsearch and similar ports (security groups, GCP firewalls, Cloud SQL authorised networks, Azure NSGs) |
 | `*` on `*` permissions | AWS IAM policies (inline, managed, policy documents), Azure role definitions with `actions: ["*"]` |
 | Public entry with no WAF | internet-facing AWS application load balancers and API Gateway stages with no WAF association, Azure Application Gateway without WAF, Front Door with no security policy, GCP external backend services without a Cloud Armor policy, CloudFront distributions with no `web_acl_id` / `WebACLId` |
-| Public or broad cloud permissions | Google Cloud IAM: any role granted to `allUsers` / `allAuthenticatedUsers` on a project, folder, organization, secret, BigQuery dataset or table, Pub/Sub, KMS key or service account; `roles/owner` / `roles/editor` granted to a whole `domain:`; the same in a `google_iam_policy` document (a public Cloud Run or Cloud Functions invoker is not flagged: that is how a public endpoint is published) |
+| Public or broad cloud permissions | Google Cloud IAM: any role granted to `allUsers` / `allAuthenticatedUsers` on a project, folder, organization, secret, BigQuery dataset or table, Pub/Sub, KMS key or service account; `roles/owner` / `roles/editor` granted to a whole `domain:`; the same in a `google_iam_policy` document (a public Cloud Run or Cloud Functions invoker on one service or function, or in a policy document, is not flagged: that is how a public endpoint is published; the same invoker role to everyone on a whole project, folder or organization is) |
 | Plain HTTP or old TLS on a public endpoint | CloudFront (Terraform and CloudFormation) with a cache behaviour that allows plain HTTP (`allow-all`) or a minimum protocol version older than TLS 1.2 (`SSLv3`, `TLSv1`, `TLSv1_2016`, `TLSv1.1_2016`) |
 | Plain secrets in environment settings | Lambda, ECS, Cloud Run, Cloud Functions, App Service / Function apps, Container Apps, Kubernetes and Helm env values that look like a secret (by shape: provider key formats, or a literal under a name such as `*_PASSWORD` / `*_TOKEN` / `*_SECRET`). The value is never printed: the report says only where it is |
 | Kubernetes | privileged containers, `hostPath` volumes, containers that may run as root, namespaces with workloads and no NetworkPolicy, Ingress without TLS |
@@ -291,10 +293,11 @@ size, findings) is listed, never silent.
 language and stack settings files (`Pulumi.<stack>.yaml`) (noted; the program code is read by the language packs, not as
 infrastructure), Pulumi YAML resource types with no mapping yet (`azure-native` included; the classic `azure` provider is
 read), and Pulumi values that are not evaluated, each listed at its line: `fn::` calls other than `fn::toJSON` and
-`fn::secret` (whose literal argument is checked, since it sits in plain text in the repo), a `${...}` that names config, a
-variable or anything not declared in the same file, and YAML aliases (a policy JSON string with `${...}` is parsed with
-a placeholder for each, so its statements are still checked; a resource with `get:` is a lookup and is not checked); a
-Pulumi YAML project whose program sits in `Main.yaml` or a `main:` folder (listed, and no-WAF is not concluded for it),
+`fn::secret` (whose literal argument is checked, since it sits in plain text in the repo), a `${...}` that names config
+with no literal default (or a default a `Pulumi.<stack>.yaml` sets), a variable that is not a literal, or anything not
+declared in the project, and YAML aliases (a policy JSON string with `${...}` is parsed with a placeholder for each, so
+its statements are still checked; a resource with `get:` is a lookup and is not checked); a Pulumi YAML `main:` folder
+outside the scanned folder or with no `Main.yaml` / `Main.json` read (listed, and no-WAF is not concluded for it),
 Terraform JSON (`.tf.json`; its folder counts as partial, so no-WAF is not concluded there and a module call into it is
 not followed), remote modules
 (Terraform registry, git and URL sources, Bicep `br:` / `ts:` modules) and local modules past one level (local Terraform

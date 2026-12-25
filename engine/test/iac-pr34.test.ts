@@ -130,22 +130,24 @@ test("PR34-4 quiet twin: a module folder with only .tf files is still followed a
 });
 
 // ---- 5 (MEDIUM): the Pulumi YAML program in Main.yaml or a main: folder ----
-test("PR34-5 P5b: resources: {} with a Main.yaml beside it is listed, never read as clean", () => {
+// XW34 (0.2.9-LIST item 15) SUPERSEDES the PR34 listing: a Main.yaml beside Pulumi.yaml (or in its main: folder) is now
+// READ as the program, so its findings are reported; a main: folder with no Main file read here is still listed.
+test("PR34-5 P5b (XW34): resources: {} with a Main.yaml beside it reads Main.yaml; no program anywhere is listed", () => {
   const r = scanIacFiles([{ path: "infra/Pulumi.yaml", text: "name: p\nruntime: yaml\nresources: {}\n" }, { path: "infra/Main.yaml", text: "resources:\n  b:\n    type: aws:s3:Bucket\n    properties:\n      acl: public-read\n" }]);
-  assert.deepEqual(r.findings, []);
-  assert.deepEqual(r.notUnderstood.map((c) => c.reason), ["pulumi_yaml_no_resources"]);
+  assert.deepEqual(r.findings.map((f) => `${f.rule}@${f.file}:${f.line}`), ["XW-IAC-PUBLIC-STORAGE@infra/Main.yaml:5"]);
+  assert.deepEqual(r.notUnderstood, []);
   assert.deepEqual(reasons([{ path: "infra/Pulumi.yaml", text: "name: p\nruntime: yaml\nresources: {}\n" }]), ["pulumi_yaml_no_resources"]);
+  assert.deepEqual(reasons([{ path: "infra/Pulumi.yaml", text: "name: p\nruntime: yaml\nresources: {}\n" }, { path: "infra/Main.yaml", text: "resources: {}\n" }]), ["pulumi_yaml_no_resources"]);
 });
 
-test("PR34-5: resources next to a main: key or a Main.yaml are read, listed, and never concluded no-WAF", () => {
+test("PR34-5 (XW34): a main: folder not read here is listed and never concluded no-WAF; a read Main.yaml joins the program", () => {
   const lb = `  lb:\n    type: aws:lb:LoadBalancer\n    properties:\n      internal: false\n`;
   const main = scanIacFiles([{ path: "infra/Pulumi.yaml", text: "name: p\nruntime: yaml\nmain: ./src\nresources:\n" + lb }]);
   assert.deepEqual(main.findings, []);
   assert.deepEqual(main.notUnderstood.map((c) => `${c.reason}@${c.line}`), ["pulumi_yaml_no_resources@3", "waf_not_concluded@6"]);
+  // an empty Main.yaml read beside it: the program is complete, so the LB with no WAF is concluded
   const sibling = scanIacFiles([...PH(lb), { path: "infra/Main.yaml", text: "resources: {}\n" }]);
-  assert.deepEqual(sibling.findings, []);
-  assert.deepEqual(sibling.notUnderstood.map((c) => c.reason).sort(), ["pulumi_yaml_no_resources", "waf_not_concluded"]);
-  // twin: the same resources map with no main: and no Main.yaml is concluded
+  assert.deepEqual(sibling.findings.map((f) => f.rule), [NO_WAF]);
   assert.deepEqual(rules(PH(lb)), [NO_WAF]);
 });
 

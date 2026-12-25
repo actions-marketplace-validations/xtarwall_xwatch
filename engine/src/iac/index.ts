@@ -21,11 +21,11 @@ import { armNormalize, armResources, checkArm, looksLikeArm } from "./arm.ts";
 import { parseBicep, type BicepModuleCall } from "./bicep.ts";
 import { parseHcl } from "./hcl.ts";
 import { checkTfDir, collectTf, type TfDir } from "./terraform.ts";
-import { collectPulumi, pulumiRuntime } from "./pulumi.ts";
+import { collectPulumi, pulumiLiterals, pulumiRuntime, stackConfigKeys, type PulumiPart } from "./pulumi.ts";
 import { checkHelmValues, checkK8sDoc, looksLikeK8s, newNamespaces } from "./k8s.ts";
 import { loadYamlLib, readYaml, YamlUnreadable } from "./yaml.ts";
 export { loadYamlLib } from "./yaml.ts";
-import { Budget, BudgetExceeded, DepthExceeded, MAX_DEPTH, RULES, bracketDepthOver, fromJson, type IacCoverage, type IacFinding, type IacFormat } from "./model.ts";
+import { Budget, BudgetExceeded, DepthExceeded, MAX_DEPTH, RULES, bracketDepthOver, fromJson, get, str, type IacCoverage, type IacFinding, type IacFormat, type Value } from "./model.ts";
 
 export { RULES } from "./model.ts";
 export type { IacFinding, IacCoverage, RuleId } from "./model.ts";
@@ -56,10 +56,10 @@ export const IAC_REASONS: Record<string, string> = {
   yaml_reader_unavailable: "the YAML reader is not installed here (run XWatch from npm or after npm ci to read YAML)",
   helm_template_not_rendered: "Helm templates are not rendered (values.yaml is read)",
   pulumi_program_not_read: "Pulumi resources are built by program code; that code is read by the language packs, not as infrastructure",
-  pulumi_yaml_no_resources: "a Pulumi YAML project whose program is not (all) in Pulumi.yaml's resources map (no map, an empty map, a main: folder or a Main.yaml / Main.json): that part is not read, so cross-resource conclusions (no WAF) are not drawn",
+  pulumi_yaml_no_resources: "a Pulumi YAML project whose program was not found here: no resources in Pulumi.yaml or a Main.yaml / Main.json beside it, or a main: folder outside the scanned folder or with no Main file read here; that part is not read, so cross-resource conclusions (no WAF) are not drawn",
   pulumi_type_not_read: "a Pulumi resource type the reader has no mapping for: not checked, so cross-resource conclusions (no WAF) are not drawn for this file",
   pulumi_azure_native_not_read: "an azure-native Pulumi resource: not read yet (the classic azure provider is), so cross-resource conclusions are not drawn for this file",
-  pulumi_properties_unresolved: "a Pulumi value that is not evaluated (a fn:: call, a ${...} naming config, a variable or something not in this file, a YAML alias, or a JSON string that does not parse): that value is not checked",
+  pulumi_properties_unresolved: "a Pulumi value that is not evaluated (a fn:: call, a ${...} naming something not in this project, config with no literal default or one a stack settings file sets, a variable that is not a literal, a YAML alias, or a JSON string that does not parse): that value is not checked",
   terraform_json_not_read: "Terraform JSON syntax (.tf.json) is not read yet, so its folder is partial (no cross-file conclusions such as no WAF, and a module call into it is not followed)",
   module_not_followed: "a module call: the module's resources are not followed",
   module_remote_not_read: "a remote module (Terraform registry, git, URL, or a Bicep registry / template spec): its resources are not read, so cross-file conclusions (no WAF) are not drawn",
@@ -78,6 +78,7 @@ export const IAC_REASONS: Record<string, string> = {
   dynamic_block_not_read: "a dynamic block: its generated blocks are not read",
   bicep_stray_bracket: "a stray closing bracket was stepped over; the rest of the file was read",
   bicep_existing_not_read: "an existing resource declared in a [for ...] loop or another form the reader does not walk: child resources in its body are not read, so no-WAF is not concluded for Front Door here or in a caller",
+  pulumi_main_shared_cap: "more Pulumi projects name this Main.yaml / Main.json than the reader follows; for this project the program is not read, so cross-resource conclusions (no WAF) are not drawn",
   pulumi_get_not_lookup: "a Pulumi get: that is not an object with an id: the resource is checked as declared here, but it may be a lookup of a resource declared elsewhere",
   coverage_cap: "more not-understood entries of one kind than its per-file share (the number is the count left out); no-WAF and NetworkPolicy entries each have their own share, so other kinds never push them out",
   findings_cap: "more findings than the per-file or total cap; the rest are not listed",
@@ -240,11 +241,31 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
   let filesRead = 0;
   const bicepFiles = new Map<string, BicepFile>();
   const pulumiDirs: TfDir[] = [];
-  // folders with a Main.yaml / Main.json: a Pulumi YAML project there keeps (part of) its program in that file
-  const mainDirs = new Set(files.filter((f) => /^Main\.(ya?ml|json)$/.test(basename(f.path))).map((f) => dirname(f.path)));
+  // Pulumi YAML projects first (XW34): each Pulumi.yaml with its Main.yaml / Main.json (beside it, or in its main:
+  // folder) is one program; the Main files it reads are not looked at again below
+  const consumed = new Set<string>();
+  const byPath = new Map(files.map((f) => [f.path, f] as const));
+  const mains = new Map<string, MainRead>();
+  for (const f of files) {
+    if (!/^Pulumi\.ya?ml$/.test(basename(f.path))) continue;
+    const r = readPulumiProject(f, files, byPath, consumed, fail, skipped, mains);
+    if (!r) continue;
+    notUnderstood.push(...r.notes);
+    for (let i = 0; i < r.counted; i++) count("pulumi");
+    filesRead += r.filesRead;
+    ctxs.push(...r.read); // their notes (a main: folder not read, a value listed) are reported even with no program
+    if (r.dir) pulumiDirs.push(r.dir);
+  }
+  // every parsed Main file once (item 7): its findings stay when the first project naming it failed
+  for (const m of mains.values()) {
+    if (m.doc === null) continue;
+    ctxs.push(m.ctx); count("pulumi");
+    if (m.ok) filesRead++;
+  }
 
   for (const f of files) {
     const p = f.path;
+    if (consumed.has(p) || /^Pulumi\.ya?ml$/.test(basename(p))) continue; // read above
     if (p.endsWith(".tf.json")) {
       notUnderstood.push({ file: p, line: 0, reason: "terraform_json_not_read" });
       // an unread file of the folder: never conclude no-WAF there, and a caller never follows it as complete (M3)
@@ -285,18 +306,8 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
     const kind = sniff(p, f.text, chartDirs);
     if (kind === null || kind === "helm-template") continue;
     if (kind === "pulumi") {
-      // stack settings (Pulumi.<stack>.yaml) and programs in other runtimes are noted; a YAML program's resources are read
-      if (!/^Pulumi\.ya?ml$/.test(basename(p))) { notUnderstood.push({ file: p, line: 0, reason: "pulumi_program_not_read" }); count("pulumi"); continue; }
-      const ctx = new Ctx(p, "pulumi", budget);
-      try {
-        const doc = readYaml(f.text, budget)[0];
-        if (pulumiRuntime(doc) !== "yaml") { notUnderstood.push({ file: p, line: 0, reason: "pulumi_program_not_read" }); count("pulumi"); continue; }
-        const dir: TfDir = { resources: [], hasModules: false, ctxs: [ctx] };
-        const hasMain = mainDirs.has(dirname(p));
-        if (hasMain) { notUnderstood.push({ file: p, line: 0, reason: "pulumi_yaml_no_resources" }); dir.hasModules = true; }
-        if (!collectPulumi(doc!, ctx, dir)) { if (!hasMain) notUnderstood.push({ file: p, line: 0, reason: "pulumi_yaml_no_resources" }); count("pulumi"); continue; }
-        pulumiDirs.push(dir); ctxs.push(ctx); count("pulumi"); filesRead++;
-      } catch (e) { fail(p, e, "yaml_unparsed"); }
+      // stack settings (Pulumi.<stack>.yaml) are noted (their config keys stop a default from resolving: readPulumiProject)
+      notUnderstood.push({ file: p, line: 0, reason: "pulumi_program_not_read" }); count("pulumi");
       continue;
     }
     const ctx = new Ctx(p, kind, budget);
@@ -362,6 +373,104 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
 
 class JsonUnreadable extends Error {}
 
+const MAIN_NAMES = ["Main.yaml", "Main.yml", "Main.json"];
+/** projects that may share one Main file (`main: ../shared`); past this the Main is not read for the project (XW34B). */
+export const MAX_PROJECTS_PER_MAIN = 8;
+/** a Main file read once per scan (XW34B, REVIEW-AUTO-XW34 item 3): its doc and Ctx are shared by every project naming
+ *  it (one parse, one budget, findings once: Ctx.hit dedupes); null doc = it could not be parsed (listed once). Its Ctx
+ *  is reported once after every project is read (item 7), never through one project that may fail; ok = some project
+ *  naming it was read (it counts as a file read). */
+interface MainRead { doc: Value | null; ctx: Ctx; uses: number; ok: boolean }
+
+/** One Pulumi YAML project (XW34, 0.2.9-LIST item 15): Pulumi.yaml, plus the Main.yaml / Main.json that holds its
+ *  program (beside it, or in the folder its `main:` names), read as ONE program; `config:` defaults and `variables:`
+ *  that are literals resolve `${name}` (a default a stack settings file sets stays listed). A `main:` folder that
+ *  leaves the scan root or has no Main file read here is listed and stops the project's cross-resource conclusions. */
+function readPulumiProject(
+  f: { path: string; text: string }, files: { path: string; text: string }[], byPath: Map<string, { path: string; text: string }>,
+  consumed: Set<string>, fail: (file: string, e: unknown, kind: string) => void, skipped: readonly IacCoverage[],
+  mains: Map<string, MainRead>,
+): { dir?: TfDir; read: Ctx[]; notes: IacCoverage[]; counted: number; filesRead: number } | null {
+  const p = f.path, d = dirname(p);
+  const budget = budgetFor(f.text.length);
+  const ctx = new Ctx(p, "pulumi", budget);
+  const notes: IacCoverage[] = [];
+  let doc;
+  try { doc = readYaml(f.text, budget)[0]; } catch (e) { fail(p, e, "yaml_unparsed"); return null; }
+  if (pulumiRuntime(doc) !== "yaml") return { read: [], notes: [{ file: p, line: 0, reason: "pulumi_program_not_read" }], counted: 1, filesRead: 0 };
+  const dir: TfDir = { resources: [], hasModules: false, ctxs: [ctx] };
+  const parts: PulumiPart[] = [{ doc: doc!, ctx }];
+  const read: Ctx[] = [ctx];
+  let noted = false;
+  // the program folder: `main:` (relative to the project) or the project folder itself
+  const mainV = get(doc, "main");
+  const mainS = str(mainV);
+  const progDir = mainV === undefined ? d : mainS === undefined ? null : localModuleTarget(d, mainS);
+  let main: MainRead | undefined;
+  const mainFile = progDir === null ? undefined : MAIN_NAMES.map((n) => byPath.get(progDir === "." ? n : `${progDir}/${n}`)).find((x) => x !== undefined);
+  if (mainV !== undefined && !mainFile) { ctx.note(mainV.line, "pulumi_yaml_no_resources"); dir.hasModules = true; noted = true; }
+  if (mainFile) {
+    consumed.add(mainFile.path);
+    let m = mains.get(mainFile.path);
+    if (!m) {
+      // first project naming it: parsed here; its Ctx is reported by the caller, once, after the project loop
+      const mb = budgetFor(mainFile.text.length);
+      m = { doc: null, ctx: new Ctx(mainFile.path, "pulumi", mb), uses: 0, ok: false };
+      mains.set(mainFile.path, m);
+      try { m.doc = readYaml(mainFile.text, mb)[0] ?? { k: "null", line: 0 }; }
+      catch (e) { fail(mainFile.path, e, mainFile.path.endsWith(".json") ? "json_unparsed" : "yaml_unparsed"); }
+    }
+    if (++m.uses > MAX_PROJECTS_PER_MAIN) { ctx.note(mainV?.line ?? 0, "pulumi_main_shared_cap"); dir.hasModules = true; noted = true; }
+    else if (m.doc === null) { dir.hasModules = true; noted = true; }
+    else {
+      if (m.doc.k !== "null") parts.push({ doc: m.doc, ctx: m.ctx });
+      dir.ctxs.push(m.ctx);
+      main = m;
+    }
+  }
+  // stack settings files of this project (beside it, or in its stackConfigDir:): a config key they set may differ from
+  // the default, so it is not resolved. No default resolves at all ("all") when a stack file could not be parsed, pulls
+  // config from a Pulumi ESC environment (`environment:`), was not read here (too large, a symlink, past a cap), or the
+  // stack folder is an expression or outside the scan root: the deployed value is then unknown.
+  const project = str(get(doc, "name"))?.trim();
+  let overridden: Set<string> | "all" = new Set<string>();
+  const scd = get(doc, "stackConfigDir");
+  const stackDir = scd === undefined ? d : str(scd) === undefined ? null : localModuleTarget(d, str(scd)!);
+  const isStack = (path: string) => dirname(path) === stackDir && /^Pulumi\.[^/]+\.ya?ml$/.test(basename(path));
+  const PARTIAL_LISTING = new Set(["file_cap", "listing_cap", "sniff_cap"]);
+  // a stackConfigDir: folder the listing skips (a DENY or fixture / build-output folder, a folded "more folder(s)"
+  // entry) holds stack files that were never read (XW34B, REVIEW-AUTO-XW34 item 5)
+  const skippedDir = (sd: string) => DENY.test(sd + "/") || SOFT_SKIP.test(sd + "/") || skipped.some((k) => k.reason === "iac_skipped_path"
+    && (k.file === sd || sd.startsWith(k.file + "/") || k.file === "." || / more folder\(s\)$/.test(k.file)));
+  if (stackDir === null || skipped.some((k) => PARTIAL_LISTING.has(k.reason) || isStack(k.file)) || (scd !== undefined && skippedDir(stackDir))) overridden = "all";
+  else {
+    let seen = 0;
+    for (const s of files) {
+      if (!isStack(s.path)) continue;
+      try {
+        const docs = readYaml(s.text, budgetFor(s.text.length));
+        const sd = docs[0];
+        // one document whose keys are all known (stackConfigKeys), with no Pulumi ESC environment
+        if (docs.length > 1 || get(sd, "environment") !== undefined || !stackConfigKeys(sd, project, overridden)) { overridden = "all"; break; }
+        seen++;
+      } catch { overridden = "all"; break; }
+    }
+    // a stackConfigDir: with no stack file read there is no positive evidence of what the stacks set (a symlinked or
+    // unlisted folder): no default resolves. Beside Pulumi.yaml, no stack file is the ordinary case.
+    if (overridden !== "all" && scd !== undefined && seen === 0) overridden = "all";
+  }
+  let lits;
+  try {
+    lits = pulumiLiterals(parts, overridden);
+    if (!collectPulumi(parts, dir, lits)) {
+      if (!noted) notes.push({ file: p, line: 0, reason: "pulumi_yaml_no_resources" });
+      return { read, notes, counted: read.length, filesRead: 0 };
+    }
+  } catch (e) { fail(p, e, "yaml_unparsed"); return { read: [], notes, counted: read.length, filesRead: 0 }; }
+  if (main) main.ok = true;
+  return { dir, read, notes, counted: read.length, filesRead: read.length };
+}
+
 // ---- modules: local sources followed one level (in memory: every local module folder / .bicep file is already read
 // on its own, so no extra file is opened and containment is unchanged); everything else is listed, never silent ----
 const MAX_MODULES_FOLLOWED = 32;
@@ -395,8 +504,7 @@ function resolveTfModules(tfDirs: Map<string, TfDir>): void {
       if (followed >= MAX_MODULES_FOLLOWED || linkedN + child.resources.length > MAX_LINKED_RESOURCES) { miss("module_follow_cap"); continue; }
       followed++;
       if ((child.calls?.length ?? 0) > 0) { c.ctx.note(c.line, "module_nested_not_followed"); dir.hasModules = true; }
-      const linked = (dir.linked ??= []);
-      for (const r of child.resources) linked.push(r);
+      (dir.linked ??= []).push(child); // a reference, summarised once (linkSummary), never copied per caller
       linkedN += child.resources.length;
       if (callerMayAttach) child.wafElsewhere = true; // the caller may attach a WAF to the module's outputs
     }
