@@ -828,9 +828,18 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
   // masked text: each interpolation is checked as code of its own with this text's input (before the early exit, as a
   // request read only inside an interpolation is blanked too). One that cannot be lined up, with input: listed.
   const tplHits: SinkHit[] = [];
-  let tplUnread = false;
+  let tplUnread = false, tplOver = false;
+  // XW29: unsure template text is charged to a fixed, linear work budget before it is read (past it: over_budget), and
+  // once one unsure text carries input the rest are not read (the route is listed already)
+  let tplWork = 2 * code.length + 64_000;
   for (const t of templates(code, masked, lang)) {
-    if (t.unsure || tplDepth >= MAX_TPL_DEPTH) { if (carries(t.code, t.masked, taint, R, lang)) tplUnread = true; continue; }
+    if (t.unsure || tplDepth >= MAX_TPL_DEPTH) {
+      if (tplUnread || tplOver) continue;
+      tplWork -= t.code.length;
+      if (tplWork < 0) { tplOver = true; continue; }
+      if (carries(t.code, t.masked, taint, R, lang)) tplUnread = true;
+      continue;
+    }
     // seeded with only the names the interpolation uses: each one costs its own length, never the whole taint set
     // seed: names the interpolation uses, plus every identifier in its RAW text that is tainted (a nested template's
     // names are blanked in the masked text); over-approximates, so it fails closed.
@@ -851,7 +860,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
       s = e < 0 ? -1 : masked.indexOf("`", e + 1);
     }
   }
-  if (!readsRequest(code, masked, R, lang) && taint.size === 0 && !tplHits.length && !tplUnread && !phpTicks.some((t) => R.source.test(t.code))) return { res: { hits: [] }, ctx };
+  if (!readsRequest(code, masked, R, lang) && taint.size === 0 && !tplHits.length && !tplUnread && !tplOver && !phpTicks.some((t) => R.source.test(t.code))) return { res: { hits: [] }, ctx };
   const out = new Map<SinkKind, SinkHit>();
   const has = (a: { code: string; masked: string } | undefined) => !!a && ctx.carries(a);
   // a sink call whose argument list never closes cannot be judged: the route is listed as not fully checked
@@ -990,7 +999,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
     if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
   }
   if (tplUnread) unread = true;
-  const res: SinkResult = { hits: [...out.values()], ...(unread ? { skipped: "calls_unread" as const } : {}) };
+  const res: SinkResult = { hits: [...out.values()], ...(tplOver ? { skipped: "over_budget" as const } : unread ? { skipped: "calls_unread" as const } : {}) };
   // past the multi-statement reading budget, or a query built from a statement read only in part: listed as not fully
   // checked, with that reason (never passed as clean)
   if (multi && !out.has("sql_concat")) {
@@ -1028,7 +1037,8 @@ const DEFS: Record<SinkLang, RegExp> = {
   js: /\bfunction[ \t]*\*?[ \t]+([A-Za-z_$][\w$]*)[ \t]*\(/g,
   // Kotlin `fun name(`, or a Java / C# method: a name after a return type (an identifier, `>` or `]`), body `{` after
   jvm: /\bfun[ \t]+(?:<[^>\n]{0,200}>[ \t]*)?(?:[\w.]+\.)?([A-Za-z_]\w*)[ \t]*\(|(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
-  dotnet: /(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
+  // XW25: a generic method (`string Gen<T>(T host)`, `T Run<T, U>(`) is a definition too
+  dotnet: /(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*(?:<[\w\s,.?\[\]:<>]{0,200}>[ \t]*)?\(/g,
 };
 const helperIndex = new WeakMap<HelperFile, Map<SinkLang, HelperIndex>>();
 
@@ -1318,9 +1328,53 @@ function balanced(m: string): boolean {
   }
   return st.length === 0;
 }
+/** 0.2.9 item 9 (XW24): C# holes come from the C# lexer, never a character walk. prepareCs records each interpolated
+ *  literal's hole spans (regular, verbatim, raw and multi-dollar raw, CRLF-safe; the expression only, a format clause
+ *  is text). A hole is lexed BEFORE the plain-name and call-shape filters (its comments blanked, so `F /* c *\/ (h)`
+ *  is still a call). A literal the lexer is unsure of, or one whose masked text here does not match the lexer's (a
+ *  text that does not start at code), is read whole as unsure text: listed when it carries input or names a same-file
+ *  helper, never silent. Linear: one lexer pass over the text, plus one over each hole. */
+/** XW25 (review item 5): prepareCs results reused by text (a helper body read once per parameter set, a hole read again
+ *  as the code of the next level). Small and bounded: cleared past CS_LEX_CACHE entries; work budgets are unchanged. */
+const CS_LEX_CACHE = 32;
+const csLexCache = new Map<string, ReturnType<typeof prepareCs>>();
+function lexCs(t: string): ReturnType<typeof prepareCs> {
+  let p = csLexCache.get(t);
+  if (!p) { if (csLexCache.size >= CS_LEX_CACHE) csLexCache.clear(); p = prepareCs(t); csLexCache.set(t, p); }
+  return p;
+}
+function csTemplates(code: string, masked: string): Tpl[] {
+  const out: Tpl[] = [];
+  const src = lexCs(code);
+  // XW29: unsure literal ranges that overlap (each malformed raw literal lists to the end of the file) are merged and
+  // emitted once, so k such literals cost the text once, never k times; a hole whose text an emitted range already
+  // covers is not emitted again. Literals come in source order, so one pending range is enough (linear).
+  let ua = -1, ub = -1;
+  const flush = () => { if (ua >= 0) { const t = code.slice(ua, ub); out.push({ code: t, masked: t, unsure: true }); } ua = ub = -1; };
+  const whole = (a: number, b: number) => {
+    if (ua >= 0 && a <= ub) { if (b > ub) ub = b; return; }
+    flush(); ua = a; ub = b;
+  };
+  const covered = (a: number, b: number) => ua >= 0 && a >= ua && b <= ub;
+  for (const t of src.tpls) {
+    // XW25: an unsure literal is listed through `to` when the lexer gives one (a quote that ended it in a format clause)
+    if (t.unsure || masked.slice(t.start, t.end) !== src.masked.slice(t.start, t.end)) { whole(t.start, Math.max(t.end, t.to ?? 0)); continue; }
+    for (const [a, b] of t.holes) {
+      const inner = code.slice(a, b);
+      const p = lexCs(inner);
+      if (p.code.length !== inner.length || p.broken.length) { if (!covered(a, b)) out.push({ code: inner, masked: inner, unsure: true }); continue; }
+      if (PLAIN_TPL.test(p.code) || !CALLISH.test(p.code)) continue;
+      if (!balanced(p.masked)) { if (!covered(a, b)) out.push({ code: inner, masked: inner, unsure: true }); continue; }
+      out.push({ code: p.code, masked: p.masked });
+    }
+  }
+  flush();
+  return out;
+}
 function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
   const re = TPL_OPEN[lang], out: Tpl[] = [];
   if (!re || code.length !== masked.length) return out;
+  if (lang === "dotnet") return csTemplates(code, masked);
   let after = 0, known = -1, knownQ = -1, litEnd = -1;
   for (const m of code.matchAll(re)) {
     const i = m.index!;
@@ -1368,11 +1422,15 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
     // 0.2.8 item 14: emitted once per literal (a later unsure opener in it lies inside the text already emitted, so
     // the walk and the text stay linear), and reading goes on after this interpolation's close, so a later
     // interpolation in the same literal (`"{$this->f(/* c */ 'x')} {$this->q()}"`) is still read
+    // 0.2.9 item 10b (XW24): an opener inside text already emitted emits only what lies past that text (a second
+    // unclosed interpolation that starts before the emitted end, which a CRLF line break may cut short, and runs on
+    // past it is emitted too), and reading resumes no later than the emitted end: text is never skipped unread
     const toLiteralEnd = (from: number) => {
-      if (i < litEnd) return;
-      let e = Math.max(from, i);
+      const s = Math.max(i, litEnd);
+      let e = Math.max(from, s);
       while (e < code.length && (masked[e] === "x" || masked[e] === "\n")) e++;
-      out.push({ code: code.slice(i, e), masked: code.slice(i, e), unsure: true }); litEnd = e;
+      if (e > s) { out.push({ code: code.slice(s, e), masked: code.slice(s, e), unsure: true }); litEnd = e; }
+      after = Math.max(i + 1, Math.min(k + 1, litEnd));
     };
     after = k + 1;
     // never decided from the truncated slice (XW14 fix 2): input written past the read window still lists the route
@@ -1458,6 +1516,15 @@ function rubyArgsEnd(m: string, table: Int32Array, from: number, code?: string, 
 }
 
 const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer", "new"]);
+/** 0.2.9 item 10 (XW24): a C# name called after `X.` / `X?.` / `X<T>.` / `x[i].` / `f().` (never `this.`, which CALL reads)
+ *  XW25 (review item 2): also after a null-forgiving `x!.` / `x!?.`, with white space or line breaks (a blanked comment
+ *  too) around the `.` (fluent `Svc⏎    .RunPing(h)`), and with explicit generic arguments before `(` (`X.M<T>(`,
+ *  `X.M<List<int>>(`). Every repetition is bounded and the lookahead runs first, so floods of white space, dots or `<`
+ *  stay linear. */
+const CS_GENERIC = String.raw`(?:\s{0,16}<[\w\s,.?\[\]:<>]{0,200}>)?`;
+const CALL_QUAL_CS = new RegExp(String.raw`(?=[A-Za-z_])(?<=[\w\])>][\s!]{0,64}\??\.\s{0,64})(?<!\bthis\.)([A-Za-z_]\w*)` + CS_GENERIC + String.raw`\s{0,16}\(`, "g");
+/** XW25: a bare C# call with explicit generic arguments (`RunPing<string>(h)`); CALL reads only `name(` */
+const CALL_GEN_CS = new RegExp(String.raw`(?<![\w$.>:])(?=[A-Za-z_])([A-Za-z_]\w*)\s{0,16}<[\w\s,.?\[\]:<>]{0,200}>\s{0,16}\(`, "g");
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
 /** PHP: any white space (line breaks, a blanked comment) may stand between a name and its `(` (XW14 fix 3). */
 const CALL_PHP = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
@@ -1494,7 +1561,11 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
   const reads = (d: HelperDef, hCode: string, hMasked: string) => (d.reads ??= readsRequest(hCode, hMasked, R, lang));
   const namesHelper = (t: string) => { for (const m of t.matchAll(/[A-Za-z_$][\w$]*([!?])?/g)) if (ix.byName.has(m[0]) || (m[1] && ix.byName.has(m[0].slice(0, -1)))) return true; return false; };
   const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table) => {
-    for (const m of bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL)) {
+    // 0.2.9 item 10 (XW24): C# calls qualified by a type or a receiver (`Svc.Ping()`, `_svc?.RunPing(h)`,
+    // `global::Svc.RunPing(h)`) to a same-file name are followed like bare ones (CALL skips a name after a `.`); an
+    // unrelated `obj.Ping()` that shares the name is followed too (fail closed)
+    const callMatches = lang === "dotnet" ? [...bodyMasked.matchAll(CALL), ...bodyMasked.matchAll(CALL_QUAL_CS), ...bodyMasked.matchAll(CALL_GEN_CS)] :bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL);
+    for (const m of callMatches) {
       if (work < 0) return;
       const defs = ix.byName.get(m[1]);
       if (!defs) continue;
@@ -1577,7 +1648,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (work < 0) { over = true; return; }
       // XW21 item b: unsure text fails closed even with no visible input: one that reads the request or names ANY
       // same-file helper (`Svc.Ping()` may read Request.Query itself) lists the route (its masked text is its raw text)
-      if (t.unsure) { if (ctx.carries(t) || namesHelper(t.code)) over = true; continue; }
+      if (t.unsure) { if (!over && (ctx.carries(t) || namesHelper(t.code))) over = true; continue; }
       visit(t.code, t.masked, ctx, depth, bracketTable(t.masked));
       if (work < 0) return;
     }

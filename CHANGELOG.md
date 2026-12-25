@@ -18,7 +18,37 @@
   next free positional slot (`run_ping(host: h)` to `def run_ping(host, opts = {})` fills `host` and is read, where it
   was only listed); a layout where Ruby fills slots out of order (a required parameter after an optional one or a
   splat), a splat at the call, or more arguments than slots still lists the route.
-- Mapper (C#): multi-dollar raw strings (`$$"""..{{RunPing(h)}}.."""`) stay listed (reading them moves to 0.2.9).
+- Mapper (C#): interpolation holes now come from the C# lexer instead of a character walk. Regular `$""`, verbatim
+  `$@""`, raw `$""".."""` and multi-dollar raw `$$"""..{{RunPing(h)}}.."""` strings are read (CRLF too); comments inside a
+  hole are blanked before it is read, so `{ /* }} */ RunPing(h) }` and `{RunPing /* c */ (h)}` are hits; a format clause
+  (`{d:yyyy//MM}`) is text, never a comment, and its escapes are read as C# reads them: `\"` in a regular `$"…"` and
+  `""` in a verbatim `$@"…"` are escaped quotes, so `$"{d:a\"b}"; Process.Start(cmd, h);` is a hit. A literal the lexer
+  cannot line up (a hole that never closes, a brace run C# rejects, a string ending at a line break, an unescaped quote
+  in a format clause) is listed when it carries input or names a same-file helper; a quote that ends a string inside a
+  format clause lists the rest of its line too.
+- Mapper (C#): a call qualified by a type or receiver (`Svc.Ping()`, `_svc?.RunPing(h)`, `_svc!.RunPing(h)`,
+  `global::Svc.RunPing(h)`) to a helper defined in the same file is now followed like a bare call, in templates and in
+  plain code, also with white space or a line break around the `.` (up to 64 characters, and up to 16 before `(` / `<`;
+  fluent `Svc⏎    .RunPing(h)`) and with explicit generic arguments (`Svc.RunPing<string>(h)`, `Svc.Ping<int>()`, a
+  bare `RunPing<string>(h)`). Generic helper definitions (`string Gen<T>(T host)`) are found too, except one with a
+  generic return type. Before, such calls were never followed, so an argument-less helper that reads the request
+  itself, or a tainted argument to one, was silent.
+- Mapper (C#): a `//` comment and a preprocessor line (`#region`, `#pragma`, …) end at every C# line terminator (a bare
+  CR, U+0085, U+2028, U+2029 as well as LF), and so does a regular string. Before, code after a bare CR or U+2028 was
+  read as comment or directive text and never checked.
+- Mapper (C#): two kinds of invalid C# that hid text with no listing are now listed when they carry input: a
+  multi-dollar literal without raw quotes (`$$"{{RunPing(h)}}"`) and a line break inside a regular string's format
+  clause. A line break inside a verbatim or raw format clause is valid C# and is read as text; a raw
+  format clause that runs into its string's closing quotes ends the string there and is listed to the end of the file,
+  so code after it is never silent.
+- Mapper (C#): invalid format clauses are listed to the end of the file (a quote run that ends a raw string inside its
+  clause), or as the whole literal (any quote in a raw clause, a `{` in any clause, white space before its closing brace).
+  A quote run that ends a raw string inside its clause also lists the file under "Not assessed" (its routes after that
+  literal are not passed on this reading alone). Overlapping listed ranges are read once, and listed text is charged to
+  a fixed reading budget, so many such literals in one file stay linear.
+- Mapper (C#): lexed C# bodies are reused between reads of the same helper or hole (work budgets unchanged).
+- Mapper: after an interpolation that cannot be read, reading never skips text that was not listed (a second long
+  interpolation in a CRLF Kotlin raw string is listed, not silent).
 - Mapper (Ruby): a call without brackets after another word is now read (`if run_ping h`, `unless run_ping h`,
   `puts run_ping h`, `x = 1 if run_ping h`); it was silent.
 - Mapper (Ruby): a bracket-less call's arguments that end a line in `/` or `?` are told apart by the literal, not the
