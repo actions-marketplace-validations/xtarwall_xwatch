@@ -9,6 +9,8 @@
  * 4. (LOW, invalid C# only) A line break in a regular string's format clause and a multi-dollar literal without raw
  *    quotes are listed. (XW27: a line break in a verbatim or raw format clause is valid C#, read as text: a hit.)
  * 5. (LOW, perf) Lexed C# bodies are reused (no re-lex per call); budgets unchanged.
+ * XW28 (round 3, fail closed): any quote in a raw format clause, a `{` in any clause and white space before a clause's
+ *    closing brace are unsure; a quote run that ends a raw string in its clause is listed to the end of the file.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -157,6 +159,49 @@ test("4 (XW27): a raw format clause that runs into the closing quotes ends the s
   t(`var s = $"""\n            {d:yy\n            """;\n        Process.Start("/bin/sh", "-c " + h); // }`);
   t(`var s = $"""\n            {d:yy\n            """;\n        Process.Start("/bin/sh", "-c " + h); // }\n        var t = """\n            ok\n            """;`);
   t(`var s = $"""\n            {d:yy"""; Process.Start("/bin/sh", "-c " + h); var u = 1; }\n            """;`);
+});
+
+/* XW28 (review round 3): fail closed in format clauses. Every repro below is invalid C# (Roslyn: CS8076 for any quote in
+ * a raw clause, CS1056 for a `{` in a clause, CS8088 for white space before the closing brace): a hit or listed, never
+ * silent. Valid shapes (line breaks in verbatim / raw clauses, CRLF, `$$`, nested literals) stay hits. */
+const NOT_SILENT = (src: string) => {
+  const r = run(src, MK);
+  assert.ok(r.kinds.includes("cmd_injection") || r.skipped === "over_budget" || r.skipped === "calls_unread", `silent:\n${src}\n${JSON.stringify(r)}`);
+};
+test("XW28 finding 1: a quote run ending a multi-line raw string in its format clause lists to the end of the file", () => {
+  NOT_SILENT(body(`var a = $"""\n    <{d:a"""b}>\n    """;\n        Process.Start("/bin/sh", h);`));
+  NOT_SILENT(body(`var a = $"""\n    <{d:a"""b}>\n    """;\n        var r = RunPing(h);`));
+  const p = prepareCs(`var a = $"""\n    <{d:a"""b}>\n    """;\nX();`);
+  assert.equal(p.tpls.length, 1);
+  assert.equal(p.tpls[0].unsure, true);
+  assert.equal(p.tpls[0].to, p.code.length);
+});
+test("XW28 finding 2: a `{` in a format clause, or white space before its closing brace, is unsure (listed)", () => {
+  LISTED(body(`var a = $@"{d:yy\n        var r = RunPing(h);\n        }";`));
+  LISTED(body(`var a = $@"{d:yy\n        if (x) { var r = RunPing(h); }\n        }";`));
+  LISTED(body(`var a = $"""\n    {d:yy\n        if (x) { var r = RunPing(h); }\n    }\n    """;`));
+  LISTED(body(`var a = $"""\n    {d:a""\n    {RunPing(h)}\n    """;`));
+  assert.equal(prepareCs(`var a = $"{d:yy }";`).tpls[0].unsure, true);
+  assert.equal(prepareCs(`var a = $"{d:a{b}";`).tpls[0].unsure, true);
+});
+test("XW28 finding 3: any quote in a raw format clause is unsure, `$$` too", () => {
+  NOT_SILENT(cs(`$"""{d:a"{RunPing(h)}"""`));
+  NOT_SILENT(cs(`$$"""{{d:a"}} {{RunPing(h)}}"""`));
+  NOT_SILENT(cs(`$"""{d:a""""} {RunPing(h)} """`));
+  assert.equal(prepareCs(`var a = $"""{d:a"b}""";`).tpls[0].unsure, true);
+});
+test("XW28: valid format clauses still hit (line breaks, CRLF, bare CR, `$$`, verbatim \"\", nested literals)", () => {
+  CMD(cs(`$"""{d:yy}{RunPing(h)}"""`));
+  CMD(cs(`$"""\n    {d:yy\n    MM} {RunPing(h)}\n    """`));
+  CMD(cs(`$"""{d:yy\nMM} {RunPing(h)}"""`));
+  CMD(cs(`$"""\r\n    {d:yy\r\n    MM} {RunPing(h)}\r\n    """`));
+  CMD(cs(`$"""{d:yy\rMM} {RunPing(h)}"""`));
+  CMD(cs(`$$"""{{d:yy\nMM}} {{RunPing(h)}}"""`));
+  CMD(cs(`$@"{d:a""\nb} {RunPing(h)}"`));
+  CMD(cs(`$"""{F("a:b")} {(c ? "x" : "y"):yy} {RunPing(h)}"""`));
+  CMD(cs(`$""""{ $"""{d:yy}""" } {RunPing(h)}""""`));
+  CMD(body(`var a = $"""\n    {d:yy\n    MM}\n    """;\n        Process.Start("/bin/sh", h);`));
+  for (const t of [`var a = $"""{d:yy\nMM}""";`, `var a = $@"{d:yy\nMM}";`, `var a = $"{d:hh\\:mm}";`]) assert.equal(prepareCs(t).tpls[0].unsure, false, t);
 });
 
 /* item 5: the lexed body is reused; results do not change between calls */

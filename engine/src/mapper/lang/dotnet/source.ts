@@ -28,7 +28,9 @@ export interface CsSource extends Source {
    *  or more, a short closing run in a `$$` hole, a regular string or a format clause that ends at a line break, a
    *  line break in a regular string's format clause (XW27: in a verbatim or raw one it is text, valid C#), an
    *  unescaped quote in a non-raw format clause (XW25: `\"` in a regular one and `""` in a verbatim one are escapes,
-   *  read as text), a quote run in a raw format clause as long as its string's closing run, two or more dollars without raw quotes, a
+   *  read as text), any quote in a raw format clause (XW28; a run as long as its string's closing run also ends the
+   *  string, listed to the end of the file), a `{` in any format clause, white space right before a format clause's
+   *  closing brace (XW28), two or more dollars without raw quotes, a
    *  raw string closed by too many quotes, the file ending inside it): the caller then reads the whole literal as
    *  unsure text (listed when it carries input), never its holes. Holes of strings nested in a hole are part of that
    *  hole's code (found when the hole is read as code of its own). */
@@ -36,7 +38,8 @@ export interface CsSource extends Source {
 }
 
 /** `to` (XW25): where an unsure literal's listed text ends when that is past `end` (a quote that ends a string inside a
- *  format clause: the rest of its line is listed too, fail closed; the lexer itself resumes at `end`). */
+ *  format clause: the rest of its line is listed too, fail closed; XW28: for a quote run in a raw format clause, the
+ *  rest of the file; the lexer itself resumes at `end`). */
 export interface CsTpl { start: number; end: number; holes: [number, number][]; unsure: boolean; to?: number }
 
 /** XW25 (review item 3): a C# line terminator: LF, CR, U+0085, U+2028, U+2029. A `//` comment and a regular string
@@ -151,7 +154,8 @@ export function prepareCs(text: string): CsSource {
     let bodyEnd = n;
     // 0.2.9 item 9 (XW24): the outermost literal's hole spans, and whether anything in it could not be lined up
     let unsure = first.bad;
-    /** XW25: the end of the line where a string ended on a quote inside a format clause (listed up to there) */
+    /** XW25: the end of the line where a string ended on a quote inside a format clause (listed up to there; XW28: the end
+     *  of the file for a quote run in a raw format clause) */
     let listTo = -1;
     const holes: [number, number][] = [];
     const pushHole = (s: StrCtx, at: number) => {
@@ -205,6 +209,9 @@ export function prepareCs(text: string): CsSource {
         if (d === "}") {
           const r = top.raw ? runOf("}", j) : 1;
           if (r < top.dollars) unsure = true;
+          // XW28 (review round 3, finding 2): white space right before the closing brace is rejected (CS8088), e.g. a
+          // stray `:` whose clause runs over lines to an indented `}`: unsure, so the text it swallowed is listed
+          if (j - 1 > top.exprEnd && /\s/.test(text[j - 1])) unsure = true;
           closeHole(top, j, Math.max(1, Math.min(r, top.dollars)));
           continue;
         }
@@ -221,15 +228,19 @@ export function prepareCs(text: string): CsSource {
         }
         // XW27 (review round 2, finding 6): a line break in a verbatim or raw format clause is valid C# (`$@"{d:yy⏎MM}"`
         // compiles and prints the break): it is text, read on like any other character.
-        // A raw format clause cannot hold a quote run as long as its string's closing run (C# rejects it): the string
-        // ends there, unsure, and the rest of its line is listed, as for an unescaped quote below
+        // XW28 (review round 3, finding 2): a `{` in any format clause is rejected (CS1056): unsure, read on as text
+        if (d === "{") { unsure = true; j++; continue; }
+        // XW28 (review round 3, findings 1 and 3): ANY quote in a raw format clause is rejected (CS8076, whatever its
+        // length, `$$` too): unsure. A run as long as its string's closing run ends the string there, and everything
+        // from there to the END OF THE FILE is listed (fail closed: the string's own closing run, left over, would
+        // otherwise open a new literal that silently swallows the code after it)
         if (d === '"' && top.raw) {
+          unsure = true;
           const s = stack[stack.length - 2];
           const q = runOf('"', j);
           if (s && s.kind === "str" && q >= s.raw) {
-            unsure = true; stack.pop(); j += s.raw; endStr(j - s.raw);
-            let e = j; while (e < n && !isCsNl(text[e])) e++;
-            if (e > listTo) listTo = e;
+            stack.pop(); j += s.raw; endStr(j - s.raw);
+            listTo = n;
             continue;
           }
           j += q; continue;

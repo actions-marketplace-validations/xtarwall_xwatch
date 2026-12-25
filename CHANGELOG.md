@@ -39,8 +39,10 @@
 - Mapper (C#): two kinds of invalid C# that hid text with no listing are now listed when they carry input: a
   multi-dollar literal without raw quotes (`$$"{{RunPing(h)}}"`) and a line break inside a regular string's format
   clause. A line break inside a verbatim or raw format clause is valid C# and is read as text; a raw
-  format clause that runs into its string's closing quotes ends the string there and is listed through the end of its
-  line, so code after it is still read.
+  format clause that runs into its string's closing quotes ends the string there and is listed to the end of the file,
+  so code after it is never silent.
+- Mapper (C#): invalid format clauses are listed to the end of the file (a quote run that ends a raw string inside its
+  clause), or as the whole literal (any quote in a raw clause, a `{` in any clause, white space before its closing brace).
 - Mapper (C#): lexed C# bodies are reused between reads of the same helper or hole (work budgets unchanged).
 - Mapper: after an interpolation that cannot be read, reading never skips text that was not listed (a second long
   interpolation in a CRLF Kotlin raw string is listed, not silent).
