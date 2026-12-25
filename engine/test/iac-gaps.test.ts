@@ -183,7 +183,10 @@ const PAB = (v: boolean) => ({ bucket: "b", blockPublicAcls: v, blockPublicPolic
 const PULUMI_CASES: [string, unknown, unknown, string][] = [
   ["aws:s3:Bucket", { acl: "public-read" }, { acl: "private" }, "XW-IAC-PUBLIC-STORAGE"],
   ["aws:s3/bucketV2:BucketV2", { acl: "public-read" }, {}, "XW-IAC-PUBLIC-STORAGE"],
-  ["aws:s3/bucketAclV2:BucketAclV2", { bucket: "b", acl: "public-read-write" }, { bucket: "b", acl: "private" }, "XW-IAC-PUBLIC-STORAGE"],
+  ["aws:s3:BucketAcl", { bucket: "b", acl: "public-read" }, { bucket: "b", acl: "private" }, "XW-IAC-PUBLIC-STORAGE"],
+  ["azure:appservice:WindowsWebApp", { appSettings: { DB_PASSWORD: SECRET } }, { appSettings: { DB_PASSWORD: "${pw}" } }, "XW-IAC-PLAIN-SECRET"],
+  ["azure:appservice:LinuxFunctionApp", { appSettings: { DB_PASSWORD: SECRET } }, { appSettings: { DB_PASSWORD: "${pw}" } }, "XW-IAC-PLAIN-SECRET"],
+  ["aws:s3/bucketAclV2:BucketAclV2",{ bucket: "b", acl: "public-read-write" }, { bucket: "b", acl: "private" }, "XW-IAC-PUBLIC-STORAGE"],
   ["aws:s3:BucketPublicAccessBlock", PAB(false), PAB(true), "XW-IAC-PUBLIC-STORAGE"],
   ["aws:s3:BucketPolicy", { bucket: "b", policy: { "fn::toJSON": DOC("s3:GetObject", { Principal: { AWS: "*" } }) } }, { bucket: "b", policy: { "fn::toJSON": DOC("s3:GetObject", { Principal: { AWS: "arn:aws:iam::1:root" } }) } }, "XW-IAC-PUBLIC-STORAGE"],
   ["aws:rds:Instance", { engine: "postgres", storageEncrypted: false }, { engine: "postgres", storageEncrypted: true }, "XW-IAC-UNENCRYPTED-DATA"],
@@ -252,6 +255,10 @@ test("Pulumi YAML: load balancer and API stage with no WAF are found; a WAF asso
   }
   const internal = scanIacFiles(pulumi(res("front", "aws:lb:LoadBalancer", { internal: true })));
   assert.deepEqual(internal.findings, []);
+  // a Cloud Armor policy resource in the same file is read (no check of its own) and never stops a conclusion
+  const armor = scanIacFiles(pulumi(res("be", "gcp:compute:BackendService", { loadBalancingScheme: "EXTERNAL", securityPolicy: "${armor.selfLink}" }) + res("armor", "gcp:compute:SecurityPolicy", { type: "CLOUD_ARMOR" })));
+  assert.deepEqual(armor.findings, []);
+  assert.ok(!armor.notUnderstood.some((c) => c.reason.startsWith("pulumi_") || c.reason === "waf_not_concluded"));
 });
 
 test("Pulumi YAML: an unknown or azure-native resource is listed at its line and stops the no-WAF conclusion", () => {
