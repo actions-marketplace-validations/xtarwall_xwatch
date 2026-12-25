@@ -395,8 +395,7 @@ function resolveTfModules(tfDirs: Map<string, TfDir>): void {
       if (followed >= MAX_MODULES_FOLLOWED || linkedN + child.resources.length > MAX_LINKED_RESOURCES) { miss("module_follow_cap"); continue; }
       followed++;
       if ((child.calls?.length ?? 0) > 0) { c.ctx.note(c.line, "module_nested_not_followed"); dir.hasModules = true; }
-      const linked = (dir.linked ??= []);
-      for (const r of child.resources) linked.push(r);
+      (dir.linked ??= []).push(child); // a reference, summarised once (linkSummary), never copied per caller
       linkedN += child.resources.length;
       if (callerMayAttach) child.wafElsewhere = true; // the caller may attach a WAF to the module's outputs
     }
