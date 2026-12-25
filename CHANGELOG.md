@@ -22,6 +22,28 @@
   with any blank run, a comment or a line break between its name and `(` / `<`, or between its `>` and `(`, is indexed
   and followed (XW35C: the 16-blank cap of the previous round left calls to it silent); a definition whose type
   parameters cannot be lined up is indexed without a parameter list, so a tainted call to it is listed.
+- Mapper (one statement walker, 0.2.9 list items 1-8): the compound-write reader, the multi-statement SQL walk and the
+  check on each use of an argv variable now share one statement walker and one line-continuation rule (each keeps its
+  own bounds). A use of an argv variable is read to the end of its statement across continued lines
+  (`args[1] = "ping " +⏎ h` with `execFile("sh", args)` was silent), and a use read only in part (past the 30-line /
+  4,000-character cap) is listed, never passed as clean; it ends at the line break after a block's `}` (PHP too), and
+  a long block body after the use is not a cut. A chained compound write (`$a .= $b .= $h;`, `a += b += h`)
+  writes every target (only the first was tainted); the write reader walks a chain once whatever its length (the SQL
+  walk still lists a chain of hundreds of links as not fully read, as before). A compound write nested
+  in another one's right-hand side (a multi-line callback: `out += xs.map(function () { c += h; .. })`) is recorded
+  (before, only a bare `exec(c)` was caught there, through another path; a template or helper sink was silent); the
+  overlapping reads share a work budget, and past it later writes are listed, never skipped. Ruby: a `=>` that belongs
+  to `case .. in X => y` or `rescue => e` inside a call argument no longer makes the argument a keyword-hash pair (it
+  was routed to the wrong parameter and missed). New tests: a PHP statement cut in the SQL walk, and the bare-call
+  chain walk's over-budget branch.
+  Final round (review of the walker): a chain is walked from its last link, so a chain longer than the line or
+  character cap, more than 4,000 blanks before its final operand, or the shared budget running out inside it still
+  records every target (before, the links past the cut were skipped and a template sink on the last target was
+  silent). Per-use statements tell a control-structure body (`if (..) {`, `for (..) {`, `else {`, Go `if x {`) from an
+  object / hash / initializer literal, closure, `match` or PHP `->{..}`: only a control body's `}` ends the statement
+  (`fill({ list: args }, req.query.h)` reads to the end of the call again, as on main), a write of a literal followed by
+  a continued line (`args[1] = { .. }⏎ + h`, `match (..) { .. }⏎ . $h`) reads that line, a literal running past the
+  window is a cut (listed), and a `}` whose `{` cannot be told reads on and lists the route if nothing is found.
 - Infrastructure (final fix round on the Pulumi YAML and IAM reading, fail closed): an invoker role
   (`roles/run.invoker`, `roles/cloudfunctions.invoker`) granted to `allUsers` / `allAuthenticatedUsers` on a whole
   project, folder or organization is a public-IAM finding again (it opens every service there); on one service or
