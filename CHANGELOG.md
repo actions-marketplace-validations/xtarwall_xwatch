@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+- XW37 fix rounds (XW37B: automatic review items 1-3, 0.2.9 list items 30, 31; XW37C: automatic review items 4-10). A
+  base class that no project link names is library code (not listed) only when it is known to be: a built-in CLASS of
+  the language (PHP's get_declared_classes / interfaces / traits list, generated like the function list; JS globals;
+  Python's exact built-in types and exceptions; never the function list, so a PHP `extends Count` is listed, and never a
+  name suffix, so a bare `extends HttpException` or a project `AppException` is listed) or a name a library import
+  binds (JS `import { EventEmitter } from "events"`, `require("stream")`, Python `from flask.views import MethodView`,
+  PHP `use Vendor\Pkg\Base;` with positive evidence that the namespace is a dependency: a composer.lock package's
+  autoload namespace, a composer.json require / require-dev vendor or package name, or a known vendor such as
+  Illuminate or Symfony, compared case-insensitively). A namespace the project declares (composer.json PSR-4 / PSR-0
+  keys, any `namespace X;` line of its own files) is project code; with composer.json absent, unparsable or on classmap
+  / PSR-0, an unknown namespace is listed (calls_unread), as is any other base (`extends Mystery`). TypeScript
+  return-type annotations share one walk budget per file and a 2,048-character cap each; past either, and at a `;`
+  inside an open `<…>`, the helper is indexed with no body (a tainted call is listed, never silent). C#: a controller
+  route after an expression-bodied member of any length is found (past ~250 continued lines every later route in the
+  class was dropped with no coverage line, on 0.2.9 too); an expression body with no `;` before the class closes lists
+  the rest of the class (`unparsed_export`). Calls on an injected field, property, constructor or primary-constructor
+  parameter typed by a project type (`_svc.RunPing(h)`, `this._svc.RunPing(h)`, `_svc?.RunPing(h)`) are followed into
+  that type's files and, for a project interface or base, into the classes deriving from it; a method found in none is
+  listed, through `?.` and `this.` too (not yet for a generic call `_svc.Missing<T>(h)`). A project type named like a framework type (`Logger`, `Options`) is followed;
+  a name declared with several types (`Other s` in one method, a `Svc s` field) reaches all of their files. A partial
+  class's other parts in other files are read. When the linker's C# type table is partial (past 256 .cs files, its
+  work budget, or an unreadable file), a `Type.Method(` qualifier, a `using static` type or an injected field's type
+  missing from it (not a System / Microsoft / known framework or DI type such as ILogger or IConfiguration) is listed
+  instead of passed over. The C# base-class reader is a linear scanner (the regex it replaces was cubic on a long blank
+  run: a 1 MB file could stall the scan). A handler in a source file over 1 MiB (too large to index for helpers) lists
+  a bare call that carries input (over_budget) instead of passing it.
+
+- Silent-gap sweep (XW37, 0.2.9 list items 16, 17, 18, 20, 21, 25, 26, 27). TypeScript arrow helpers with a return-type
+  annotation (`const f = (x: string): Promise<void> => ..`) are indexed, same file and across files (a call to one was
+  silent; the type is walked once with the bracket table and angle depth; an annotation past the limit is indexed with no
+  body, so a tainted call is listed). C# expression-bodied members (`static string Wrap(string h) => RunPing(h);`) are
+  read from `=>` to the top-level `;` and followed (they were listed over_budget). C# helpers in another project file are
+  followed within the scan's cross-file caps: through `using static App.Net;` and through a project type named before
+  the call (`Net.RunPing(h)`, `App.Net.RunPing(h)`, `global::App.Net.RunPing(h)`, `Net.RunPing<string>(h)`), from
+  controllers and minimal-API lambdas alike (they were silent); a project type whose files do not define the method is
+  listed (calls_unread). Calls on an injected instance and partial classes split across files: see the fix round below. A class whose base sits in another file (PHP `extends` through a required file, JS `extends
+  Base` imported, JS `extends ns.Base`) runs the base's constructor and is followed there; a class of the handler's own
+  file (JS, PHP) is now followed too (it was silent), a store-only class stays quiet, a library / built-in base (`extends
+  Error`) is not listed (see the fix round below for which bases count as library code), `extends mixin(Base)` is listed. The class lookups read one index per file (one pass) instead
+  of three whole-file regexes per name. Pulumi: `gcp:cloudrun:IamMember|IamBinding`, `gcp:serviceaccount:IAMMember|
+  IAMBinding`, `gcp:folder:IAMMember|IAMBinding` and `gcp:organizations:IAMBinding` are read (they were listed as
+  unmapped); folder and organization grants use the scope rule, so an invoker role to everyone there is flagged. A
+  Main.yaml / Main.json that cannot be parsed also lists the project (`pulumi_yaml_no_resources`) beside `yaml_unparsed`.
+
 ## 0.2.9 (25 December 2026)
 
 - C# mapper (XW35): `@"""…"` and `$@"""…"` are verbatim strings, never raw (C# has no verbatim raw string): before,

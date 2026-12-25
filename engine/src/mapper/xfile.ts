@@ -23,7 +23,7 @@
  */
 import { builtinModules } from "node:module";
 import { definesName, type HelperFile, type SinkLang, type XLink } from "./sinks.ts";
-import { PHP_BUILTIN_NAMES } from "./php-builtins.gen.ts";
+import { PHP_BUILTIN_CLASSES, PHP_BUILTIN_NAMES } from "./php-builtins.gen.ts";
 
 /** foreign files one scan may prepare for cross-file following, and their total size: past either, listed. */
 export const MAX_XFILES = 256, MAX_XBYTES = 16 * 1024 * 1024;
@@ -45,6 +45,36 @@ export function declaredNames(masked: string): Set<string> {
   return out;
 }
 
+/** XW37C (review item 7, HIGH): the heritage clause of each C# `class|struct|record Name<…>(…) : Bases {|;`, read by a
+ *  hand scanner (the old single regex had three adjacent blank runs around its optional groups: cubic on a long blank
+ *  run). One regex with a single blank run finds the keyword and name; every later step is bounded or skips one blank
+ *  run that ends at the first non-blank, so the whole text is linear. */
+const CS_HERITAGE_KW = /(?<![\w$.])(?:class|struct|record)[ \t]+([A-Za-z_]\w*)/g;
+export function csHeritages(t: string): string[] {
+  const out: string[] = [];
+  const blanks = (i: number, nl: boolean) => {
+    for (let c = t[i]; c === " " || c === "\t" || (nl && (c === "\r" || c === "\n")); c = t[++i]);
+    return i;
+  };
+  /** the index of `close` after `open` at i, within `lim` characters, with none of `bad` before it; -1 otherwise */
+  const group = (i: number, close: string, lim: number, bad: string) => {
+    for (let j = i + 1, e = Math.min(t.length, i + 1 + lim); j < e; j++) { const c = t[j]; if (c === close) return j; if (bad.includes(c)) return -1; }
+    return -1;
+  };
+  for (const m of t.matchAll(CS_HERITAGE_KW)) {
+    let i = blanks(m.index! + m[0].length, false);
+    if (t[i] === "<") { const e = group(i, ">", 201, "<{};"); if (e < 0) continue; i = blanks(e + 1, false); }
+    if (t[i] === "(") { const e = group(i, ")", 401, "({};"); if (e < 0) continue; i = e + 1; }
+    i = blanks(i, true);
+    if (t[i] !== ":") continue;
+    const s = i + 1;
+    let e = s;
+    for (const lim = Math.min(t.length, s + 400); e < lim && t[e] !== "{" && t[e] !== ";"; e++);
+    if (e > s && (t[e] === "{" || t[e] === ";")) out.push(t.slice(s, e));
+  }
+  return out;
+}
+
 export interface Linker {
   /** add `link` / `nsNames` to a prepared file (lazily parsed on first use). */
   attach(hf: HelperFile, path: string, lang: SinkLang): void;
@@ -53,7 +83,7 @@ export interface Linker {
 type Target = { path: string; name: string };
 /** unresolvedStar (XW33 item 2): a wildcard / required / included project file that cannot be read: a name found
  *  nowhere else (and not a language built-in) is then "unresolved", never silently a library call. */
-interface Links { bare: Map<string, Target[] | "unresolved">; ns: Map<string, string[] | "unresolved">; star: string[]; siblings: string[]; nsNames: Set<string>; unresolvedStar: boolean }
+interface Links { bare: Map<string, Target[] | "unresolved">; ns: Map<string, string[] | "unresolved">; star: string[]; siblings: string[]; nsNames: Set<string>; unresolvedStar: boolean; libNames: Set<string> }
 
 /** language keywords and built-ins: never "unresolved" because a wildcard could not be read (the false-positive bar:
  *  library / built-in calls are not listed). JS uses the runtime's own globals too. */
@@ -74,6 +104,18 @@ export function isBuiltin(lang: SinkLang, name: string): boolean {
   if (lang === "php") { const n = name.toLowerCase(); return PHP_BUILTIN_NAMES.has(n) || PHP_CONSTRUCTS.has(n) || PHP_OWNED_PREFIX.test(n); }
   if (BUILTIN[lang]?.has(name)) return true;
   return lang === "js" && name in globalThis;
+}
+
+/** XW37C (review items 6, 10): Python's built-in classes and exceptions (exact names: a base class is checked against
+ *  these, never against a name suffix such as *Error). */
+const PY_CLASSES = new Set("object dict list set frozenset tuple str bytes bytearray int float complex bool type property classmethod staticmethod memoryview range slice enumerate zip map filter reversed super BaseException BaseExceptionGroup Exception ExceptionGroup ArithmeticError AssertionError AttributeError BlockingIOError BrokenPipeError BufferError ChildProcessError ConnectionAbortedError ConnectionError ConnectionRefusedError ConnectionResetError EOFError EnvironmentError FileExistsError FileNotFoundError FloatingPointError GeneratorExit IOError ImportError IndentationError IndexError InterruptedError IsADirectoryError KeyError KeyboardInterrupt LookupError MemoryError ModuleNotFoundError NameError NotADirectoryError NotImplementedError OSError OverflowError PermissionError ProcessLookupError PythonFinalizationError RecursionError ReferenceError RuntimeError StopAsyncIteration StopIteration SyntaxError SystemError SystemExit TabError TimeoutError TypeError UnboundLocalError UnicodeDecodeError UnicodeEncodeError UnicodeError UnicodeTranslateError ValueError ZeroDivisionError Warning UserWarning DeprecationWarning PendingDeprecationWarning SyntaxWarning RuntimeWarning FutureWarning ImportWarning UnicodeWarning BytesWarning ResourceWarning EncodingWarning".split(" "));
+/** XW37C (review items 6, 10): a CLASS the language itself provides (a base that runs no project code). Never the function
+ *  list (a PHP base named `Count` or `Date` is not a built-in class) and never a name suffix (`*Error`, `*Exception`). */
+export function isBuiltinClass(lang: SinkLang, name: string): boolean {
+  if (lang === "php") return PHP_BUILTIN_CLASSES.has(name.toLowerCase());
+  if (lang === "python") return PY_CLASSES.has(name);
+  if (lang === "js") return /^[A-Z]/.test(name) && Object.hasOwn(globalThis, name) && typeof (globalThis as Record<string, unknown>)[name] === "function";
+  return false;
 }
 
 /** JSONC (tsconfig / jsconfig): line and block comments and trailing commas removed, string-aware (a `"@/*"` key or a
@@ -280,9 +322,87 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
     return null;
   };
   const goPkgFiles = (dir: string) => (dirFiles.get(dir) ?? []).filter((p) => p.endsWith(".go") && !p.endsWith("_test.go"));
+  /** XW37 (0.2.9 item 27): C# has no per-file imports of project code: a type is reached through its name (`Net.RunPing(h)`)
+   *  or a `using static App.Net;` line. Each project .cs file's declared type names are read once, on first use (the
+   *  read is charged to the work budget; at most MAX_XFILES files). */
+  let csTypes: Map<string, string[]> | null = null;
+  /** XW37B (item 31): per base / interface name, the project files of the classes that derive from it (`class Svc : ISvc`):
+   *  a field typed by a project interface reaches its implementations */
+  const csImpl = new Map<string, string[]>();
+  /** XW37B (review item 3): the type table is partial (past MAX_XFILES .cs files, the work budget, or a file that could not
+   *  be read): a type missing from it may still be a project type */
+  let csPartial = false;
+  const CS_TYPE = /(?<![\w$.])(?:class|struct|record|interface|enum)(?=[ \t]+([A-Za-z_]\w*))/g;
+  const push = (map: Map<string, string[]>, k: string, p: string) => { let l = map.get(k); if (!l) map.set(k, (l = [])); if (l[l.length - 1] !== p) l.push(p); };
+  const csTypeFiles = (name: string): string[] | undefined => {
+    if (!csTypes) {
+      csTypes = new Map();
+      let n = 0;
+      for (const p of paths) {
+        if (!p.endsWith(".cs")) continue;
+        if (++n > MAX_XFILES || work < 0) { csPartial = true; break; }
+        const t = textOf(p);
+        if (t === undefined) { csPartial = true; continue; }
+        work -= t.length;
+        for (const m of t.matchAll(CS_TYPE)) push(csTypes, m[1], p);
+        for (const h of csHeritages(t)) for (const b of h.replace(/<[^<>]*>/g, "").split(",")) { const bn = /([A-Za-z_]\w*)\s*$/.exec(b.replace(/\bwhere\b[\s\S]*$/, ""))?.[1]; if (bn) push(csImpl, bn, p); }
+      }
+    }
+    return csTypes.get(name);
+  };
+  /** framework / BCL types a C# file names without declaring them (never taken for a project type the table missed) */
+  const CS_FRAMEWORK = new Set("Console Math Convert String Int16 Int32 Int64 UInt32 UInt64 Byte Char Boolean Decimal Double Single Object Guid DateTime DateTimeOffset DateOnly TimeOnly TimeSpan Path File Directory FileInfo DirectoryInfo Process ProcessStartInfo Task ValueTask Enumerable Queryable Encoding Regex Environment JsonSerializer JsonConvert JsonDocument Uri HttpUtility WebUtility Activator Array Enum Buffer BitConverter Debug Trace Thread Interlocked Results TypedResults StatusCodes Request Response HttpContext User Url ModelState Assembly Type Nullable Random Stream StringBuilder Marshal Lazy Tuple ValueTuple KeyValuePair List Dictionary HashSet Queue Stack ImmutableArray Ensure Assert ArgumentNullException ArgumentException ArgumentOutOfRangeException ObjectDisposedException InvalidOperationException Base64Url SHA256 SHA1 MD5 HMACSHA256 RandomNumberGenerator Aes RSA CultureInfo StringComparer Comparer EqualityComparer Expression Parallel Monitor Volatile GC Unsafe MemoryMarshal Span ReadOnlySpan Memory HttpClient Logger LoggerFactory Options Configuration Services Ok BadRequest NotFound Content Json View Redirect ILogger IConfiguration IOptions IOptionsSnapshot IOptionsMonitor IHttpClientFactory IMemoryCache IDistributedCache IHostEnvironment IWebHostEnvironment IServiceProvider IServiceScopeFactory IHttpContextAccessor IMediator IMapper DbContext DbSet UserManager SignInManager RoleManager CancellationToken IFormFile IFormCollection ClaimsPrincipal Exception IEnumerable IList ICollection IDictionary IReadOnlyList IQueryable IActionResult ActionResult".split(" "));
+  /** XW37C (review item 5): what is known about PHP namespaces, read once. `project`: namespaces the project declares
+   *  (its composer.json PSR-4 / PSR-0 keys and every `namespace X;` line of its own .php files, within the .php file cap
+   *  and the work budget). `lib`: positive evidence of library code (composer.lock package autoload keys, the vendors and
+   *  package names of composer.json require / require-dev). All lower-case (PHP names are case-insensitive), each
+   *  prefix ending in a backslash. */
+  let phpNsInfo: { project: string[]; lib: string[]; vendors: Set<string> } | null = null;
+  const pfx = (k: string) => { const t = k.replace(/^\\+/, "").toLowerCase(); return t && !t.endsWith("\\") ? `${t}\\` : t; };
+  const phpNs = () => {
+    if (phpNsInfo) return phpNsInfo;
+    const info = (phpNsInfo = { project: [] as string[], lib: [] as string[], vendors: new Set<string>() });
+    const keys = (sec: unknown, out: string[]) => { for (const kind of ["psr-4", "psr-0"]) { const o = (sec as Record<string, unknown> | null | undefined)?.[kind]; if (o && typeof o === "object") for (const k of Object.keys(o)) { const t = pfx(k); if (t) out.push(t); } } };
+    let n = 0;
+    for (const p of paths) {
+      if (/(^|\/)vendor\//.test(p)) continue;
+      if (p === "composer.json" || p.endsWith("/composer.json")) {
+        try {
+          const j = JSON.parse(textOf(p) ?? "");
+          keys(j?.autoload, info.project); keys(j?.["autoload-dev"], info.project);
+          for (const sec of [j?.require, j?.["require-dev"]]) for (const pkg of Object.keys(sec ?? {})) {
+            const [v, nm] = pkg.toLowerCase().split("/");
+            if (nm === undefined) continue; // php, ext-*
+            for (const w of [v, nm]) if (w) info.vendors.add(w.replace(/[-_.]/g, ""));
+          }
+        } catch { /* unparsable: no evidence */ }
+      } else if (p === "composer.lock" || p.endsWith("/composer.lock")) {
+        try {
+          const j = JSON.parse(textOf(p) ?? "");
+          for (const list of [j?.packages, j?.["packages-dev"]]) if (Array.isArray(list)) for (const pk of list) keys(pk?.autoload, info.lib);
+        } catch { /* unparsable: no evidence */ }
+      } else if (p.endsWith(".php") && ++n <= MAX_XFILES && work >= 0) {
+        const t = textOf(p);
+        if (t === undefined) continue;
+        work -= t.length;
+        for (const m of t.matchAll(/(?:^[ \t]*|[;{}][ \t\r\n]*)namespace[ \t]+\\?([A-Za-z_][\w\\]*)[ \t\r\n]*[;{]/gm)) info.project.push(pfx(m[1]));
+      }
+    }
+    return info;
+  };
+  /** known vendor namespaces (first segment, lower-case): positive evidence of library code with no composer files */
+  const PHP_VENDORS = new Set("illuminate symfony laravel doctrine guzzlehttp psr monolog carbon league composer phpunit mockery faker ramsey twig slim laminas zend cake yii livewire inertia spatie predis aws google stripe firebase nette pest sentry psy nunomaduro filament barryvdh intervention maatwebsite tymon lcobucci webmozart egulias brick nyholm".split(" "));
+  /** a `use`d class name is library code only on positive evidence; a namespace the project declares is project code */
+  const phpLib = (fq: string): boolean => {
+    const lower = fq.replace(/^\\+/, "").toLowerCase(), info = phpNs();
+    if (info.project.some((k) => lower.startsWith(k))) return false;
+    if (info.lib.some((k) => lower.startsWith(k))) return true;
+    const seg = lower.split("\\")[0];
+    return lower.includes("\\") && (PHP_VENDORS.has(seg) || info.vendors.has(seg.replace(/[-_.]/g, "")));
+  };
 
   function parse(hf: HelperFile, path: string, lang: SinkLang): Links {
-    const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set(), unresolvedStar: false };
+    const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set(), unresolvedStar: false, libNames: new Set() };
     const { code, masked } = hf;
     const addBare = (local: string, t: Target[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*$/.test(local)) { L.bare.set(local, t); L.nsNames.add(local); } };
     const addNs = (local: string, t: string[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(local)) { L.ns.set(local, t); L.nsNames.add(local); } };
@@ -299,9 +419,14 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           if (m) addBare(m[2] ?? m[1], file === "unresolved" ? file : [{ path: file, name: m[1] }]);
         }
       };
+      /** XW37B (review item 1): the names a library (dependency / Node built-in) import binds: a base class named by one
+       *  runs library code (`extends EventEmitter`), never listed */
+      const libClause = (clause: string) => {
+        for (const n of clause.replace(/\b(?:type|as)\b|[{}*,:]/g, " ").split(/\s+/)) if (/^[A-Za-z_$][\w$]*$/.test(n)) L.libNames.add(n);
+      };
       for (const m of jsImports(code, masked)) {
         const f = jsResolve(path, m.spec);
-        if (f === null) continue;
+        if (f === null) { libClause(m.clause); continue; }
         let clause = m.clause.trim();
         const br = /\{([^}]*)\}/.exec(clause);
         if (br) { names(br[1], f); clause = clause.replace(br[0], ""); }
@@ -322,7 +447,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       for (const m of code.matchAll(/\b(?:const|let|var)\s+(\{[^}]{0,2000}\}|[A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*(["'])([^"'\n]{1,500})\2\s*\)/g)) {
         if (!live(masked, m.index!)) continue;
         const f = jsResolve(path, m[3]);
-        if (f === null) continue;
+        if (f === null) { libClause(m[1]); continue; }
         if (m[1].startsWith("{")) reqNames(m[1].slice(1, -1), f);
         else { addNs(m[1], f === "unresolved" ? f : [f]); addBare(m[1], f === "unresolved" ? f : [{ path: f, name: "default" }]); }
       }
@@ -332,6 +457,8 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         let base: string | null = dirOf(path);
         for (let i = 1; i < dots && base !== null; i++) base = base === "" ? null : dirOf(base);
         const file = dots ? (base === null ? "unresolved" : mod ? (pyMod(base, mod) ?? "unresolved") : (pyMod(base, "__init__") ?? null)) : mod ? pyAbs(path, mod) : null;
+        // XW37C: `from flask.views import MethodView` (no project module): the names it binds are library code
+        if (file === null && !dots) { for (const part of m[3].replace(/[()]/g, "").split(",")) { const n = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part); if (n) L.libNames.add(n[2] ?? n[1]); } continue; }
         if (file === null && !(dots && !mod)) continue;
         const pkgDir = dots ? (base === null ? null : join(base, mod.split(".").join("/"))) : file && file !== "unresolved" && file.endsWith("/__init__.py") ? dirOf(file) : null;
         for (const part of m[3].replace(/[()]/g, "").split(",")) {
@@ -388,6 +515,83 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         // XW33 item 2: a project file that cannot be read (never Composer's vendor/ autoloader: a library)
         else if (!/(^|\/)vendor\/|autoload/.test(rel)) L.unresolvedStar = true;
       }
+      // XW37B (review item 1) + XW37C (item 5): `use Vendor\Pkg\Base;` names a library class only on positive evidence
+      // (phpLib): a base class imported so runs library code, never listed. Any other namespace (a project namespace, or
+      // one nothing shows to be a dependency) stays unknown: listed when it cannot be read
+      for (const m of masked.matchAll(/(?:^|[;{}])[ \t\r\n]*use[ \t]+\\?([A-Za-z_][\w\\]*)(?:[ \t]*\{([^}]{0,2000})\}|[ \t]+as[ \t]+([A-Za-z_]\w*))?[ \t]*;/g)) {
+        const one = (fq: string, alias?: string) => {
+          if (!phpLib(fq)) return; // XW37C (review item 5): positive evidence only
+          const local = alias ?? fq.split("\\").pop()!;
+          if (local) L.libNames.add(local);
+        };
+        if (m[2] !== undefined) for (const part of m[2].split(",")) { const g = /^\s*\\?([A-Za-z_][\w\\]*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part); if (g) one(m[1] + g[1], g[2]); }
+        else one(m[1], m[3]);
+      }
+    } else if (lang === "dotnet") {
+      // XW37 (item 27): `using static App.Net;` puts Net's members in scope like a wildcard; a project type named before
+      // a call (`Net.RunPing(h)`) is a namespace to its files. A type this file declares itself is left to the same-file
+      // reader (a partial class elsewhere is then not read: its calls stay with the same-file rules)
+      const own = new Set<string>();
+      for (const m of masked.matchAll(CS_TYPE)) own.add(m[1]);
+      for (const m of masked.matchAll(/\busing[ \t]+static[ \t]+(?:global::)?([A-Za-z_][\w.]*)[ \t]*;/g)) {
+        const t = m[1].split(".").pop()!;
+        const fs = own.has(t) ? undefined : csTypeFiles(t)?.filter((p) => p !== path);
+        if (fs?.length) L.star.push(...fs);
+        // XW37B (review item 3): a type the partial table does not hold may be a project type whose members are now in
+        // scope: a name found nowhere is listed (never a System / Microsoft type)
+        else if (!own.has(t) && !fs && csPartial && !/^(?:System|Microsoft)\./.test(m[1]) && !CS_FRAMEWORK.has(t)) L.unresolvedStar = true;
+      }
+      // XW37B (item 31): a partial class this file declares has its other parts in other files: their members are in scope
+      for (const m of masked.matchAll(/(?<![\w$.])partial[ \t]+(?:class|struct|record|interface)[ \t]+([A-Za-z_]\w*)/g)) {
+        for (const p of csTypeFiles(m[1]) ?? []) if (p !== path && !L.star.includes(p)) L.star.push(p);
+      }
+      // XW37B (item 31): a field, property, constructor or primary-constructor parameter typed by a project type
+      // (`private readonly Svc _svc;`, `public C(ISvc svc)`): calls on it (`_svc.RunPing(h)`) reach that type's files and,
+      // for an interface or base, the files of the classes deriving from it; a method found in none is listed
+      // XW37C (review items 4, 8, 9): every type a name is declared with (a set: `Other s` in one method, `Svc s` a field)
+      // is looked up in the project's type table FIRST (a project class named `Logger` / `Options` is project code; the
+      // framework list only keeps a type the table does not hold from being listed); the union of the project types'
+      // files is linked. A type the table does not hold while the table is partial (past the .cs cap, the work budget, an
+      // unreadable file) may be a project type: the name is "unresolved" (listed), unless a known framework type
+      csTypeFiles(""); // the table (and csPartial) is read before any decision below
+      const vars = new Map<string, Set<string>>();
+      for (const m of masked.matchAll(/(?<![\w$.])([A-Z]\w*)(?:[ \t]*<[^<>;{}()]{0,200}>)?\??[ \t]+(_?[A-Za-z_]\w*)[ \t]*(?=[;=,){])/g)) {
+        if (m[1] === m[2]) continue;
+        let s = vars.get(m[2]); if (!s) vars.set(m[2], (s = new Set())); s.add(m[1]);
+      }
+      for (const [v, ts] of vars) {
+        const all: string[] = [];
+        let unres = false;
+        for (const t of ts) {
+          if (own.has(t)) continue;
+          const fs = csTypeFiles(t);
+          if (fs) { for (const p of [...fs, ...(csImpl.get(t) ?? [])]) if (p !== path && !all.includes(p)) all.push(p); continue; }
+          if (CS_FRAMEWORK.has(t)) continue;
+          if (csPartial) unres = true;
+        }
+        if (unres) { if (!L.ns.has(v)) addNs(v, "unresolved"); continue; }
+        if (!all.length) continue;
+        if (!L.ns.has(v)) addNs(v, all);
+        for (const f of all) if (!L.star.includes(f)) L.star.push(f);
+      }
+      // a fully qualified (`App.Net.RunPing(h)`, `global::App.Net.RunPing(h)`) or generic (`Net.Run<string>(h)`) call
+      // is reached by its method name: the type's files join the wildcard pool (a same-named method elsewhere is
+      // followed too: fail closed, as for same-file C# names)
+      const pooled = new Set<string>();
+      for (const m of masked.matchAll(/(?<![\w$])([A-Za-z_]\w*)[ \t]*\.[ \t]*[A-Za-z_]\w*[ \t]*[(<]/g)) {
+        if (own.has(m[1])) continue;
+        const fs = csTypeFiles(m[1])?.filter((p) => p !== path);
+        if (!fs?.length) continue;
+        const pre = masked[m.index! - 1];
+        if (pre !== "." && pre !== ":" && pre !== ">" && !L.ns.has(m[1]) && masked[m.index! + m[0].length - 1] === "(") addNs(m[1], fs);
+        if (!pooled.has(m[1])) { pooled.add(m[1]); for (const f of fs) if (!L.star.includes(f)) L.star.push(f); }
+      }
+      // XW37B (review item 3): the type table is partial: a PascalCase qualifier `Type.Method(` that is not in it, not a
+      // type of this file, not a variable and not a framework type may be a project type the table missed: listed
+      if (csPartial) for (const m of masked.matchAll(/(?<![\w$.>:])([A-Z]\w*)[ \t]*\.[ \t]*[A-Za-z_]\w*[ \t]*\(/g)) {
+        if (own.has(m[1]) || vars.has(m[1]) || L.ns.has(m[1]) || CS_FRAMEWORK.has(m[1]) || csTypeFiles(m[1])) continue;
+        addNs(m[1], "unresolved");
+      }
     } else if (lang === "ruby") {
       for (const m of code.matchAll(/\brequire_relative[ \t(]*(["'])([^"'\n]{1,300})\1/g)) {
         if (!live(masked, m.index!)) continue;
@@ -438,13 +642,19 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   };
   return {
     attach(hf, path, lang) {
-      if (linked.has(hf) || !["js", "python", "go", "php", "ruby"].includes(lang)) return;
+      if (linked.has(hf) || !["js", "python", "go", "php", "ruby", "dotnet"].includes(lang)) return;
       linked.add(hf);
       let L: Links | null = null;
       const get = () => (L ??= parse(hf, path, lang));
       linksOf.set(hf, get);
       // nsNames is read before any link call: parse now (cheap, linear regexes over one file)
       hf.nsNames = get().nsNames;
+      // XW37B (review item 1): a base class known to be library code: a name a library import binds (with
+      // `extends ns.Base`, the namespace)
+      // XW37C (review items 6, 10): a built-in CLASS (never the function list, never a name suffix) or a verified library
+      // import; a project-declared class of any name is followed / listed
+      hf.libBase = (name: string, ns?: string) => ns !== undefined ? get().libNames.has(ns)
+        : isBuiltinClass(lang, name) || get().libNames.has(name);
       /** the files in `ps` that define `name`; "over_budget" / "unresolved" when one cannot be opened */
       const definers = (ps: string[], name: string): HelperFile[] | "over_budget" | "unresolved" => {
         const out: HelperFile[] = [];
@@ -486,7 +696,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
             return out.length ? out : "unresolved";
           }
           if (t === "unresolved") return t;
-          if (lang === "go") { const d = definers(t, name); return typeof d === "string" ? d : d.length ? d.map((file) => ({ file, name })) : "unresolved"; }
+          if (lang === "go" || lang === "dotnet") { const d = definers(t, name); return typeof d === "string" ? d : d.length ? d.map((file) => ({ file, name })) : "unresolved"; }
           const f = open(t[0], lang);
           return typeof f === "string" ? f : [{ file: f, name }];
         }

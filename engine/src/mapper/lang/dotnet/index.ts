@@ -689,7 +689,13 @@ export function mapDotnet(files: RepoFile[]): NetMapResult {
         if ((ch === "(" || ch === "[") && f.pair[k] > k) { k = f.pair[k] + 1; continue; }
         let headEnd = -1, end = -1;
         if (ch === "{" && f.pair[k] > k) { headEnd = k; end = f.pair[k] + 1; }
-        else if (ch === "=" && m[k + 1] === ">") { const s = statementEnd(f, k + 2); if (s < 0) break; headEnd = k; end = s + 1; }
+        else if (ch === "=" && m[k + 1] === ">") {
+          // 0.2.9 item 30 (XW37B): an expression body is read to its `;` however long (bounded by the class body: linear,
+          // `k` jumps past it); with no `;` before the class closes, the rest of the class is listed, never dropped
+          const s = statementEnd(f, k + 2, part.close - (k + 2));
+          if (s < 0) { cover(f.path, lineAt(f.src, k), "unparsed_export"); break; }
+          headEnd = k; end = s + 1;
+        }
         else if (ch === ";") { k++; start = k; continue; }
         if (headEnd < 0) { k++; continue; }
         const memberStart = start;
