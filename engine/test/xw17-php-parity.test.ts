@@ -154,6 +154,9 @@ test("fix 2: a single-line compound write longer than the 4000-char cap still ca
 test("fix 2b: a compound write nested in a multi-line callback on a compound right-hand side is still recorded", () => {
   const src = `function f(req){ let out = '';\n out += [1].map(function () {\n  let c = 'ping';\n  c += req.query.h;\n  require('child_process').exec(c);\n  return 1;\n }).join('');\n return out; }`;
   assert.equal(js(src).kinds.some((k) => k.includes("cmd")), true);
+  // 0.2.9 item 4 (XW36): the bare `exec(c)` above is a hit through the argv `touched` path even when the nested write
+  // is not recorded; a template sink is reached only through the recorded write (silent before the resume fix)
+  assert.deepEqual(js(src.replace("exec(c)", "exec(`${c}`)")).kinds, ["cmd_injection"]);
 });
 
 test("fix 2c: floods of compound writes stay linear (one long line of writes; open brackets on every line)", () => {

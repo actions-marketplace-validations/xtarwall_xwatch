@@ -1,7 +1,144 @@
 # Changelog
 
-## Unreleased
+## 0.2.9 (25 December 2026)
 
+- C# mapper (XW35): `@"""…"` and `$@"""…"` are verbatim strings, never raw (C# has no verbatim raw string): before,
+  the lexer looked for a closing run of three or more quotes, missed the real end and silently swallowed the code
+  after it (a sink, a route). Many unsure interpolated literals on one line (`$"{:"` repeated) now share one scan to
+  the line's end (was quadratic). Generic calls after `this.` (`this.Gen<string>(h)`), `this.` calls with white space
+  or a line break before `(` or around the `.`, and tuple type arguments (`Gen<(string, int)>(h)`) are followed. A
+  generic method with a generic return type (`Task<string> RunAsync<T>(`) is indexed (before, `Task` was taken for
+  the method and `RunAsync` hidden). A same-file helper name followed by `(` or `<` that no call pattern lines up
+  (white space, line breaks or generic arguments past the patterns' bounds, `RunPing⏎(h)`) lists the route when its
+  statement carries input, never silent. Final review round (XW35B): generic arguments are lined up by a bounded,
+  balanced scan (parentheses only as tuple types) and the call's `(` must follow the first balanced `>`, so
+  `Foo(Gen<string>(h), Gen<int>(3))`, `Svc.Gen<string>(h).Cast<int>()` and `n < Gen<string>(h)` follow the tainted
+  call (before, a greedy match read `(3)` or `()` as the call and hid it); nested calls after an unknown generic name
+  are still visited. The listing fallback reads the statement across balanced `(…)`, `[…]`, `{…}` (a lambda body no
+  longer cuts it short) and lists a statement longer than its cap. Methods whose return type ends in `?` or `[]`
+  (`List<string>? Find<T>(`, `Task<string>[] Run<T>(`) or sits on its own line are indexed. A call after a query
+  keyword (`select RunPing(h)`, `where`, `orderby`, `by`, `on`, `equals`, `group`) is followed, and a call misread as a
+  declaration (`ok? RunPing(h) : ""`, no body after it) is listed instead of counted as handled. A method definition
+  with any blank run, a comment or a line break between its name and `(` / `<`, or between its `>` and `(`, is indexed
+  and followed (XW35C: the 16-blank cap of the previous round left calls to it silent); a definition whose type
+  parameters cannot be lined up is indexed without a parameter list, so a tainted call to it is listed.
+- Mapper (one statement walker, 0.2.9 list items 1-8): the compound-write reader, the multi-statement SQL walk and the
+  check on each use of an argv variable now share one statement walker and one line-continuation rule (each keeps its
+  own bounds). A use of an argv variable is read to the end of its statement across continued lines
+  (`args[1] = "ping " +⏎ h` with `execFile("sh", args)` was silent), and a use read only in part (past the 30-line /
+  4,000-character cap) is listed, never passed as clean; it ends at the line break after a block's `}` (PHP too), and
+  a long block body after the use is not a cut. A chained compound write (`$a .= $b .= $h;`, `a += b += h`)
+  writes every target (only the first was tainted); the write reader walks a chain once whatever its length (the SQL
+  walk still lists a chain of hundreds of links as not fully read, as before). A compound write nested
+  in another one's right-hand side (a multi-line callback: `out += xs.map(function () { c += h; .. })`) is recorded
+  (before, only a bare `exec(c)` was caught there, through another path; a template or helper sink was silent); the
+  overlapping reads share a work budget, and past it later writes are listed, never skipped. Ruby: a `=>` that belongs
+  to `case .. in X => y` or `rescue => e` inside a call argument no longer makes the argument a keyword-hash pair (it
+  was routed to the wrong parameter and missed). New tests: a PHP statement cut in the SQL walk, and the bare-call
+  chain walk's over-budget branch.
+  Final round (review of the walker): a chain is walked from its last link, so a chain longer than the line or
+  character cap, more than 4,000 blanks before its final operand, or the shared budget running out inside it still
+  records every target (before, the links past the cut were skipped and a template sink on the last target was
+  silent). Per-use statements tell a control-structure body (`if (..) {`, `for (..) {`, `else {`, Go `if x {`) from an
+  object / hash / initializer literal, closure, `match` or PHP `->{..}`: only a control body's `}` ends the statement
+  (`fill({ list: args }, req.query.h)` reads to the end of the call again, as on main), a write of a literal followed by
+  a continued line (`args[1] = { .. }⏎ + h`, `match (..) { .. }⏎ . $h`) reads that line, a literal running past the
+  window is a cut (listed), and a `}` whose `{` cannot be told reads on and lists the route if nothing is found.
+- Infrastructure (final fix round on the Pulumi YAML and IAM reading, fail closed): an invoker role
+  (`roles/run.invoker`, `roles/cloudfunctions.invoker`) granted to `allUsers` / `allAuthenticatedUsers` on a whole
+  project, folder or organization is a public-IAM finding again (it opens every service there); on one service or
+  function, or in a policy document, it stays quiet. A `${name}` literal is bounded: a literal longer than 4,096
+  characters is never put in, and a value that would grow past 256 KiB is listed instead of built. A `Main.yaml` that
+  several Pulumi projects name (`main: ../shared`) is read once and its findings are reported once, even when the first
+  project naming it cannot be read; past 8 projects the rest list it (`pulumi_main_shared_cap`). Config defaults with a `stackConfigDir:` resolve only when a stack file there
+  was read, and never when that folder is skipped (`build/`, `.github/`, a fixture folder, a folded skipped-folder
+  entry) or is a link. A stack file whose keys cannot all be known (the root is not a map, `config:` is an alias or a
+  list, a merge key `<<` or a complex key, more than one document) stops every default from resolving.
+- Infrastructure (follow-ups): Google Cloud IAM grants are read on every `google_*_iam_member` / `_iam_binding` type
+  (Artifact Registry, Cloud Run v2, Compute and the rest; bucket grants keep the public-storage finding), and an invoker
+  role granted to everyone (`roles/run.invoker`, `roles/cloudfunctions.invoker`) on one service or function, or in a
+  policy document, is not a finding on its own (on a whole project, folder or organization it is: see the final round). A Terraform module followed by many callers is summarised once instead of copied into each (1,998 callers of a
+  20,000-resource module: about 0.9 s and 430 MB down to about 45 ms and 50 MB). Pulumi YAML: the program in
+  `Main.yaml` / `Main.json` (beside `Pulumi.yaml` or in its `main:` folder) is read with it as one program, and
+  `${name}` naming a literal `config:` default or `variables:` entry is checked with that value (a default that a
+  `Pulumi.<stack>.yaml` sets stays listed). Newly read Pulumi types: S3 account public access block, Cloud Run v1,
+  Cloud Functions v2, Azure Application Gateway, Container Apps, Front Door profile with its security policy, and every
+  Google Cloud `*IamMember` / `*IamBinding`. The README no longer says `test/` folders are skipped (they are read).
+- Mapper (XW33 last review round): the JS definition patterns no longer have two blank runs side by side (`function`
+  or `const f = function` followed by a long run of blanks took over 10 s; now linear), and `function *gen(` is
+  indexed. A class with no constructor of its own that `extends` another (or a Python class with a base other than
+  `object`) runs the base's constructor: followed when the base is a class of the same file, else listed (before:
+  taken as inert); the class body brace is found after generics and heritage (`class Box<T extends { id: string }>`).
+  Arrow expression bodies read past blank runs of any length (no 200-character window), linearly. The cross-file
+  linker builds one declared-name set per file in a single pass and charges its lookups to a work budget (over_budget
+  once spent). PHP built-ins are the exact names of PHP 8.x's `get_defined_functions()` (a generated data file,
+  `scripts/gen-php-builtins.mjs`), plus PHP-owned extension prefixes (`mb_`, `preg_`, `curl_`, ...): a project's
+  `get_user()` behind a missing require is now listed, not taken for a built-in.
+- Mapper (XW33 review round): tsconfig / jsconfig are now read by the real repo scan (before, only tests saw them, so
+  `paths` aliases never resolved in production), as JSONC (string-aware comment and trailing-comma removal) with a
+  relative `extends` followed; a config that cannot be read lists a non-dependency, non-built-in specifier. A wildcard
+  import / re-export, Go dot import, or PHP / Ruby required file that is missing now lists a call it may define
+  (built-ins and the Composer autoloader excepted), and wildcards of wildcards are followed. Python `import a.b` called
+  as `a.b.f(x)` is followed. Go imports are named by the target's `package` clause; dot imports work like wildcards.
+  The JS import reader is a bounded scanner (the old regex took over 20 s on an `import` followed by 200 KB of blanks).
+  Ruby calls without brackets (`run_ping h`) and ambiguous ones (`run_ping -h`) reach methods in `require_relative`
+  files. A type of the same name no longer hides a value; a class whose constructor makes calls is followed (one that
+  only stores values stays inert). JS / TS helpers written as `const f = (x) => ..`, `const f = function (x) {..}` or
+  `exports.f = ..` are followed in the same file and across files.
+- Mapper (XW33): request input handed to a helper in **another file of the same project** is now followed, up to 2
+  file hops from the handler and within the existing helper budget (8 bodies, 3 deep per handler) plus a per-scan
+  cross-file budget (256 files, 16 MB). Resolved: JS / TS imports, `require`, barrel re-exports and tsconfig `paths`
+  aliases; Python relative and package-local imports; Go same-package files and same-module packages; PHP `require` /
+  `include` of a literal path; Ruby `require_relative`. Before, such a call was silently not read. A project import
+  that cannot be read (missing file, a value or lambda export, unresolved alias) lists the route as
+  calls_unread when the call carries input; past the hop limit or the scan budget it is over_budget. Library imports
+  are unchanged. A method on an imported project object or class (`userRepo.findById(id)`, `UserRepo.find(uid)`) is
+  followed when that file defines it, else listed. Not yet: Java / Kotlin, C#, PHP PSR-4 classes, Rust modules.
+- Infrastructure (last fix round, fail closed): a Pulumi password URL with an interpolated user and a literal password
+  (`${user}:literalpw@host`) is a plain secret, while one whose password is only an interpolation stays quiet. The
+  strings inside a parsed policy or container-definitions JSON get the same mixed-value secret check (a password URL
+  around a resolved host in an ECS environment is found; a part-literal value under a secret name is listed). No-WAF and
+  NetworkPolicy not-concluded entries each have their own share, so unread types never push them out. ARM and Bicep
+  checks treat an explicit `null` as unset: `firewallPolicy`, `webApplicationFirewallConfiguration` or
+  `webApplicationFirewallPolicyLink: null` is no WAF, and `publicIPAddress: null` is not a public front end.
+- Infrastructure (second fix round, fail closed): a Pulumi `get:` counts as a lookup only when it holds a non-empty
+  `id`; any other `get:` is checked as declared and listed. `fn::secret` around a policy or container-definitions JSON
+  string with `${...}` is unwrapped and parsed (a public policy or a literal key inside is found), and a string mixing
+  literal text with `${...}` is checked for a secret shape (a password URL around a resolved `${db.endpoint}` is a plain
+  secret; a part-literal value under a secret name is listed). Not-understood entries past the per-file cap are counted
+  in one `coverage_cap` entry, and unevaluated Pulumi values have their own share so they never push out a no-WAF or
+  unread-type entry. A Bicep `existing = if (...) { ... }` body is read like any resource; an `existing` loop is listed
+  and stops Front Door no-WAF. An explicit `null` (Terraform `= null`, CloudFormation `null`) counts as unset in every
+  check: `origin_access_control_id = null`, `kms_key_id = null`, `storage_encrypted = null`, `security_policy = null`
+  and a policy `Condition: null` no longer hide a finding.
+- Infrastructure (fix round on the Pulumi YAML and module reading, fail closed): a Pulumi policy written as a JSON
+  string with `${...}` is parsed with a placeholder for each interpolation, so a public bucket policy or a wildcard IAM
+  policy is found; `fn::secret` around a literal is unwrapped and checked (a literal key is plain text in the repo);
+  every other `fn::` call, a YAML alias and a `${...}` naming config, a variable or anything not in the file is listed
+  at its line instead of being dropped silently. A Pulumi YAML project with `resources: {}`, a `main:` folder or a
+  `Main.yaml` beside it is listed and never concluded no-WAF. A Pulumi resource with `get:` is a lookup (not checked).
+  Bicep child resources nested in an `existing` resource's body are read (a Front Door security policy there stops the
+  caller's no-WAF; a public blob container there is found). A folder with a `.tf.json` file (now listed by the real
+  scan, not dropped at the content sniff) counts as partial: no no-WAF conclusion there, and a module call into it is not
+  followed. A WAF association on `data.aws_lb...` (or fed from an input, local or module output) leaves no-WAF
+  unconcluded. CloudFront `web_acl_id = null` / `WebACLId: null` is reported as no WAF.
+- Infrastructure: Pulumi YAML is read. The `resources:` of a `Pulumi.yaml` whose runtime is `yaml` go through an
+  explicit type table (short `aws:s3:Bucket` and long `aws:s3/bucket:Bucket` forms) to the same checks as Terraform, for
+  AWS, Google Cloud and the classic Azure provider; findings keep Pulumi's type in their label. `${name.attr}` naming a
+  resource of the same file is matched like a Terraform reference (WAF associations, public access blocks, CloudFront
+  S3 origins); any other `${...}` and `fn::` call except `fn::toJSON` is never evaluated. A type with no mapping
+  (`azure-native` included) is listed at its line and stops the file's no-WAF conclusions; programs in other runtimes,
+  stack settings files and a project with no `resources:` map are listed, never read as clean.
+- Infrastructure: Google Cloud IAM is read (new finding `XW-IAC-PUBLIC-IAM`): any role granted to `allUsers` /
+  `allAuthenticatedUsers` on a project, folder, organization, secret, dataset, topic, key or service account, and
+  `roles/owner` / `roles/editor` granted to a whole domain; a public Cloud Run / Cloud Functions invoker stays quiet.
+- Infrastructure: CloudFront is read in Terraform and CloudFormation: plain HTTP allowed or a TLS minimum older than 1.2
+  (new finding `XW-IAC-PLAIN-TRANSPORT`), no WAF (`web_acl_id` / `WebACLId`), and an S3 origin with no origin access
+  control or identity, or an S3 website endpoint (public storage).
+- Infrastructure: local Terraform module folders and local Bicep module files are followed one level (in memory, no new
+  file reads): they count for cross-file conclusions such as no-WAF. Remote modules (registry, git, URL, Bicep `br:` /
+  `ts:`), missing or unread local ones, expression sources, nested modules and the follow cap are each listed with their
+  own reason, never silent. Before, every module call stopped the no-WAF conclusion with one generic line.
 - Mapper: compound writes and the multi-statement SQL reading now share one rule for when a statement goes on past a
   line break. A ternary split over lines (`x ?\n a :\n b`, `x\n ? a\n : b`), `??`, and more trailing operators
   (`-`, `*`, `%`, `^`, `=`, `<`, `=>`) or a leading `&&` / `->` now keep reading; before, input on a later line was
@@ -18,7 +155,37 @@
   next free positional slot (`run_ping(host: h)` to `def run_ping(host, opts = {})` fills `host` and is read, where it
   was only listed); a layout where Ruby fills slots out of order (a required parameter after an optional one or a
   splat), a splat at the call, or more arguments than slots still lists the route.
-- Mapper (C#): multi-dollar raw strings (`$$"""..{{RunPing(h)}}.."""`) stay listed (reading them moves to 0.2.9).
+- Mapper (C#): interpolation holes now come from the C# lexer instead of a character walk. Regular `$""`, verbatim
+  `$@""`, raw `$""".."""` and multi-dollar raw `$$"""..{{RunPing(h)}}.."""` strings are read (CRLF too); comments inside a
+  hole are blanked before it is read, so `{ /* }} */ RunPing(h) }` and `{RunPing /* c */ (h)}` are hits; a format clause
+  (`{d:yyyy//MM}`) is text, never a comment, and its escapes are read as C# reads them: `\"` in a regular `$"…"` and
+  `""` in a verbatim `$@"…"` are escaped quotes, so `$"{d:a\"b}"; Process.Start(cmd, h);` is a hit. A literal the lexer
+  cannot line up (a hole that never closes, a brace run C# rejects, a string ending at a line break, an unescaped quote
+  in a format clause) is listed when it carries input or names a same-file helper; a quote that ends a string inside a
+  format clause lists the rest of its line too.
+- Mapper (C#): a call qualified by a type or receiver (`Svc.Ping()`, `_svc?.RunPing(h)`, `_svc!.RunPing(h)`,
+  `global::Svc.RunPing(h)`) to a helper defined in the same file is now followed like a bare call, in templates and in
+  plain code, also with white space or a line break around the `.` (up to 64 characters, and up to 16 before `(` / `<`;
+  fluent `Svc⏎    .RunPing(h)`) and with explicit generic arguments (`Svc.RunPing<string>(h)`, `Svc.Ping<int>()`, a
+  bare `RunPing<string>(h)`). Generic helper definitions (`string Gen<T>(T host)`) are found too, except one with a
+  generic return type. Before, such calls were never followed, so an argument-less helper that reads the request
+  itself, or a tainted argument to one, was silent.
+- Mapper (C#): a `//` comment and a preprocessor line (`#region`, `#pragma`, …) end at every C# line terminator (a bare
+  CR, U+0085, U+2028, U+2029 as well as LF), and so does a regular string. Before, code after a bare CR or U+2028 was
+  read as comment or directive text and never checked.
+- Mapper (C#): two kinds of invalid C# that hid text with no listing are now listed when they carry input: a
+  multi-dollar literal without raw quotes (`$$"{{RunPing(h)}}"`) and a line break inside a regular string's format
+  clause. A line break inside a verbatim or raw format clause is valid C# and is read as text; a raw
+  format clause that runs into its string's closing quotes ends the string there and is listed to the end of the file,
+  so code after it is never silent.
+- Mapper (C#): invalid format clauses are listed to the end of the file (a quote run that ends a raw string inside its
+  clause), or as the whole literal (any quote in a raw clause, a `{` in any clause, white space before its closing brace).
+  A quote run that ends a raw string inside its clause also lists the file under "Not assessed" (its routes after that
+  literal are not passed on this reading alone). Overlapping listed ranges are read once, and listed text is charged to
+  a fixed reading budget, so many such literals in one file stay linear.
+- Mapper (C#): lexed C# bodies are reused between reads of the same helper or hole (work budgets unchanged).
+- Mapper: after an interpolation that cannot be read, reading never skips text that was not listed (a second long
+  interpolation in a CRLF Kotlin raw string is listed, not silent).
 - Mapper (Ruby): a call without brackets after another word is now read (`if run_ping h`, `unless run_ping h`,
   `puts run_ping h`, `x = 1 if run_ping h`); it was silent.
 - Mapper (Ruby): a bracket-less call's arguments that end a line in `/` or `?` are told apart by the literal, not the

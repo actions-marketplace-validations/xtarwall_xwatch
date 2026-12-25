@@ -1,7 +1,16 @@
 /** Per-file check context, and the checks shared by several formats (IAM policy documents, environment maps). */
-import { Budget, get, getCI, items, str, strs, secretShaped, type IacCoverage, type IacFinding, type IacFormat, type RuleId, type Value } from "./model.ts";
+import { Budget, fieldCI, get, items, str, strs, secretShaped, type IacCoverage, type IacFinding, type IacFormat, type RuleId, type Value } from "./model.ts";
 
 export const MAX_FINDINGS_PER_FILE = 200;
+export const MAX_NOTES_PER_FILE = 50;
+export const MAX_BULK_NOTES = 20;
+const BULK_NOTES = new Set(["pulumi_properties_unresolved"]);
+/** each has a share of its own: the no-WAF / NetworkPolicy conclusion is never withheld silently. */
+const RESERVED_NOTES = new Set(["waf_not_concluded", "networkpolicy_not_concluded"]);
+const CONCLUSION_NOTES = new Set([
+  "pulumi_type_not_read", "pulumi_azure_native_not_read",
+  "pulumi_yaml_no_resources", "pulumi_main_shared_cap", "pulumi_get_not_lookup", "bicep_existing_not_read", "tf_dir_partial", "dynamic_block_not_read",
+]);
 
 export class Ctx {
   findings: IacFinding[] = [];
@@ -20,16 +29,27 @@ export class Ctx {
     if (this.findings.some((f) => `${f.rule}\0${f.line}\0${f.resource}\0${f.detail ?? ""}` === key)) return;
     this.findings.push({ rule, file: this.file, line: line > 0 ? line : 1, resource: resourceShort, ...(detail ? { detail: detail.slice(0, 160) } : {}), format: this.format });
   }
+  /** notes past their share (listed as one `coverage_cap` entry with the count, never silently lost). */
+  notesDropped = 0;
+  private shares = new Map<string, number>();
+  /** Separate shares, so one kind can never crowd out another: high-volume value notes (one per unevaluated Pulumi
+   *  value) get MAX_BULK_NOTES; waf_not_concluded and networkpolicy_not_concluded each get a reserved share of their own
+   *  (MAX_NOTES_PER_FILE), so unread types or modules can never push them out; the other notes that change a conclusion
+   *  (unread types and modules) share MAX_NOTES_PER_FILE; everything else gets MAX_NOTES_PER_FILE. */
   note(line: number, reason: string): void {
-    if (this.coverage.length < 50) this.coverage.push({ file: this.file, line, reason });
+    const share = BULK_NOTES.has(reason) ? "bulk" : RESERVED_NOTES.has(reason) ? reason : CONCLUSION_NOTES.has(reason) || reason.startsWith("module_") ? "conclusion" : "other";
+    const n = this.shares.get(share) ?? 0;
+    if (n >= (share === "bulk" ? MAX_BULK_NOTES : MAX_NOTES_PER_FILE)) { this.notesDropped++; return; }
+    this.shares.set(share, n + 1);
+    this.coverage.push({ file: this.file, line, reason });
   }
 }
 
 /** case-insensitive field of a policy statement ("Effect" / "effect"). */
-const f = (s: Value, k: string) => getCI(s, k);
+const f = (s: Value, k: string) => fieldCI(s, k); // null-aware: `Condition: null` is no condition
 
 function statements(doc: Value | undefined): Value[] {
-  const st = getCI(doc, "Statement");
+  const st = fieldCI(doc, "Statement");
   return items(st).filter((s) => s.k === "obj");
 }
 
@@ -50,7 +70,7 @@ export function publicPrincipalLine(doc: Value | undefined): number {
     if (!allow(s) || f(s, "Condition")) continue;
     const p = f(s, "Principal");
     if (!p) continue;
-    if (str(p) === "*" || strs(getCI(p, "AWS")).includes("*")) return s.line;
+    if (str(p) === "*" || strs(fieldCI(p, "AWS")).includes("*")) return s.line;
   }
   return 0;
 }
@@ -66,8 +86,8 @@ export function secretInMap(m: Value | undefined): number {
 export function secretInPairs(list: Value | undefined): number {
   for (const e of items(list)) {
     if (e.k !== "obj") continue;
-    const name = str(getCI(e, "name"));
-    const v = getCI(e, "value");
+    const name = str(fieldCI(e, "name"));
+    const v = fieldCI(e, "value");
     if (name !== undefined && v && v.k === "str" && secretShaped(name, v.v)) return v.line;
   }
   return 0;

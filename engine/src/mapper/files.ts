@@ -37,7 +37,8 @@ export const MAX_FILE_BYTES = 512 * 1024;
  *  (engine/src/mapper/lang/jvm), Go (engine/src/mapper/lang/go), PHP (engine/src/mapper/lang/php), Rust (engine/src/mapper/lang/rust)
  *  C# (engine/src/mapper/lang/dotnet) and Ruby (engine/src/mapper/lang/ruby). */
 export const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|py|java|kt|kts|go|php|rs|cs|rb)$/;
-const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?|go\.mod|Cargo\.toml|[^/]+\.csproj|Gemfile(\.lock)?|config\.ru)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$|(^|\/)composer\.json$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
+/** XW33 item 1: tsconfig / jsconfig (and the `tsconfig.base.json` they extend) are read so `paths` aliases resolve. */
+const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?|go\.mod|Cargo\.toml|[^/]+\.csproj|Gemfile(\.lock)?|config\.ru|[tj]sconfig[^/]*\.json)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$|(^|\/)composer\.json$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
 /** denied at any depth: dependencies, virtual environments, tool caches and database migrations. */
 const DENY_ANY = /(^|\/)(node_modules|\.next|\.git|\.turbo|\.output|\.wrangler|\.vercel|\.venv|venv|__pycache__|site-packages|\.tox|\.nox|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.eggs|[^/]+\.egg-info)(\/|$)|(^|\/)migrations\/[^/]+\.py$/;
 /** .NET build output and generated code: denied at any depth, for .NET files only (a JS `bin/cli.js` is still read). */

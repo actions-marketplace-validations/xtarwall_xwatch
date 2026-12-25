@@ -87,7 +87,10 @@ class Parser {
   i = 0;
   out: ArmResource[] = [];
   modules = 0;
+  moduleCalls: BicepModuleCall[] = [];
   strays = 0;
+  /** lines of `existing` resources whose body was not read (a `[for ...]` loop or another form). */
+  existingUnread: number[] = [];
   readonly toks: Tok[];
   readonly src: string;
   readonly budget: Budget;
@@ -110,7 +113,12 @@ class Parser {
       const t = this.peek();
       if (!t) break;
       if (t.t === "id" && t.v === "resource" && this.peek(1)?.t === "id" && this.peek(2)?.t === "str") { this.resource("", 0); continue; }
-      if (t.t === "id" && t.v === "module") this.modules++;
+      if (t.t === "id" && t.v === "module") {
+        this.modules++;
+        // `module sym 'path' = ...`: a literal path is kept (followed one level by the caller); a template is not
+        const pt = this.peek(1)?.t === "id" ? this.peek(2) : undefined;
+        if (this.moduleCalls.length < 256) this.moduleCalls.push({ path: pt && pt.t === "str" ? pt.v : null, line: t.line });
+      }
       const at = this.i;
       this.skipStatement();
       if (this.i === at) { this.next(); this.strays++; } // a stray close bracket: step over it, counted (always move on)
@@ -130,7 +138,21 @@ class Parser {
     const typeTok = this.next()!;
     const rawType = typeTok.v.split("@")[0]!;
     const type = parentType && !rawType.includes(".") ? `${parentType}/${rawType}` : rawType;
-    if (this.peek()?.t === "id" && this.peek()!.v === "existing") { this.skipStatement(); return; } // a reference to something declared elsewhere
+    if (this.peek()?.t === "id" && this.peek()!.v === "existing") {
+      // a reference to something declared elsewhere: never checked itself, but the child resources declared in its body
+      // (a Front Door security policy, a blob container) are ours, so the body is walked for them (REVIEW-XW-PR34 3)
+      // `existing = if (cond) { ... }` is walked like the normal path; a `[for ...]` loop or any other form is not read,
+      // so its line is returned for a coverage note (its children may hold a security policy)
+      this.next();
+      if (this.isP(this.peek(), "=")) {
+        this.next();
+        if (this.peek()?.t === "id" && this.peek()!.v === "if") { this.next(); if (this.isP(this.peek(), "(")) this.balanced(); }
+        if (this.isP(this.peek(), "{")) { this.object(1, type); this.skipStatement(); return; }
+      }
+      if (this.existingUnread.length < 256) this.existingUnread.push(kw.line);
+      this.skipStatement();
+      return;
+    }
     if (!this.isP(this.peek(), "=")) { this.skipStatement(); return; }
     this.next();
     if (this.peek()?.t === "id" && this.peek()!.v === "if") { this.next(); if (this.isP(this.peek(), "(")) this.balanced(); }
@@ -228,9 +250,12 @@ class Parser {
   }
 }
 
-export function parseBicep(src: string, budget: Budget): { resources: ArmResource[]; modules: number; strays: number } {
+/** a `module` statement: its literal path ('./x.bicep', 'br:...', 'ts:...'), or null for an interpolated one. */
+export interface BicepModuleCall { path: string | null; line: number }
+
+export function parseBicep(src: string, budget: Budget): { resources: ArmResource[]; modules: number; moduleCalls: BicepModuleCall[]; strays: number; existingUnread: number[] } {
   if (bracketDepthOver(src, MAX_DEPTH * 4)) throw new DepthExceeded("depth"); // cheap, before any recursion (L1)
   const p = new Parser(tokenize(src, budget), src, budget);
   p.file();
-  return { resources: p.out, modules: p.modules, strays: p.strays };
+  return { resources: p.out, modules: p.modules, moduleCalls: p.moduleCalls, strays: p.strays, existingUnread: p.existingUnread };
 }

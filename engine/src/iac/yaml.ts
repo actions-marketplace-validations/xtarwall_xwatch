@@ -103,6 +103,10 @@ function lineAt(node: unknown, lc: YamlLib.LineCounter): number {
   return r ? lc.linePos(r[0]).line : 0;
 }
 
+/** maps that had a key dropped while reading (a merge key `<<` or a complex key): a reader that must know every key (a
+ *  Pulumi stack settings file, XW34B) checks this and fails closed. A WeakSet, so the Value shape is unchanged. */
+export const SKIPPED_KEYS = new WeakSet<Value>();
+
 function toValue(node: unknown, lc: YamlLib.LineCounter, budget: Budget, depth: number): Value {
   const { isMap, isSeq, isScalar, isAlias, isPair } = lib!;
   budget.spend();
@@ -129,13 +133,16 @@ function toValue(node: unknown, lc: YamlLib.LineCounter, budget: Budget, depth: 
   if (isSeq(node)) return { k: "list", items: node.items.map((i) => toValue(i, lc, budget, depth + 1)), line };
   if (isMap(node)) {
     const m = new Map<string, Value>();
+    let skipped = false;
     for (const p of node.items) {
-      if (!isPair(p)) continue;
+      if (!isPair(p)) { skipped = true; continue; }
       const key = isScalar(p.key) ? String(p.key.value ?? "") : null;
-      if (key === null || key === "<<") continue; // complex keys and merge keys are not understood
+      if (key === null || key === "<<") { skipped = true; continue; } // complex keys and merge keys are not understood
       m.set(key, toValue(p.value, lc, budget, depth + 1));
     }
-    return { k: "obj", entries: m, line };
+    const out: Value = { k: "obj", entries: m, line };
+    if (skipped) SKIPPED_KEYS.add(out);
+    return out;
   }
   return { k: "unknown", ref: "", line };
 }

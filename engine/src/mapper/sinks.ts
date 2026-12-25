@@ -259,22 +259,49 @@ function carries(code: string, masked: string, taint: ReadonlySet<string>, R: Ru
 /** 0.2.8 item 15: a line break may follow the operator (`$c .=\n $h`), and the right-hand side is read to the end of
  *  its statement (stmtEnd), continued lines included (`$c .= 'x' .\n $h`). */
 const COMPOUND = /(?<![\w$.])(\$?[A-Za-z_]\w*)[ \t]*(?:\.|\+|\?\?|\|\||&&|\||&|\^)=(?![=>])\s*/g;
+/** the same write, only where a chain link stands (`$a .= $b .= $h`: `$b .=` right after `$a .=`). */
+const COMPOUND_LINK = new RegExp(COMPOUND.source, "y");
 /** 0.2.9 item 2: `cut` = the right-hand side was read only in part (the line / char cap), so the name it writes is unsure. */
 type Write = { lhs: string; code: string; masked: string; cut: boolean };
+/** 0.2.9 item 3: a chain (`$a .= $b .= $h;`, `a += b += h`) writes every target in it: each link's right-hand side runs
+ *  from its own operator: the last link's to the one statement end (walked once for the whole chain), an earlier
+ *  link's to the next link's right-hand side (it takes the next target's new value), so a chain of any length is linear.
+ *  0.2.9 item 4: the next write is looked for from the start of the last right-hand side, not after it, so a write
+ *  nested in it (a multi-line callback: `out += xs.map(function () { c += h; .. })`) is recorded too. Overlapping walks
+ *  share one work budget (4 characters per character of text, plus 100,000): past it every later write is recorded as
+ *  cut (its name unsure: listed when it reaches a sink), never skipped, so floods stay linear. */
 function compoundWrites(code: string, masked: string, lang?: SinkLang): Write[] {
   const out: Write[] = [];
+  const work = { budget: 4 * masked.length + 100_000 };
   COMPOUND.lastIndex = 0;
   for (let m: RegExpExecArray | null; (m = COMPOUND.exec(masked)); ) {
-    const at = m.index + m[0].length, { end, cut } = stmtEnd(masked, at, lang);
-    if (end > at) out.push({ lhs: m[1], code: code.slice(at, end), masked: masked.slice(at, end), cut });
-    // the next write is looked for after this right-hand side, so each character is read once (linear)
-    COMPOUND.lastIndex = Math.max(end, at);
+    const lhs = [m[1]], starts = [m.index + m[0].length];
+    for (let n: RegExpExecArray | null; (COMPOUND_LINK.lastIndex = starts[starts.length - 1], n = COMPOUND_LINK.exec(masked)); ) {
+      lhs.push(n[1]); starts.push(n.index + n[0].length);
+    }
+    const last = starts[starts.length - 1];
+    // XW36B (REVIEW-AUTO-XW36 item 1): the walk starts at the LAST link's right-hand side (only `name op=` and blanks
+    // stand between links, found by the sticky COMPOUND_LINK), so neither the line / char cap nor the budget can stop it
+    // before a link; the chain's own length is charged to the budget first. Every link is recorded, cut or not.
+    work.budget -= last - starts[0];
+    if (work.budget < 0) for (const l of lhs) out.push({ lhs: l, code: "", masked: "", cut: true });
+    else {
+      const { end, cut } = stmtEnd(masked, last, lang, work);
+      // the last link first: its right-hand side runs to the statement end; every earlier link's is only the text up
+      // to the next link's own right-hand side (the next target's name: it takes that target's new value), so a chain
+      // costs its length once and one taint pass carries input from the last link to the first
+      for (let k = lhs.length - 1; k >= 0; k--) {
+        const e = k === lhs.length - 1 ? end : starts[k + 1];
+        if (e > starts[k] || cut) out.push({ lhs: lhs[k], code: code.slice(starts[k], e), masked: masked.slice(starts[k], e), cut });
+      }
+    }
+    COMPOUND.lastIndex = last;
   }
   return out;
 }
 
-/** 0.2.9 item 1: the ONE continuation test of both statement walkers (stmtEnd for compound writes, span for the SQL
- *  walk): does the line break between the last non-blank character before it (at `b`, none when b < from) and the
+/** 0.2.9 item 1: the ONE continuation test of the statement walker (walkStmt, used by compound writes, the SQL walk's
+ *  span and the handler's per-use statements): does the line break between the last non-blank character before it (at `b`, none when b < from) and the
  *  first one after it (at `f`, none when f >= lim) continue the statement? PHP: always (a PHP statement ends only at a
  *  top-level `;`, a `?>` close tag, which preparePhp writes as `;`, or a closer never opened). Elsewhere a trailing
  *  operator (`+ - * % ^ . | & = < , ( \`, `=>`, a ternary `?` / `:`, `??`) or a leading `+ . | & ? :` / `->` continues
@@ -303,29 +330,138 @@ function continues(masked: string, b: number, f: number, from: number, lim: numb
   return false;
 }
 
-/** Exclusive end of the expression statement starting at `from` (masked text: strings are blanked): a `;`, a closer that
- *  was never opened, or a line break that does not continue the expression (continues(), shared with the SQL walk's
- *  span). Line breaks inside brackets never end it. Bounded by MULTI_CHARS / MULTI_LINES after the first line break;
- *  `cut` = it stopped at a bound, not at the statement's real end (0.2.9 item 2; the end of the text is not a cut). */
-function stmtEnd(masked: string, from: number, lang?: SinkLang): { end: number; cut: boolean } {
-  // no cap before the first line break (the old one-line rule read the whole line); MULTI_CHARS more after it. Found in
-  // the same pass (no look-ahead search), so a flood of one-line writes stays linear.
-  let lim = masked.length, capped = false, depth = 0, lines = 0;
+/** 0.2.9 items 1, 5: the ONE statement walker. Its callers (compound writes' stmtEnd, the SQL walk's span, the
+ *  handler's per-use statements) share it and the one continuation test (continues()); only their bounds differ, and
+ *  those are explicit options. Walks masked text (strings are blanked) from `from` to the exclusive end of the
+ *  statement: a top-level `;`, a closer never opened (only `}` when `expr` is false: the statement holding a use goes
+ *  on past the call it sits in), or a line break that does not continue it. Line breaks inside brackets never end it.
+ *  `cut` = it stopped at a bound (MULTI_CHARS, MULTI_LINES except on PHP, a bracket that never closes, the work budget),
+ *  not at the statement's real end; the end of the text is not a cut. `over` = the shared work budget ran out. */
+interface WalkOpts {
+  /** an unopened `)` / `]` ends it (the end of an expression); else only an unopened `}` (the end of a block) does */
+  expr: boolean;
+  /** no MULTI_CHARS cap before the first line break (a compound write's first line is read whole, as the old one-line
+   *  rule did: FIX-LIST-XW17 item 2); else the cap runs from `from`. Only without `table` (a jump would hide the break). */
+  firstLine?: boolean;
+  /** the bracket table: a bracket is jumped (one step) when it closes inside the window, else the walk is cut */
+  table?: Int32Array;
+  /** a work budget shared by several walks, one unit per character walked: past it the walk stops (cut and over) */
+  work?: { budget: number };
+  /** statement mode (XW36B, REVIEW-AUTO-XW36 items 2-4): what the brace at this offset opens (braceKind): a `{`, or a
+   *  `}` whose `{` the caller looks up. Without it every unopened `}` ends the statement and no `{..}` is a control body. */
+  kind?: (at: number) => BraceKind;
+  /** the use is a write (`args[1] = {..}`): a `{` after it is never taken as a control body */
+  write?: boolean;
+}
+
+/** XW36B: what a `{` opens, read from the text before it. `control` = a control-structure body (`if (..) {`, `for (..)
+ *  {`, `else {`, `try {`, Go / Rust `if x {`): its `}` ends a statement. `expr` = an object / hash / initializer
+ *  literal, a closure or lambda body, a `match` arm list, PHP `->{..}`: the expression around it goes on. `unknown` =
+ *  neither could be told (a method body, a call with a trailing block): the statement reads on and is cut (listed). */
+type BraceKind = "control" | "expr" | "unknown";
+const CONTROL_HEAD = /^(?:if|elseif|for|foreach|while|switch|catch|using|lock|fixed|synchronized|unless|until)$/;
+const EXPR_HEAD = /^(?:function|fn|func|use|match|lambda|proc|when)$/;
+const BLOCK_WORD = /^(?:else|do|try|finally|loop|unsafe|checked|unchecked)$/;
+const EXPR_WORD = /^(?:return|yield|await|throw|new|in|of|case|match|default|then)$/;
+/** Go / Rust headers carry no parentheses: the line holding the `{` starts with a control keyword. */
+const GO_RS_HEAD = /^\s*(?:\}\s*)?(?:else\s+)?(?:if|for|while|switch|select|loop)\b/;
+/** look-back bound of braceKind (blanks and words before a brace): past it the kind is unknown, so floods stay linear */
+const KIND_BACK = 200;
+function braceKind(masked: string, open: number, rev: Int32Array, lang: SinkLang): BraceKind {
+  // Ruby braces are always blocks (closures) or hashes; its control structures use keywords and `end`
+  if (lang === "ruby") return "expr";
+  const stop = Math.max(0, open - KIND_BACK);
+  if (lang === "go" || lang === "rust") {
+    let s = open - 1; while (s >= stop && masked[s] !== "\n" && masked[s] !== ";" && masked[s] !== "{") s--;
+    if (s >= stop || stop === 0) { if (GO_RS_HEAD.test(masked.slice(s + 1, open))) return "control"; }
+  }
+  let q = open - 1; while (q >= stop && /\s/.test(masked[q])) q--;
+  if (q < 0) return "control";
+  if (q < stop) return "unknown";
+  const c = masked[q];
+  const wordBefore = (e: number): string => { let s = e; while (s >= stop && s > e - 64 && /[\w$]/.test(masked[s])) s--; return masked.slice(s + 1, e + 1); };
+  if (c === ")") {
+    const p = rev[q];
+    if (p < 0) return "unknown";
+    let w = p - 1; while (w >= stop && w > p - 64 && (masked[w] === " " || masked[w] === "\t")) w--;
+    const word = wordBefore(w);
+    if (CONTROL_HEAD.test(word)) return "control";
+    if (EXPR_HEAD.test(word)) return "expr";
+    // `function name(..) {` (a named function expression) and `-> (..) {`
+    if (word && /\bfunction\s+$/.test(masked.slice(Math.max(stop, w - word.length - 12), w - word.length + 1))) return "expr";
+    return "unknown";
+  }
+  if (c === ";" || c === "{" || c === "}") return "control";
+  if (/[\w$]/.test(c)) {
+    const word = wordBefore(q);
+    if (BLOCK_WORD.test(word)) return "control";
+    if (EXPR_WORD.test(word)) return "expr";
+    // `new Foo {` / `T{..}` initializers and composite / struct literals
+    if (lang === "dotnet" || lang === "jvm" || lang === "go" || lang === "rust") return "expr";
+    return "unknown";
+  }
+  // after `( , = : [ ? => -> | & + .` and the like: a literal, a lambda body or PHP `->{..}`
+  if (/[(\[,=:?>|&+\-*%!<^~.\]]/.test(c)) return "expr";
+  return "unknown";
+}
+function walkStmt(masked: string, from: number, lang: SinkLang | undefined, o: WalkOpts): { end: number; cut: boolean; over?: boolean } {
+  // with firstLine the cap is set at the first line break, found in the same pass (no look-ahead search), so a flood of
+  // one-line statements stays linear
+  const first = !!o.firstLine && !o.table, work = o.work;
+  let lim = first ? masked.length : Math.min(masked.length, from + MULTI_CHARS), capped = !first, depth = 0, lines = 0;
+  // statement mode (expr false): `outer` = the bracket opened at depth 0 and `ctl` = it is a control-structure body
+  // (o.kind, never after a write); `block` = such a body has closed (`if ($cmd) { .. }`) and nothing but blanks followed
+  // its `}` on that line: the next line break ends the statement (PHP included) unless the next line continues an
+  // expression. `unsure` = an unopened `}` whose `{` could not be told (XW36B): read on, and the walk is cut.
+  let outer = "", ctl = false, block = false, unsure = false;
   for (let i = from; i < lim; i++) {
+    if (work && --work.budget < 0) return { end: Math.min(lim, i + 1), cut: true, over: true };
     const ch = masked[i];
     if (ch === "\n" && !capped) { capped = true; lim = Math.min(masked.length, i + MULTI_CHARS); }
-    if (ch === "(" || ch === "[" || ch === "{") depth++;
-    else if (ch === ")" || ch === "]" || ch === "}") { if (depth === 0) return { end: i, cut: false }; depth--; }
-    else if (ch === ";" && depth === 0) return { end: i, cut: false };
+    if (block && ch !== "\n" && ch !== " " && ch !== "\t" && ch !== "\r") block = false;
+    if (ch === "(" || ch === "[" || ch === "{") {
+      if (!o.table) {
+        if (depth++ === 0) { outer = ch; ctl = ch === "{" && !o.expr && !o.write && !!o.kind && o.kind(i) === "control"; }
+        continue;
+      }
+      const j = o.table[i];
+      if (j > i && j < lim) { i = j; continue; }
+      return { end: lim, cut: true };
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth > 0) { if (--depth === 0 && ctl) block = true; }
+      else if (o.expr) return { end: i, cut: false };
+      else if (ch === "}") {
+        // XW36B (REVIEW-AUTO-XW36 item 2): only a control body's `}` ends the statement; an object literal, closure or
+        // match closing around the use (`fill({ list: args }, h)`) leaves the expression around it to read on
+        const k = o.kind ? o.kind(i) : "control";
+        if (k === "control") return { end: i, cut: unsure };
+        if (k === "unknown") unsure = true;
+      }
+    } else if (ch === ";" && depth === 0) return { end: i, cut: unsure };
     else if (ch === "\n" && depth === 0) {
       let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
       let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
-      if (!continues(masked, b, f, from, lim, lang)) return { end: i, cut: false };
+      // XW36B item 4: after a control body, end here unless the next line continues an expression (. + ? -> | & ;)
+      if (block && !(f < lim && (/[.+?|&;]/.test(masked[f]) || (masked[f] === "-" && masked[f + 1] === ">")))) return { end: i, cut: unsure };
+      block = false;
+      if (!continues(masked, b, f, from, lim, lang)) return { end: i, cut: unsure };
       if (++lines > MULTI_LINES && lang !== "php") return { end: i, cut: true };
+      if (work) work.budget -= f - i;
       i = f - 1;
     }
   }
-  return { end: lim, cut: lim < masked.length };
+  // statement mode: a control body opened at depth 0 that runs past the window ends there, not cut (the use's own
+  // expression was read whole; only the block after it is long), as the walk before 0.2.9 item 5 did. Any other `{..}`
+  // (an object literal, a closure, a match) running past the window is a cut (XW36B item 3).
+  if (depth > 0 && ctl) return { end: lim, cut: unsure };
+  return { end: lim, cut: lim < masked.length || depth > 0 || unsure };
+}
+
+/** Exclusive end of the expression statement starting at `from` (a compound write's right-hand side): walkStmt with
+ *  the first line read whole, then MULTI_CHARS / MULTI_LINES; `cut` = 0.2.9 item 2. */
+function stmtEnd(masked: string, from: number, lang?: SinkLang, work?: { budget: number }): { end: number; cut: boolean } {
+  return walkStmt(masked, from, lang, { expr: true, firstLine: true, work });
 }
 
 /** One assignment `lhs = rhs` of the handler, read once (offsets into the handler text). */
@@ -479,6 +615,7 @@ class HandlerCtx {
     this.taint = taintedNames(code, masked, this.assigns, R, lang, seed, mode);
     this.pathHintAt = PATH_HINT.exec(masked)?.index ?? -1;
     this.ssrfHintAt = SSRF_HINT.exec(masked)?.index ?? -1;
+    this.useWork.budget = 4 * masked.length + 100_000;
   }
 
   carries(a: { code: string; masked: string }): boolean { return carries(a.code, a.masked, this.taint, this.R, this.lang); }
@@ -512,35 +649,50 @@ class HandlerCtx {
     }
     return this.occ.get(v) ?? [];
   }
-  private uses = new Map<string, { pos: number[]; n: number[]; c: number[]; wn: number[]; wc: number[] }>();
+  private uses = new Map<string, { pos: number[]; n: number[]; c: number[]; wn: number[]; wc: number[]; x: number[]; wx: number[] }>();
   /** the name's appearances that are not bare command-call arguments, with prefix sums: n = count, c = carries
    *  request input (to the end of its statement), wn / wc = the same for write-looking ones only. A ProcessStartInfo
-   *  `.ArgumentList.Add(..)` is argv and never changes the program, so it is not counted. */
+   *  `.ArgumentList.Add(..)` is argv and never changes the program, so it is not counted. x / wx (0.2.9 item 5): the
+   *  same for statements read only in part (cut) that carry nothing in the part read: unsure, so the route is listed. */
   private otherUses(v: string) {
     let u = this.uses.get(v);
     if (u) return u;
     const pos = this.occurrences(v).filter((p) => !this.sinkArgs.has(p)
       && !/^\s*\.\s*ArgumentList\s*\.\s*Add\s*\(/.test(this.masked.slice(p + v.length, p + v.length + 40)));
-    u = { pos, n: [0], c: [0], wn: [0], wc: [0] };
+    u = { pos, n: [0], c: [0], wn: [0], wc: [0], x: [0], wx: [0] };
     for (let k = 0; k < pos.length; k++) {
-      const p = pos[k], e = this.stmtEnd(p);
-      const carry = this.carries({ code: this.code.slice(p, e), masked: this.masked.slice(p, e) }) ? 1 : 0;
+      const p = pos[k];
       const write = /^\s*(?:[.[]|[-+*/%|&^]?=(?!=)|<<)/.test(this.masked.slice(p + v.length, p + v.length + 4)) ? 1 : 0;
+      const { end: e, cut } = this.stmtEnd(p, write === 1);
+      const carry = this.carries({ code: this.code.slice(p, e), masked: this.masked.slice(p, e) }) ? 1 : 0, unsure = cut && !carry ? 1 : 0;
       u.n.push(k + 1); u.c.push(u.c[k] + carry); u.wn.push(u.wn[k] + write); u.wc.push(u.wc[k] + (write & carry));
+      u.x.push(u.x[k] + unsure); u.wx.push(u.wx[k] + (write & unsure));
     }
     this.uses.set(v, u);
     return u;
   }
-  /** end of the statement holding offset p: the next `;` or line break outside brackets (bounded). */
-  private stmtEnd(p: number): number {
-    const lim = Math.min(this.masked.length, p + 4000);
-    for (let i = p; i < lim; i++) {
-      const ch = this.masked[i];
-      if ((ch === "(" || ch === "[" || ch === "{") && this.table[i] > i) { i = this.table[i]; continue; }
-      if (ch === ";" || ch === "\n") return i;
-    }
-    return lim;
+  /** 0.2.9 item 5: the statement holding offset p, read by the one walker (walkStmt): continued lines included, past
+   *  the call the use sits in (`f(cmd) + h`), up to a `;`, an unopened `}` or a line break that ends it; bounded by
+   *  MULTI_CHARS after its first line break (the first line is read whole) and by the shared use budget. `cut` = it
+   *  stopped at a bound. */
+  private stmtEnd(p: number, write: boolean): { end: number; cut: boolean } {
+    return walkStmt(this.masked, p, this.lang, { expr: false, firstLine: true, work: this.useWork, write, kind: this.kindAt });
   }
+  /** XW36B: closer -> opener of the bracket table, built on first use (one pass) */
+  private rev?: Int32Array;
+  /** XW36B: what the brace at `at` opens (a `{`, or the `{` of the `}` at `at`); a `}` never opened ends the statement */
+  private kindAt = (at: number): BraceKind => {
+    if (!this.rev) {
+      this.rev = new Int32Array(this.table.length).fill(-1);
+      for (let i = 0; i < this.table.length; i++) if (this.table[i] >= 0) this.rev[this.table[i]] = i;
+    }
+    const open = this.masked[at] === "}" ? this.rev[at] : at;
+    return open < 0 ? "control" : braceKind(this.masked, open, this.rev, this.lang);
+  };
+  /** one budget for every use's statement (4 characters per character of the handler, plus 100,000): a statement's
+   *  first line is read whole (as the compound write reads it), so many uses on one long line stay linear; past the
+   *  budget each statement is cut (unsure, listed) */
+  private useWork = { budget: 0 };
   /** nothing follows the literal closed at `i - 1` but whitespace, `;` or a new statement (no `[1:]`, `.pop()`, `+ [h]`,
    *  `\` line continuation, or a `.subList(..)` chained on the next line). */
   private wholeAfter(i: number): boolean {
@@ -561,7 +713,7 @@ class HandlerCtx {
    *  `tainted` when it, or any statement touching it, carries request input.
    *  undefined when the argument is not a bare name. `shaped` = its last assignment is a container literal. */
   argvOf(a: { code: string; masked: string }, at: number):
-    { shaped: boolean; certain: boolean; tainted: boolean; touched: boolean; els?: Call["args"]; spread?: boolean } | undefined {
+    { shaped: boolean; certain: boolean; tainted: boolean; touched: boolean; unsure: boolean; els?: Call["args"]; spread?: boolean } | undefined {
     const v = a.masked.trim();
     if (!IDENT.test(v) && !/^\$\w+$/.test(v)) return undefined;
     this.readyPath();
@@ -574,9 +726,11 @@ class HandlerCtx {
     const extraCount = o.n[cut] - inLhs(o.n) + (o.wn[o.pos.length] - o.wn[cut]);
     const touched = o.c[cut] - inLhs(o.c) + (o.wc[o.pos.length] - o.wc[cut]) > 0;
     const tainted = this.carries(a) || touched;
+    // 0.2.9 item 5: a statement touching the name was read only in part and carried nothing in that part
+    const unsure = !tainted && o.x[cut] - inLhs(o.x) + (o.wx[o.pos.length] - o.wx[cut]) > 0;
     const lead = src ? src.rhsMasked.length - src.rhsMasked.trimStart().length : 0;
     const m = src ? containerAt(src.rhsMasked.slice(lead), this.lang) : null;
-    if (!src || !m) return { shaped: false, certain: false, tainted, touched };
+    if (!src || !m) return { shaped: false, certain: false, tainted, touched, unsure };
     const open = src.rhsAt + lead + m[0].length - 1, close = this.table[open];
     const plain = src.lhs === v && close > open && this.wholeAfter(close + 1);
     let els: Call["args"] | undefined, spread = false;
@@ -587,7 +741,7 @@ class HandlerCtx {
       const inner = { code: this.code.slice(open + 1, close), masked: this.masked.slice(open + 1, close) };
       els = [{ code: `[${inner.code}]`, masked: `[${inner.masked}]` }];
     }
-    return { shaped: true, certain: !!els && extraCount === 0, tainted, touched, els, spread };
+    return { shaped: true, certain: !!els && extraCount === 0 && !unsure, tainted, touched, unsure, els, spread };
   }
 
   private lastAssign(v: string, before: number): Assign | null {
@@ -691,26 +845,14 @@ function sqlAcrossStatements(ctx: HandlerCtx, sqlVars: ReadonlySet<string>): Sql
   const st = { budget: 4 * masked.length + 100_000, partial: false, unsure: false };
   /** set by span: the statement was cut before its real end. */
   let cut = false;
-  /** exclusive end of the statement starting at `from`, continuation-aware and bounded. */
+  /** exclusive end of the statement starting at `from`: the one walker (walkStmt), capped at MULTI_CHARS from `from`
+   *  (never the first-line exemption: a long chained `sb.append(..)` line would be read once per append), brackets
+   *  jumped by the table, every character charged to the shared budget. */
   const span = (from: number): number => {
-    cut = false;
-    const lim = Math.min(masked.length, from + MULTI_CHARS);
-    let lines = 0;
-    for (let i = from; i < lim; i++) {
-      if (--st.budget < 0) { st.partial = true; cut = true; return Math.min(lim, i + 1); }
-      const ch = masked[i];
-      if (ch === "(" || ch === "[" || ch === "{") { const j = table[i]; if (j > i && j < lim) { i = j; continue; } cut = true; return lim; }
-      if (ch === ";" || ch === ")" || ch === "]" || ch === "}") return i;
-      if (ch === "\n") {
-        let b = i - 1; while (b >= from && (masked[b] === " " || masked[b] === "\t" || masked[b] === "\r")) b--;
-        let f = i + 1; while (f < lim && (masked[f] === " " || masked[f] === "\t" || masked[f] === "\r" || masked[f] === "\n")) f++;
-        if (!continues(masked, b, f, from, lim, lang)) return i;
-        if (++lines > MULTI_LINES && lang !== "php") { cut = true; return i; }
-        st.budget -= f - i; i = f - 1;
-      }
-    }
-    if (lim < masked.length) cut = true;
-    return lim;
+    const w = walkStmt(masked, from, lang, { expr: true, table, work: st });
+    cut = w.cut;
+    if (w.over) st.partial = true;
+    return w.end;
   };
   const piece = (s: number, e: number) => ({ code: code.slice(s, e), masked: masked.slice(s, e) });
   /** every name an expression may use (the same reads as usedTaint), for Set lookups in each pass: a name used only
@@ -828,9 +970,18 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
   // masked text: each interpolation is checked as code of its own with this text's input (before the early exit, as a
   // request read only inside an interpolation is blanked too). One that cannot be lined up, with input: listed.
   const tplHits: SinkHit[] = [];
-  let tplUnread = false;
+  let tplUnread = false, tplOver = false;
+  // XW29: unsure template text is charged to a fixed, linear work budget before it is read (past it: over_budget), and
+  // once one unsure text carries input the rest are not read (the route is listed already)
+  let tplWork = 2 * code.length + 64_000;
   for (const t of templates(code, masked, lang)) {
-    if (t.unsure || tplDepth >= MAX_TPL_DEPTH) { if (carries(t.code, t.masked, taint, R, lang)) tplUnread = true; continue; }
+    if (t.unsure || tplDepth >= MAX_TPL_DEPTH) {
+      if (tplUnread || tplOver) continue;
+      tplWork -= t.code.length;
+      if (tplWork < 0) { tplOver = true; continue; }
+      if (carries(t.code, t.masked, taint, R, lang)) tplUnread = true;
+      continue;
+    }
     // seeded with only the names the interpolation uses: each one costs its own length, never the whole taint set
     // seed: names the interpolation uses, plus every identifier in its RAW text that is tainted (a nested template's
     // names are blanked in the masked text); over-approximates, so it fails closed.
@@ -851,7 +1002,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
       s = e < 0 ? -1 : masked.indexOf("`", e + 1);
     }
   }
-  if (!readsRequest(code, masked, R, lang) && taint.size === 0 && !tplHits.length && !tplUnread && !phpTicks.some((t) => R.source.test(t.code))) return { res: { hits: [] }, ctx };
+  if (!readsRequest(code, masked, R, lang) && taint.size === 0 && !tplHits.length && !tplUnread && !tplOver && !phpTicks.some((t) => R.source.test(t.code))) return { res: { hits: [] }, ctx };
   const out = new Map<SinkKind, SinkHit>();
   const has = (a: { code: string; masked: string } | undefined) => !!a && ctx.carries(a);
   // a sink call whose argument list never closes cannot be judged: the route is listed as not fully checked
@@ -877,6 +1028,8 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
   };
   const highCmd = () => { const h = out.get("cmd_injection"); return !!h && !h.weak; };
   const cmdList = [...calls(code, masked, R.cmdCalls, table)];
+  /** 0.2.9 item 5: an argv variable touched by a statement read only in part: listed unless the call is a hit anyway */
+  let argvUnsure = false;
   for (const c of cmdList) {
     let p = masked.indexOf("(", c.at + c.name.length) + 1;
     for (const a of c.args) { if (IDENT.test(a.masked.trim()) || /^\$\w+$/.test(a.masked.trim())) ctx.sinkArgs.add(p + a.masked.length - a.masked.trimStart().length); p += a.masked.length + 1; }
@@ -890,6 +1043,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
       const a = c.args[i];
       const r = a ? ctx.argvOf(a, c.at) : undefined;
       if (!r) continue;
+      if (r.unsure) argvUnsure = true;
       if (r.shaped) {
         args = [...args.slice(0, i), ...(r.els ?? [{ code: '""', masked: '""' }]), ...args.slice(i + 1)];
         if (!r.certain && r.tainted) { if (i > pi) shellVar ||= shellProg; else weak = true; }
@@ -899,7 +1053,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
     if (shellVar || cmdHit(args === c.args ? c : { ...c, args })) { out.set("cmd_injection", { kind: "cmd_injection" }); break; }
     if (weak && !out.has("cmd_injection")) out.set("cmd_injection", { kind: "cmd_injection", weak: true });
   }
-  if (unclosed(R.cmdCalls)) unread = true;
+  if (unclosed(R.cmdCalls) || (argvUnsure && !out.has("cmd_injection"))) unread = true;
   // .NET: new ProcessStartInfo { FileName = "bash", Arguments = "-c ..." + input } (the object-initializer form)
   if (lang === "dotnet" && !highCmd()) {
     for (const m of masked.matchAll(/\bnew\s+ProcessStartInfo\s*(\()?/g)) {
@@ -990,7 +1144,7 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
     if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
   }
   if (tplUnread) unread = true;
-  const res: SinkResult = { hits: [...out.values()], ...(unread ? { skipped: "calls_unread" as const } : {}) };
+  const res: SinkResult = { hits: [...out.values()], ...(tplOver ? { skipped: "over_budget" as const } : unread ? { skipped: "calls_unread" as const } : {}) };
   // past the multi-statement reading budget, or a query built from a statement read only in part: listed as not fully
   // checked, with that reason (never passed as clean)
   if (multi && !out.has("sql_concat")) {
@@ -1002,8 +1156,21 @@ function sinksOnce(code: string, masked: string, lang: SinkLang, seed?: readonly
 
 /* ------------------------------------------------------------------ helper calls (XW8) ------------------------------------------------------------------ */
 
-/** The comment-free / string-blanked text of the file that holds the handler (same rules as the handler text). */
-export interface HelperFile { code: string; masked: string }
+/** The comment-free / string-blanked text of the file that holds the handler (same rules as the handler text).
+ *  XW33: `link` resolves a name the file imports from ANOTHER file of the same project (`import { f } from ./db`,
+ *  `from .db import f`): a list of { file, name } targets, "unresolved" (a project import whose file or name cannot be
+ *  read: the call is listed), "over_budget" (the scan's cross-file budget is spent: listed), or undefined (not a project
+ *  import: a library, a built-in, a local name; nothing changes). `ns` is the qualifier of a module call (`db.f(x)`),
+ *  asked only for the names in `nsNames`. */
+export interface HelperFile {
+  code: string; masked: string;
+  link?: (name: string, ns?: string) => XLink | undefined;
+  nsNames?: ReadonlySet<string>;
+}
+export type XLink = { file: HelperFile; name: string }[] | "unresolved" | "over_budget";
+/** cross-file hops followed from the handler's file (handler file -> helper file -> its helper file); a tainted call
+ *  that needs one more hop is listed (over_budget). */
+export const MAX_XFILE_DEPTH = 2;
 /** helper bodies followed per handler, and how deep a chain of helpers is followed: a fixed, linear budget. A tainted
  *  call past either is listed under "Not assessed" (over_budget), never passed as clean. */
 export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
@@ -1016,7 +1183,7 @@ export const MAX_HELPERS = 8, MAX_HELPER_DEPTH = 3;
  *  hash (Ruby only, XW12 item 1): the last positional parameter, which takes keyword arguments as an implicit options
  *  hash (`def run_ping(host, opts = {})`) when the method declares no keyword parameter and no **opts (-1 otherwise). */
 interface Params { names: string[][]; partial: boolean[]; rest: number; kwrest: number; variadic: boolean; hash: number; dflt: ({ code: string; masked: string } | null)[] }
-interface HelperDef { name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean; defaults?: { code: string; masked: string; unsure?: boolean } | null }
+interface HelperDef { arrow?: boolean; name: string; at: number; open: number; params: Params | null; body: { start: number; end: number; brace: number } | null | undefined; reads?: boolean; decl?: boolean; type?: boolean; inert?: boolean; headerCall?: boolean; defaults?: { code: string; masked: string; unsure?: boolean } | null }
 interface HelperIndex { byName: Map<string, HelperDef[]>; table: Int32Array }
 const NOT_NAME = new Set(["if", "for", "while", "switch", "catch", "synchronized", "using", "foreach", "lock", "fixed", "return", "new", "else", "throw", "case", "await", "yield", "when", "elif", "sizeof", "typeof", "function", "fn", "func", "def", "match", "loop", "unsafe", "do", "try", "in", "is", "as", "not", "and", "or"]);
 const DEFS: Record<SinkLang, RegExp> = {
@@ -1025,12 +1192,79 @@ const DEFS: Record<SinkLang, RegExp> = {
   go: /\bfunc[ \t]+(?:\([^()\n]{0,200}\)[ \t]*)?([A-Za-z_]\w*)[ \t]*\(/g,
   php: /\bfunction[ \t]+&?([A-Za-z_]\w*)[ \t]*\(/g,
   rust: /\bfn[ \t]+([A-Za-z_]\w*)[ \t]*(?:<[^>{};\n]{0,200}>)?[ \t]*\(/g,
-  js: /\bfunction[ \t]*\*?[ \t]+([A-Za-z_$][\w$]*)[ \t]*\(/g,
+  // XW33C item 1: no two blank runs side by side (`function` + a long blank run was quadratic); `function *f(` too
+  js: /\bfunction(?:[ \t]*\*[ \t]*|[ \t]+)([A-Za-z_$][\w$]*)[ \t]*\(/g,
   // Kotlin `fun name(`, or a Java / C# method: a name after a return type (an identifier, `>` or `]`), body `{` after
   jvm: /\bfun[ \t]+(?:<[^>\n]{0,200}>[ \t]*)?(?:[\w.]+\.)?([A-Za-z_]\w*)[ \t]*\(|(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
-  dotnet: /(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
+  // XW25: a generic method (`string Gen<T>(T host)`, `T Run<T, U>(`) is a definition too
+  // XW35 (0.2.9 item 11): a `>` inside the type parameters is never followed by a name, so a generic RETURN type is not
+  // read as the method's type parameters (`Task<string> RunAsync<T>(` indexed `Task` and hid `RunAsync`)
+  // XW35B (review item 4): the name only; indexOf lines up its type parameters with the balanced scan (csAngleEnd) and
+  // needs `(` right after the matching `>`, so `List<string>? Find<T>(`, `Task<string>[] Run<T>(` index the method, and
+  // a return type on its own line (`Task<string>⏎    RunAsync<T>(`) too
+  // XW35C (review item 6): no blank cap after the name: csDefOpen finds the `<` / `(` with a linear scan (a long blank
+  // run, a masked comment or a line break before them, or after the `>`, as main allowed any blank run)
+  dotnet: /(?<=[\w>\]?](?:[ \t]{1,8}|[ \t]{0,8}\r?\n[ \t]{0,64}))([A-Za-z_]\w*)(?!\w)/g,
 };
+/** XW35B (review items 1, 2, 4): the `>` that closes the C# generic argument list opened at `lt`, or -1. One linear,
+ *  bounded pass (200 characters): names, white space, `,` `.` `?` `[` `]` `:`, nested `<…>`, and parentheses only as
+ *  tuple types (a `(` right after `<`, `,` or `(`). Any other character, a mismatched closer or the bound: -1 (not
+ *  lined up; the caller lists it when it carries input). */
+const CS_ARG_CHAR = /[\w\s,.?\[\]:]/;
+function csAngleEnd(m: string, lt: number): number {
+  const stack: string[] = [];
+  const lim = Math.min(m.length, lt + 202);
+  let prev = "";
+  for (let i = lt; i < lim; i++) {
+    const c = m[i];
+    if (c === "<") stack.push(c);
+    else if (c === "(") { if (prev !== "<" && prev !== "," && prev !== "(") return -1; stack.push(c); }
+    else if (c === ">") { if (stack.pop() !== "<") return -1; if (!stack.length) return i; }
+    else if (c === ")") { if (stack.pop() !== "(") return -1; }
+    else if (!CS_ARG_CHAR.test(c)) return -1;
+    if (c !== " " && c !== "\t" && c !== "\r" && c !== "\n") prev = c;
+  }
+  return -1;
+}
+/** XW35B: the `(` of a C# call or definition whose name ends at `i`: up to `gap` blanks (line breaks too when `nl`),
+ *  optional generic arguments closed by their FIRST balanced `>`, up to `gap` blanks again, then `(`; else -1. */
+function csOpenAfter(m: string, i: number, gap: number, nl: boolean): number {
+  i = skipBlanks(m, i, nl, Math.min(m.length, i + gap));
+  if (m[i] === "<") {
+    const gt = csAngleEnd(m, i);
+    if (gt < 0) return -1;
+    i = skipBlanks(m, gt + 1, nl, Math.min(m.length, gt + 1 + gap));
+  }
+  return m[i] === "(" ? i : -1;
+}
+/** XW35C (review item 6): the `(` of a C# definition whose name ends at `i`. Blanks, masked comments and line breaks are
+ *  skipped with no cap (linear: each blank run is read from the one name or `>` before it), up to the handler-size limit;
+ *  optional type parameters close at their first balanced `>`. -1: not a method (no `(` follows, or the file ends);
+ *  -2: it cannot be lined up (type parameters the balanced scan refuses, or the limit reached), so the caller indexes the
+ *  name with no parameter list and a tainted call to it is listed, never silent. */
+function csDefOpen(m: string, i: number): number {
+  let lim = Math.min(m.length, i + MAX_HANDLER_BYTES);
+  i = skipBlanks(m, i, true, lim);
+  if (i >= lim) return lim < m.length ? -2 : -1;
+  if (m[i] === "<") {
+    const gt = csAngleEnd(m, i);
+    if (gt < 0) return -2;
+    lim = Math.min(m.length, gt + 1 + MAX_HANDLER_BYTES);
+    i = skipBlanks(m, gt + 1, true, lim);
+    if (i >= lim) return lim < m.length ? -2 : -1;
+  }
+  return m[i] === "(" ? i : -1;
+}
+/** XW35B (item 5): C# query keywords may stand right before a call (`select RunPing(h)`): never a declaration's type */
+const CS_QUERY_WORDS = new Set(["select", "where", "orderby", "by", "on", "equals", "group"]);
 const helperIndex = new WeakMap<HelperFile, Map<SinkLang, HelperIndex>>();
+/** XW33C item 3: the first index at or after `i` that is not a blank (space, tab, CR; and line breaks when `newlines`),
+ *  or `lim`. Linear: no lookahead window. */
+function skipBlanks(m: string, i: number, newlines: boolean, lim: number): number {
+  for (; i < lim; i++) { const c = m[i]; if (c !== " " && c !== "\t" && c !== "\r" && !(newlines && c === "\n")) break; }
+  return i;
+}
+const JS_BOUND = /(?:\b(?:const|let|var)[ \t]+|(?<![\w$.])(?:module\.)?exports\.)([A-Za-z_$][\w$]*)[ \t]*=[ \t]*(?:async[ \t]+)?(?:function\b[ \t]*(?:\*[ \t]*)?(?:[A-Za-z_$][\w$]*[ \t]*)?)?\(/g;
 
 function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
   if (file.code.length !== file.masked.length || file.masked.length > 4 * MAX_HANDLER_BYTES) return null;
@@ -1045,21 +1279,42 @@ function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
     const name = indented ? d[2] : (d[1] ?? d[2]);
     if (!name || NOT_NAME.has(name)) continue;
     if ((lang === "jvm" && !d[1]) || lang === "dotnet") {
+      // XW35B: the last character before the name past blanks and line breaks (bounded like the pattern's lookbehind):
+      // an arrow ending the line before (`=>⏎    RunPing(h);`, `(x) ->⏎ run(x)`) makes this a call, never a definition
+      let k = d.index! - 1;
+      for (const stop = Math.max(0, d.index! - 80); k > stop && (m[k] === " " || m[k] === "\t" || m[k] === "\r" || m[k] === "\n"); k--);
+      if (m[k] === ">" && (m[k - 1] === "=" || m[k - 1] === "-")) continue;
       // the word before the name must be a type, not `new` / `return` / `else` (a call or an expression)
-      const before = /([A-Za-z_]\w*)[^\w]*$/.exec(m.slice(Math.max(0, d.index! - 40), d.index!))?.[1];
-      if (before && NOT_NAME.has(before)) continue;
+      const before = /([A-Za-z_]\w*)[^\w]*$/.exec(m.slice(Math.max(0, k - 40), k + 1))?.[1];
+      if (before && (NOT_NAME.has(before) || (lang === "dotnet" && CS_QUERY_WORDS.has(before)))) continue;
       // a call inside a lambda (`x => RunPing(x)`, `() -> runPing(h)`) is not a definition
       if (/[=-]>[ \t]*$/.test(m.slice(Math.max(0, d.index! - 12), d.index!))) continue;
     }
-    const open = d.index! + d[0].length - 1;
+    const open = lang === "dotnet" ? csDefOpen(m, d.index! + d[0].length) : d.index! + d[0].length - 1;
+    if (lang === "dotnet" && open === -1) continue; // `List<string>? Find<T>(`: `List` is no method; `Find` is matched next
     const def: HelperDef = { name, at: d.index!, open: m[open] === "(" ? open : -1, params: null, body: undefined };
     // a primary constructor on a type header: Kotlin `class Svc(..)` / `data class D(..)`, Java `record R(..)`, C#
     // `record R(..)` / `class C(..)` / `record struct S(..)`
     if ((lang === "jvm" || lang === "dotnet") && /\b(?:class|record|struct)[ \t]+$/.test(m.slice(Math.max(0, d.index! - 16), d.index!))) def.type = true;
     let l = ix.byName.get(name); if (!l) ix.byName.set(name, (l = [])); l.push(def);
   }
+  // XW33: JS / TS functions bound to a name (`export const f = (x) => ..`, `const f = async function (x) {..}`,
+  // `exports.f = (x) => ..`): indexed like `function f(`, so they are followed (same file and across files)
+  if (lang === "js") for (const d of m.matchAll(JS_BOUND)) {
+    const name = d[1], open = d.index! + d[0].length - 1, close = ix.table[open];
+    if (NOT_NAME.has(name) || close < 0) continue;
+    const arrow = !/\bfunction\b/.test(d[0].slice(d[0].indexOf("=")));
+    if (arrow && !m.startsWith("=>", skipBlanks(m, close + 1, false, m.length))) continue; // `const x = (a + b)`: not a function
+    const def: HelperDef = { name, at: d.index!, open, params: null, body: undefined, ...(arrow ? { arrow: true, headerCall: false } : {}) };
+    let l = ix.byName.get(name); if (!l) ix.byName.set(name, (l = [])); l.push(def);
+  }
   per.set(lang, ix);
   return ix;
+}
+
+/** XW33: whether a file defines a helper of this name (the same index the follower reads). */
+export function definesName(file: HelperFile, lang: SinkLang, name: string): boolean {
+  return indexOf(file, lang)?.byName.has(name) === true;
 }
 
 /** positions of `ch` outside brackets in `s` (masked text). */
@@ -1192,6 +1447,36 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
     }
     // past the line cap without the body's end: it cannot be lined up (never the rest of the file)
     body = lines >= 4000 ? null : { start: d.at, end, brace: -1 };
+  } else if (d.arrow) {
+    // XW33: an arrow function: a `{ .. }` body, or an expression body to the end of its statement
+    const close = d.open >= 0 ? ix.table[d.open] : -1;
+    // XW33C item 3: the `=>` and the body start are found by a linear scan (no fixed window): a body that does not
+    // start within the handler-size limit cannot be lined up (null: a tainted call is listed)
+    const arAt = close > 0 ? skipBlanks(m, close + 1, false, m.length) : -1;
+    if (arAt >= 0 && m.startsWith("=>", arAt)) {
+      const oLim = Math.min(m.length, arAt + 2 + MAX_HANDLER_BYTES);
+      const o = skipBlanks(m, arAt + 2, true, oLim);
+      if (o >= oLim) body = null;
+      else if (m[o] === "{") { const e = ix.table[o]; if (e > o) body = { start: d.at, end: e + 1, brace: o }; }
+      else {
+        let i = o, prev = "", nextAt = -1, lost = false;
+        const lim = Math.min(m.length, o + MAX_HANDLER_BYTES);
+        for (; i < lim; i++) {
+          const c = m[i];
+          if ((c === "(" || c === "[" || c === "{") && ix.table[i] > i) { i = ix.table[i]; prev = m[i]; continue; }
+          if (c === ";" || c === ")" || c === "]" || c === "}" || c === ",") break;
+          if (c === "\n") {
+            // a statement ends at a line break unless the expression visibly goes on (`+` at the end, `.x` next); the
+            // next non-blank is found once per blank run (linear), however long the run
+            if (nextAt <= i) nextAt = skipBlanks(m, i + 1, true, lim);
+            if (nextAt >= lim) { lost = lim < m.length; break; }
+            if (!/[-+*/%&|^!?:=<>,.(]/.test(prev) && !/[-+*/%&|^?:=<>.]/.test(m[nextAt])) break;
+          } else if (c !== " " && c !== "\t" && c !== "\r") prev = c;
+        }
+        if (!lost && i < lim && i > o) body = { start: d.at, end: i, brace: -1 };
+        else if (!lost && i === lim && lim === m.length && i > o) body = { start: d.at, end: i, brace: -1 };
+      }
+    }
   } else if ((lang === "jvm" || lang === "dotnet" || lang === "php") && /\babstract\b/.test(m.slice(m.lastIndexOf("\n", d.at) + 1, d.at))) {
     d.decl = true;
   } else {
@@ -1224,14 +1509,20 @@ function rubyHashSlot(p: Params, n: number): number {
 /** XW20 item 2: whether a Ruby call argument belongs to the keyword hash, and its key: `name:` and `:name => v` and a
  *  quoted-symbol key `"name": v` give the name; any other `=>` pair (`"t" => v`, `:"a" => v`) or a quoted key that
  *  interpolates (`"#{k}": v`) gives "" (cannot be told); undefined for a positional argument. */
+const RUBY_EXPR_WORD = /(?<![\w$@:.])(?:case|in|rescue|begin|if|unless|while|until|do|def|lambda|proc|then|else|when)(?![\w?!:])/;
 function rubyHashKey(a: { code: string; masked: string }): string | undefined {
   const m = a.masked;
   const plain = /^\s*([A-Za-z_]\w*):(?!:)/.exec(m);
   if (plain) return plain[1];
   if (/^\s*(["'])x*\1:(?!:)/.test(m)) return /^\s*(["'])([A-Za-z_]\w*)\1:/.exec(a.code)?.[2] ?? "";
   // never the spaceship operator `a <=> b` (a positional argument)
-  if (topLevel(m, "=").some((i) => m[i + 1] === ">" && m[i - 1] !== "<")) return /^\s*:([A-Za-z_]\w*)\s*=>/.exec(m)?.[1] ?? "";
-  return undefined;
+  const pair = topLevel(m, "=").find((i) => m[i + 1] === ">" && m[i - 1] !== "<");
+  if (pair === undefined) return undefined;
+  // 0.2.9 item 7: a `=>` after a keyword that opens an expression (`case x in String => y`, `begin; ..; rescue => e`,
+  // `x => y` rightward assignment inside `if` / `while` / a block) belongs to that expression: the argument is
+  // positional. A hash key before `=>` is one term (a symbol, string, name, constant or number), never such a word.
+  if (RUBY_EXPR_WORD.test(m.slice(0, pair))) return undefined;
+  return /^\s*:([A-Za-z_]\w*)\s*=>/.exec(m)?.[1] ?? "";
 }
 
 /** words that may stand right before a call on the JVM / .NET packs (any other word there makes it a declaration).
@@ -1318,9 +1609,53 @@ function balanced(m: string): boolean {
   }
   return st.length === 0;
 }
+/** 0.2.9 item 9 (XW24): C# holes come from the C# lexer, never a character walk. prepareCs records each interpolated
+ *  literal's hole spans (regular, verbatim, raw and multi-dollar raw, CRLF-safe; the expression only, a format clause
+ *  is text). A hole is lexed BEFORE the plain-name and call-shape filters (its comments blanked, so `F /* c *\/ (h)`
+ *  is still a call). A literal the lexer is unsure of, or one whose masked text here does not match the lexer's (a
+ *  text that does not start at code), is read whole as unsure text: listed when it carries input or names a same-file
+ *  helper, never silent. Linear: one lexer pass over the text, plus one over each hole. */
+/** XW25 (review item 5): prepareCs results reused by text (a helper body read once per parameter set, a hole read again
+ *  as the code of the next level). Small and bounded: cleared past CS_LEX_CACHE entries; work budgets are unchanged. */
+const CS_LEX_CACHE = 32;
+const csLexCache = new Map<string, ReturnType<typeof prepareCs>>();
+function lexCs(t: string): ReturnType<typeof prepareCs> {
+  let p = csLexCache.get(t);
+  if (!p) { if (csLexCache.size >= CS_LEX_CACHE) csLexCache.clear(); p = prepareCs(t); csLexCache.set(t, p); }
+  return p;
+}
+function csTemplates(code: string, masked: string): Tpl[] {
+  const out: Tpl[] = [];
+  const src = lexCs(code);
+  // XW29: unsure literal ranges that overlap (each malformed raw literal lists to the end of the file) are merged and
+  // emitted once, so k such literals cost the text once, never k times; a hole whose text an emitted range already
+  // covers is not emitted again. Literals come in source order, so one pending range is enough (linear).
+  let ua = -1, ub = -1;
+  const flush = () => { if (ua >= 0) { const t = code.slice(ua, ub); out.push({ code: t, masked: t, unsure: true }); } ua = ub = -1; };
+  const whole = (a: number, b: number) => {
+    if (ua >= 0 && a <= ub) { if (b > ub) ub = b; return; }
+    flush(); ua = a; ub = b;
+  };
+  const covered = (a: number, b: number) => ua >= 0 && a >= ua && b <= ub;
+  for (const t of src.tpls) {
+    // XW25: an unsure literal is listed through `to` when the lexer gives one (a quote that ended it in a format clause)
+    if (t.unsure || masked.slice(t.start, t.end) !== src.masked.slice(t.start, t.end)) { whole(t.start, Math.max(t.end, t.to ?? 0)); continue; }
+    for (const [a, b] of t.holes) {
+      const inner = code.slice(a, b);
+      const p = lexCs(inner);
+      if (p.code.length !== inner.length || p.broken.length) { if (!covered(a, b)) out.push({ code: inner, masked: inner, unsure: true }); continue; }
+      if (PLAIN_TPL.test(p.code) || !CALLISH.test(p.code)) continue;
+      if (!balanced(p.masked)) { if (!covered(a, b)) out.push({ code: inner, masked: inner, unsure: true }); continue; }
+      out.push({ code: p.code, masked: p.masked });
+    }
+  }
+  flush();
+  return out;
+}
 function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
   const re = TPL_OPEN[lang], out: Tpl[] = [];
   if (!re || code.length !== masked.length) return out;
+  if (lang === "dotnet") return csTemplates(code, masked);
   let after = 0, known = -1, knownQ = -1, litEnd = -1;
   for (const m of code.matchAll(re)) {
     const i = m.index!;
@@ -1351,7 +1686,8 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
       : triple ? (/\$\$$/.test(pre) ? "unknown" : /\$$/.test(pre) ? "read" : "plain")
       : /(?:\$@?|@\$)$/.test(pre) ? "read" : "plain";
     if (kind === "plain") continue;
-    if (kind === "read" && (lang === "python" || lang === "dotnet") && code[i + 1] === "{") { after = i + 2; continue; }
+    // (C# never reaches here: its holes are read by csTemplates above, `{{` escapes included, so only Python is checked)
+    if (kind === "read" && lang === "python" && code[i + 1] === "{") { after = i + 2; continue; }
     // PHP (one-character openers, so an escaped `\{` before `${` still lets the `${` open: XW14 fix 1): `{$expr}` keeps
     // its `$` (the expression is `$this->f($h)`); `${expr}` is the text after the brace
     const from = lang === "php" ? (m[0] === "{" ? i + 1 : i + 2) : i + m[0].length, lim = Math.min(code.length, from + 2000);
@@ -1368,11 +1704,15 @@ function templates(code: string, masked: string, lang: SinkLang): Tpl[] {
     // 0.2.8 item 14: emitted once per literal (a later unsure opener in it lies inside the text already emitted, so
     // the walk and the text stay linear), and reading goes on after this interpolation's close, so a later
     // interpolation in the same literal (`"{$this->f(/* c */ 'x')} {$this->q()}"`) is still read
+    // 0.2.9 item 10b (XW24): an opener inside text already emitted emits only what lies past that text (a second
+    // unclosed interpolation that starts before the emitted end, which a CRLF line break may cut short, and runs on
+    // past it is emitted too), and reading resumes no later than the emitted end: text is never skipped unread
     const toLiteralEnd = (from: number) => {
-      if (i < litEnd) return;
-      let e = Math.max(from, i);
+      const s = Math.max(i, litEnd);
+      let e = Math.max(from, s);
       while (e < code.length && (masked[e] === "x" || masked[e] === "\n")) e++;
-      out.push({ code: code.slice(i, e), masked: code.slice(i, e), unsure: true }); litEnd = e;
+      if (e > s) { out.push({ code: code.slice(s, e), masked: code.slice(s, e), unsure: true }); litEnd = e; }
+      after = Math.max(i + 1, Math.min(k + 1, litEnd));
     };
     after = k + 1;
     // never decided from the truncated slice (XW14 fix 2): input written past the read window still lists the route
@@ -1458,6 +1798,45 @@ function rubyArgsEnd(m: string, table: Int32Array, from: number, code?: string, 
 }
 
 const CALL_WORDS = new Set(["return", "await", "yield", "else", "throw", "case", "in", "is", "not", "and", "or", "when", "go", "defer", "new"]);
+/** 0.2.9 item 10 (XW24): a C# name called after `X.` / `X?.` / `X<T>.` / `x[i].` / `f().` (never `this.`, which CALL reads)
+ *  XW25 (review item 2): also after a null-forgiving `x!.` / `x!?.`, with white space or line breaks (a blanked comment
+ *  too) around the `.` (fluent `Svc⏎    .RunPing(h)`), and with explicit generic arguments before `(` (`X.M<T>(`,
+ *  `X.M<List<int>>(`). Every repetition is bounded and the lookahead runs first, so floods of white space, dots or `<`
+ *  stay linear. */
+/** XW35 (0.2.9 items 11 + 24): generic arguments may hold tuple types in parentheses (`Gen<(string, int)>(t)`).
+ *  XW35B (review items 1 + 2, HIGH): the patterns match the NAME only (so the next match starts right after it and nested
+ *  calls are visited); csOpenAfter lines up the generic arguments with a balanced scan and needs the call's `(` right
+ *  after the first balanced `>` (a greedy class let `Foo(Gen<string>(h), Gen<int>(3))` read `(3)` as Gen's call). */
+const CALL_QUAL_CS = /(?=[A-Za-z_])(?<=[\w\])>][\s!]{0,64}\??\.\s{0,64})(?<!\bthis\.)([A-Za-z_]\w*)(?=\s{0,16}[(<])/g;
+/** XW25: a bare C# call with explicit generic arguments (`RunPing<string>(h)`); CALL reads only `name(`.
+ *  XW35 (0.2.9 items 11 + 24): also after `this.` with white space or line breaks anywhere (`this.Gen<string>(h)`,
+ *  `this.RunPing⏎    (h)`, `this . RunPing(h)`); the plain `this.name(` form stays CALL's (never matched twice). A
+ *  same-file helper name followed by `(` or `<` that no pattern lines up is listed when its statement carries input
+ *  (the csCallAt check in visit). */
+const CALL_GEN_CS = /(?<![\w$.>:])(?=this\s*\.|[A-Za-z_]\w*\s{0,16}<)(?!this\.[A-Za-z_]\w*[ \t]*\()(?:this\s*\.\s*)?(?=[A-Za-z_])([A-Za-z_]\w*)/g;
+/** XW35B: the C# call sites of a body, one entry per pattern match, shaped like a match (`[0]` runs to the call's `(`);
+ *  a name whose `(` cannot be lined up is left out (the NAME_CALLISH_CS fallback lists it when it carries input). */
+type CallSite = { index: number; 0: string; 1: string };
+function csCallSites(masked: string): CallSite[] {
+  const out: CallSite[] = [];
+  for (const m of masked.matchAll(CALL)) out.push({ index: m.index!, 0: m[0], 1: m[1] });
+  for (const re of [CALL_QUAL_CS, CALL_GEN_CS]) for (const m of masked.matchAll(re)) {
+    const open = csOpenAfter(masked, m.index! + m[0].length, 16, true);
+    if (open >= 0) out.push({ index: m.index!, 0: masked.slice(m.index!, open + 1), 1: m[1] });
+  }
+  return out;
+}
+/** XW35B (item 5): a C# `Type Name(..)` that really is a declaration: a body (`{`, `=>`) or a constraint (`where`) after
+ *  its `)`. A call misread as one (`ok? RunPing(h) : ""`) is not, so it is never counted as handled. */
+function csDeclared(m: string, table: Int32Array, open: number): boolean {
+  const close = table[open];
+  if (close <= open) return false;
+  const j = skipBlanks(m, close + 1, true, Math.min(m.length, close + 1 + 4000));
+  return m[j] === "{" || m.startsWith("=>", j) || /^where\b/.test(m.slice(j, j + 6));
+}
+/** XW35: a C# name followed by `(` or `<` across any white space (a candidate call); linear: one start per name, the
+ *  lookbehind blocks the rest */
+const NAME_CALLISH_CS = /(?<![\w$])([A-Za-z_]\w*)\s*[(<]/g;
 const CALL = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)[ \t]*\(/g;
 /** PHP: any white space (line breaks, a blanked comment) may stand between a name and its `(` (XW14 fix 3). */
 const CALL_PHP = /(?<![\w$.>:])(?:self\.|this\.|\$this->|self::|static::|cls\.)?([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
@@ -1478,13 +1857,151 @@ export const HELPER_WORK = 4 * 1024 * 1024;
  * cannot be read, an argument no parameter takes (unless the last one is variadic), or a body that cannot be lined up
  * make the route over_budget; an overloaded name follows every candidate; destructured parameters take the input.
  */
+interface Scope { file: HelperFile; ix: HelperIndex; x: number }
+const fileIds = new WeakMap<HelperFile, number>();
+let nextFileId = 1;
+const fileId = (f: HelperFile) => { let n = fileIds.get(f); if (n === undefined) fileIds.set(f, (n = nextFileId++)); return n; };
+const EMPTY_IX: HelperIndex = { byName: new Map(), table: new Int32Array(0) };
+/** XW33 item 7: what a non-function name in another file is, for a call to it (cached per file + name: linear per scan):
+ *  "inert" = a type / interface / struct with no same-named value binding, or a class whose constructor (`constructor`,
+ *  `__init__`, `__construct`) makes no call (it only stores values); a definition = that constructor, followed like a
+ *  helper (it makes calls); null = anything else (a value binding: the caller lists a tainted call). */
+const typeCache = new WeakMap<HelperFile, Map<string, HelperDef | "inert" | null>>();
+function classTarget(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: string, depth = 0): HelperDef | "inert" | null {
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return null;
+  let cache = typeCache.get(f); if (!cache) typeCache.set(f, (cache = new Map()));
+  if (cache.has(name)) return cache.get(name)!;
+  if (depth > 8) return null; // a base chain too long to follow: listed
+  cache.set(name, null); // a class that extends itself (a cycle) is not known to be inert: listed
+  const v = classTargetOnce(f, ix, lang, name, depth);
+  cache.set(name, v);
+  return v;
+}
+/** XW33C item 2: the `{` that opens a JS / TS / PHP class body, walking from just after the class name: generics
+ *  (`<T extends { id: string }, U = () => void>`) and heritage brackets (`extends mixin({..})`) are jumped; -1 when it
+ *  cannot be lined up within the limit. `heritage` is the text between the name (and generics) and the brace. */
+function classBrace(m: string, table: Int32Array, from: number): { brace: number; heritage: string } {
+  let angle = 0, hStart = from;
+  const lim = Math.min(m.length, from + 4000);
+  for (let i = from; i < lim; i++) {
+    const c = m[i];
+    if ((c === "(" || c === "[" || (c === "{" && angle > 0)) && table[i] > i) { i = table[i]; continue; }
+    if (c === "<") angle++;
+    else if (c === ">" && m[i - 1] !== "=") { if (angle > 0 && --angle === 0) hStart = i + 1; }
+    else if (c === "{" && angle === 0) return { brace: i, heritage: m.slice(hStart, i) };
+    else if (c === ";" || c === "}") return { brace: -1, heritage: "" };
+  }
+  return { brace: -1, heritage: "" };
+}
+function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: string, depth: number): HelperDef | "inert" | null {
+  const m = f.masked, n = name.replace(/\$/g, "\\$");
+  // a value of the same name (TS allows `type F` beside `const F`): never suppressed by the type
+  if (new RegExp(`(?:^|[^\\w$.])(?:const|let|var|function)[ \\t]+${n}(?![\\w$])|(?:^|[^\\w$.])exports\\.${n}[ \\t]*=|^[ \\t]*${n}[ \\t]*=(?![=>])`, "m").test(m)) return null;
+  const cls = new RegExp(`(?:^|[^\\w$])class[ \\t]+${n}(?![\\w$])`).exec(m);
+  if (!cls) return new RegExp(`(?:^|[^\\w$])(?:interface|type|struct)[ \\t]+${n}(?![\\w$])`).test(m) ? "inert" : null;
+  const pos = cls.index + cls[0].lastIndexOf("class"); // the match may start at the character before `class`
+  let ctor: HelperDef | undefined, base: string | null | undefined; // undefined: no base; null: a base that cannot be followed
+  const afterName = cls.index + cls[0].length;
+  if (lang === "python") {
+    // XW33C item 2: `class F(Base):` with no __init__ of its own runs the base's: followed when the base is a class of
+    // this file, else listed; `class F:`, `class F():` and `class F(object):` have no base
+    const o = skipBlanks(m, afterName, false, m.length);
+    if (m[o] === "(") {
+      const e = ix.table[o];
+      if (e < 0) return null;
+      const bases = m.slice(o + 1, e).split(",").map((b) => b.trim()).filter((b) => b && b !== "object");
+      base = bases.length === 0 ? undefined : bases.length === 1 && /^[A-Za-z_]\w*$/.test(bases[0]) ? bases[0] : null;
+    }
+    const ls = m.lastIndexOf("\n", pos) + 1, indent = /^[ \t]*/.exec(m.slice(ls))![0].length;
+    let end = m.length;
+    for (let i = m.indexOf("\n", pos); i >= 0 && i < m.length;) {
+      const le = m.indexOf("\n", i + 1) < 0 ? m.length : m.indexOf("\n", i + 1), line = m.slice(i + 1, le);
+      if (line.trim() && /^[ \t]*/.exec(line)![0].length <= indent) { end = i + 1; break; }
+      i = le < m.length ? le : -1;
+    }
+    ctor = ix.byName.get("__init__")?.find((d) => d.at > pos && d.at < end);
+  } else if (lang === "js" || lang === "php") {
+    const cb = classBrace(m, ix.table, afterName), brace = cb.brace, end = brace >= 0 ? ix.table[brace] : -1;
+    if (end < 0) return null; // a class body that cannot be lined up: not known to be inert
+    // XW33C item 2: `extends X` with no constructor of its own runs X's: followed when X is a class of this file, else
+    // listed (`implements` alone has no constructor to run); a PHP trait (`use T;` in the body) may bring one: listed
+    const ext = /(?:^|[^\w$])extends(?![\w$])/.exec(cb.heritage);
+    if (ext) {
+      let b = cb.heritage.slice(ext.index + ext[0].length);
+      const im = /(?:^|[^\w$])implements(?![\w$])/.exec(b);
+      if (im) b = b.slice(0, im.index);
+      if (b.includes("<")) b = b.slice(0, b.indexOf("<"));
+      b = b.trim();
+      base = /^[A-Za-z_$][\w$]*$/.test(b) ? b : null;
+    }
+    if (lang === "php" && /(?:^|[;{}])[ \t\r\n]*use[ \t]+[\\A-Za-z_]/.test(m.slice(brace, end))) base ??= null;
+    if (lang === "php") ctor = ix.byName.get("__construct")?.find((d) => d.at > brace && d.at < end);
+    else for (let i = brace + 1; i < end; i++) {
+      const c = m[i];
+      if ((c === "(" || c === "[" || c === "{") && ix.table[i] > i) { i = ix.table[i]; continue; }
+      if (c === "c" && m.startsWith("constructor", i) && !/[\w$.]/.test(m[i - 1] ?? "")) {
+        const o = /^constructor[ \t]*\(/.exec(m.slice(i, i + 40));
+        if (o) { ctor = { name: "constructor", at: i, open: i + o[0].length - 1, params: null, body: undefined }; break; }
+      }
+    }
+  } else return "inert"; // Go has no classes; Ruby `Foo.new(..)` is not a call to `Foo(`
+  if (!ctor) {
+    if (base === undefined) return "inert"; // no constructor of its own and no base: nothing runs but field set-up
+    if (base === null || base === name) return null;
+    return classTarget(f, ix, lang, base, depth + 1); // the base's constructor runs (a base not in this file: null, listed)
+  }
+  const body = bodyOf(f, ix, ctor, lang), close = ctor.open >= 0 ? ix.table[ctor.open] : -1;
+  if (!body || close < 0) return ctor; // cannot be lined up: the follower lists a tainted call
+  return /[\w$>\]?)][ \t]*\(|`/.test(f.code.slice(close + 1, body.end)) ? ctor : "inert";
+}
+/** XW33: a module-qualified call (`db.findUser(id)`, `repo.find(uid)`, Go `store.Get(id)`, `Helpers::run(x)`). */
+const QCALL_DOTTED = /(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*){1,8})\.([A-Za-z_]\w*)[ \t]*\(/g;
+const QCALL = /(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*(?:\.|::)[ \t]*([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
+
 function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, masked: string, lang: SinkLang, file: HelperFile): SinkResult {
-  const ix = indexOf(file, lang);
-  if (!ix || ix.byName.size === 0) return own.res;
+  const ix0 = indexOf(file, lang);
+  if (!ix0 && !file.link) return own.res;
+  if ((!ix0 || ix0.byName.size === 0) && !file.link) return own.res;
+  const root: Scope = { file, ix: ix0 ?? EMPTY_IX, x: 0 };
   const R = RULES[lang];
   const out = new Map<SinkKind, SinkHit>(own.res.hits.map((h) => [h.kind, h]));
-  let skipped = own.res.skipped, followed = 0, over = false, work = HELPER_WORK;
+  let skipped = own.res.skipped, followed = 0, over = false, unread = false, work = HELPER_WORK;
   const memo = new Set<string>();
+  /** XW33: the definitions a call names, in the scope's own file, else through its imports into another project file
+   *  (a barrel / re-export is one more hop). "unresolved" / "over_budget": listed when the call carries input. */
+  const lookup = (name: string, sc: Scope, ns?: string): { defs: HelperDef[]; sc: Scope }[] | "unresolved" | "over_budget" | undefined => {
+    if (ns === undefined) { const l = sc.ix.byName.get(name); if (l) return [{ defs: l, sc }]; }
+    const go = (f: HelperFile, n: string, q: string | undefined, x: number, seen: Set<string>): { defs: HelperDef[]; sc: Scope }[] | "unresolved" | "over_budget" | undefined => {
+      const ln = f.link?.(n, q);
+      if (ln === undefined || ln === "unresolved" || ln === "over_budget") return ln;
+      if (x + 1 > MAX_XFILE_DEPTH) return "over_budget";
+      const found: { defs: HelperDef[]; sc: Scope }[] = [];
+      let types = 0;
+      for (const t of ln) {
+        const key = `${fileId(t.file)}:${t.name}`;
+        if (seen.has(key)) continue; // an import cycle: each file + name is looked at once
+        seen.add(key);
+        const tix = indexOf(t.file, lang);
+        if (!tix) return "unresolved"; // too large or unreadable: listed
+        const l = tix.byName.get(t.name);
+        if (l) { found.push({ defs: l, sc: { file: t.file, ix: tix, x: x + 1 } }); continue; }
+        // a class / type of that name (`MyForm(request.POST)`, `new User(body)`): a type, or a class whose constructor
+        // makes no call, is inert; a constructor that makes calls is followed like a helper (XW33 item 7)
+        const ct = classTarget(t.file, tix, lang, t.name);
+        if (ct === "inert") { types++; continue; }
+        if (ct) { found.push({ defs: [ct], sc: { file: t.file, ix: tix, x: x + 1 } }); continue; }
+        // not defined there: re-exported from yet another file (`export { f } from ./impl`), else unreadable here
+        // (`export const f = () => ..`, `exports.f = ..`): listed
+        const r = go(t.file, t.name, undefined, x + 1, seen);
+        if (r === undefined) return "unresolved";
+        if (typeof r === "string") return r;
+        found.push(...r);
+      }
+      if (!found.length && types) return undefined;
+      return found.length ? found : "unresolved"; // a re-export loop, or nothing to read: listed
+    };
+    return go(sc.file, name, ns, sc.x, new Set());
+  };
   const merge = (h: SinkHit) => {
     const guardAt = h.kind === "ssrf" ? own.ctx.ssrfHintAt : h.kind === "path_traversal" ? own.ctx.pathHintAt : -1;
     const hit: SinkHit = guardAt >= 0 ? { kind: h.kind, weak: true, guardAt } : h.weak ? { kind: h.kind, weak: true } : { kind: h.kind };
@@ -1492,18 +2009,49 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     if (!cur || (cur.weak && !hit.weak)) out.set(h.kind, hit);
   };
   const reads = (d: HelperDef, hCode: string, hMasked: string) => (d.reads ??= readsRequest(hCode, hMasked, R, lang));
-  const namesHelper = (t: string) => { for (const m of t.matchAll(/[A-Za-z_$][\w$]*([!?])?/g)) if (ix.byName.has(m[0]) || (m[1] && ix.byName.has(m[0].slice(0, -1)))) return true; return false; };
-  const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table) => {
-    for (const m of bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL)) {
+  const namesHelper = (t: string, sc: Scope) => { for (const m of t.matchAll(/[A-Za-z_$][\w$]*([!?])?/g)) if (sc.ix.byName.has(m[0]) || (m[1] && sc.ix.byName.has(m[0].slice(0, -1))) || sc.file.link?.(m[0]) !== undefined) return true; return false; };
+  /** XW33: a call into another file that cannot be followed: listed when it carries input */
+  const notFollowed = (r: "unresolved" | "over_budget", ctx: HandlerCtx, bodyCode: string, bodyMasked: string, open: number, end: number) => {
+    const e = end > open ? end : Math.min(bodyMasked.length, open + 4000);
+    if (ctx.carries({ code: bodyCode.slice(open, e), masked: bodyMasked.slice(open, e) })) { if (r === "unresolved") unread = true; else over = true; }
+  };
+  const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table, sc: Scope = root) => {
+    const ix = sc.ix;
+    // 0.2.9 item 10 (XW24): C# calls qualified by a type or a receiver (`Svc.Ping()`, `_svc?.RunPing(h)`,
+    // `global::Svc.RunPing(h)`) to a same-file name are followed like bare ones (CALL skips a name after a `.`); an
+    // unrelated `obj.Ping()` that shares the name is followed too (fail closed)
+    const callMatches: Iterable<CallSite | RegExpMatchArray> = lang === "dotnet" ? csCallSites(bodyMasked) : bodyMasked.matchAll(lang === "php" ? CALL_PHP : CALL);
+    /** XW35: where each handled C# call's name starts (past a `this .` prefix). XW35B (item 5): recorded only once the
+     *  call is processed or a declaration is confirmed, so a skipped call is never counted as handled */
+    const csCallAt = lang === "dotnet" ? new Set<number>() : null;
+    let at = -1;
+    for (const m of callMatches) {
       if (work < 0) return;
-      const defs = ix.byName.get(m[1]);
-      if (!defs) continue;
+      if (csCallAt) {
+        // one visit per call site: `this. RunPing(h)` lines up under CALL, CALL_QUAL_CS and CALL_GEN_CS alike
+        at = m.index! + (/^(?:this\s*\.\s*|self\.|\$this->|self::|static::|cls\.)/.exec(m[0])?.[0].length ?? 0);
+        if (csCallAt.has(at)) continue;
+      }
+      let defs = ix.byName.get(m[1]);
+      let groups: { defs: HelperDef[]; sc: Scope }[] | null = defs ? [{ defs, sc }] : null;
+      if (!defs) {
+        // XW33: a name imported from another project file (never `this.x(` / `self.x(`: a method of this file's type)
+        if (!sc.file.link || /^(?:self\.|this\s*\.|\$this->|self::|static::|cls\.)/.test(m[0])) continue;
+        const r = lookup(m[1], sc);
+        if (r === undefined) continue;
+        if (typeof r === "string") { const open = m.index! + m[0].length - 1; work -= 1; notFollowed(r, ctx, bodyCode, bodyMasked, open, table[open]); csCallAt?.add(at); continue; }
+        groups = r; defs = r[0]?.defs;
+        if (!defs) continue;
+      }
       // a declaration, not a call: `def ping(`, `fun ping(`, `function ping(`, or a Java / C# `String ping(`
       const pre = bodyMasked.slice(Math.max(0, m.index! - 40), m.index!);
       if (/(?:^|[^\w$])(?:def|fn|func|function|fun)[ \t]+$/.test(pre)) continue;
       const word = /([A-Za-z_]\w*[>\]?]?)[ \t]+$/.exec(pre)?.[1];
-      if (word && (lang === "jvm" || lang === "dotnet") && !CALL_WORDS.has(word)) continue;
       const open = m.index! + m[0].length - 1, end = table[open];
+      if (word && (lang === "jvm" || lang === "dotnet") && !CALL_WORDS.has(word) && !(csCallAt && CS_QUERY_WORDS.has(word))) {
+        if (csCallAt && csDeclared(bodyMasked, table, open)) csCallAt.add(at);
+        continue;
+      }
       // the work budget is charged before the arguments are read
       work -= 1 + (end > open ? end - open : Math.min(4000, bodyMasked.length - open));
       if (work < 0) { over = true; return; }
@@ -1512,9 +2060,69 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         // arguments that cannot be read: if the call's text carries input, the route is not fully checked
         const e = Math.min(bodyMasked.length, open + 4000);
         if (ctx.carries({ code: bodyCode.slice(open, e), masked: bodyMasked.slice(open, e) })) over = true;
+        csCallAt?.add(at);
         continue;
       }
-      if (site(defs, args, ctx, depth)) return;
+      for (const g of groups!) if (site(g.defs, args, ctx, depth, g.sc)) return;
+      csCallAt?.add(at);
+    }
+    // XW35 (0.2.9 items 11 + 24): a same-file helper name followed by `(` or `<` that no call pattern lined up (a
+    // comparison before a generic call `n < Gen<string>(h)`, white space, line breaks or generic arguments past the
+    // patterns' bounds, `RunPing⏎(h)`): its statement is listed when it carries input, never silent. XW35B (item 3): the
+    // statement runs from the name's `(` / `<` to a top-level `;` or an unmatched closer, jumping balanced (…) […] {…}
+    // groups (bracket table: linear); a statement past the cap lists the route (fail closed)
+    if (csCallAt && !over) for (const m of bodyMasked.matchAll(NAME_CALLISH_CS)) {
+      if (work < 0) return;
+      if (csCallAt.has(m.index!) || !ix.byName.has(m[1])) continue;
+      // XW35C (review item 6): a definition's own header that no call pattern lines up (`string Run⏎    (string host)`,
+      // a long blank run or a comment before `(` / `<`): a type word before it, `(` lined up by csDefOpen and a body
+      // after it is a confirmed declaration, never a statement (a misread call such as `ok? Run⏎(h) : ""` has no body).
+      // A followed helper's text starts at its own name (index 0, no type word in view): the same body check applies
+      const w = /([A-Za-z_]\w*[>\]?]?)[ \t]+$/.exec(bodyMasked.slice(Math.max(0, m.index! - 40), m.index!))?.[1];
+      if (w ? !CALL_WORDS.has(w) && !NOT_NAME.has(w) && !CS_QUERY_WORDS.has(w) : m.index === 0) {
+        const o = csDefOpen(bodyMasked, m.index! + m[1].length);
+        if (o >= 0 && csDeclared(bodyMasked, table, o)) continue;
+      }
+      const from = m.index! + m[0].length - 1;
+      const cap = Math.min(bodyMasked.length, from + 4000);
+      let e = from;
+      for (; e < cap; e++) {
+        const c = bodyMasked[e];
+        if ((c === "(" || c === "[" || c === "{") && table[e] > e) { e = table[e]; continue; }
+        if (c === ";" || c === ")" || c === "]" || c === "}") break;
+      }
+      work -= 1 + (Math.min(e, cap) - from);
+      if (work < 0) { over = true; return; }
+      if (e >= cap && (e > cap || cap < bodyMasked.length)) { over = true; break; }
+      if (ctx.carries({ code: bodyCode.slice(m.index!, e), masked: bodyMasked.slice(m.index!, e) })) { over = true; break; }
+    }
+    // XW33: a module-qualified call into another project file (`db.findUser(id)`, `from . import repo; repo.find(uid)`)
+    if (sc.file.link && sc.file.nsNames?.size) for (const m of bodyMasked.matchAll(QCALL)) {
+      if (work < 0) return;
+      if (!sc.file.nsNames.has(m[1])) continue;
+      const open = m.index! + m[0].length - 1, end = table[open];
+      work -= 1 + (end > open ? end - open : Math.min(4000, bodyMasked.length - open));
+      if (work < 0) { over = true; return; }
+      const r = lookup(m[2], sc, m[1]);
+      if (r === undefined) continue;
+      if (typeof r === "string") { notFollowed(r, ctx, bodyCode, bodyMasked, open, end); continue; }
+      const args = end > open ? callArgs(bodyCode, bodyMasked, open, table) : null;
+      if (!args) { notFollowed("over_budget", ctx, bodyCode, bodyMasked, open, end); continue; }
+      for (const g of r) if (site(g.defs, args, ctx, depth, g.sc)) return;
+    }
+    // XW33 item 3: a call through a dotted module name (`import app.net` then `app.net.run_ping(h)`)
+    if (lang === "python" && sc.file.link && sc.file.nsNames?.size) for (const m of bodyMasked.matchAll(QCALL_DOTTED)) {
+      if (work < 0) return;
+      if (!sc.file.nsNames.has(m[1])) continue;
+      const open = m.index! + m[0].length - 1, end = table[open];
+      work -= 1 + (end > open ? end - open : Math.min(4000, bodyMasked.length - open));
+      if (work < 0) { over = true; return; }
+      const r = lookup(m[2], sc, m[1]);
+      if (r === undefined) continue;
+      if (typeof r === "string") { notFollowed(r, ctx, bodyCode, bodyMasked, open, end); continue; }
+      const args = end > open ? callArgs(bodyCode, bodyMasked, open, table) : null;
+      if (!args) { notFollowed("over_budget", ctx, bodyCode, bodyMasked, open, end); continue; }
+      for (const g of r) if (site(g.defs, args, ctx, depth, g.sc)) return;
     }
     // XW12 item 3: a Ruby call without brackets at a statement start (`run_ping params[:h]`)
     // 0.2.9 item 7: then along a chain of bare calls (`puts run_ping h`, `if run_ping h`), each hop past the last
@@ -1532,8 +2140,11 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         work -= 1 + (from - hop);
         if (work < 0) { over = true; return; }
         if (from > walked) walked = from;
-        const defs = ix.byName.get(name);
-        if (defs) {
+        // XW33 item 6: a name from a require_relative file is followed too; one that cannot be read is listed
+        const own = ix.byName.get(name);
+        let groups: { defs: HelperDef[]; sc: Scope }[] | null = own ? [{ defs: own, sc }] : null, miss: "unresolved" | "over_budget" | null = null;
+        if (!own && sc.file.link) { const r = lookup(name, sc); if (Array.isArray(r)) groups = r; else if (typeof r === "string") miss = r; }
+        if (groups || miss) {
           const amb = { from: -1, to: -1 };
           const to = rubyArgsEnd(bodyMasked, table, from, bodyCode, amb);
           work -= 1 + (to > from ? to - from : Math.min(MULTI_CHARS, bodyMasked.length - from));
@@ -1552,7 +2163,8 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
             else if (c === ",") { args.push({ code: bodyCode.slice(s, i), masked: bodyMasked.slice(s, i) }); s = i + 1; }
           }
           if (bodyMasked.slice(s, to).trim()) args.push({ code: bodyCode.slice(s, to), masked: bodyMasked.slice(s, to) });
-          if (site(defs, args, ctx, depth)) return;
+          if (miss) { if (ctx.carries({ code: bodyCode.slice(from, to), masked: bodyMasked.slice(from, to) })) { if (miss === "unresolved") unread = true; else over = true; } }
+          else for (const g of groups!) if (site(g.defs, args, ctx, depth, g.sc)) return;
         }
         RUBY_NEXT.lastIndex = from;
         const n = RUBY_NEXT.exec(bodyMasked);
@@ -1564,11 +2176,14 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     // carries input (never parsed further)
     if (lang === "ruby") for (const m of bodyMasked.matchAll(RUBY_AMBIG)) {
       if (work < 0) return;
-      if (!ix.byName.has(m[1])) continue;
+      // XW33 item 6: a name from a require_relative file too (listed as unread when it cannot be read)
+      let kind: "over" | "unread" | null = ix.byName.has(m[1]) ? "over" : null;
+      if (!kind && sc.file.link) { const r = lookup(m[1], sc); kind = r === undefined ? null : r === "unresolved" ? "unread" : "over"; }
+      if (!kind) continue;
       const from = m.index! + m[0].length, nl = bodyMasked.indexOf("\n", from), e = Math.min(nl < 0 ? bodyMasked.length : nl, from + MULTI_CHARS);
       work -= 1 + (e - from);
       if (work < 0) { over = true; return; }
-      if (ctx.carries({ code: bodyCode.slice(from, e), masked: bodyMasked.slice(from, e) })) over = true;
+      if (ctx.carries({ code: bodyCode.slice(from, e), masked: bodyMasked.slice(from, e) })) { if (kind === "unread") unread = true; else over = true; }
     }
     // XW12 item 2: a call inside a string template (`"${ping(h)}"`, `"#{ping(h)}"`, `f"{ping(h)}"`) is read as code
     for (const t of templates(bodyCode, bodyMasked, lang)) {
@@ -1577,13 +2192,14 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (work < 0) { over = true; return; }
       // XW21 item b: unsure text fails closed even with no visible input: one that reads the request or names ANY
       // same-file helper (`Svc.Ping()` may read Request.Query itself) lists the route (its masked text is its raw text)
-      if (t.unsure) { if (ctx.carries(t) || namesHelper(t.code)) over = true; continue; }
-      visit(t.code, t.masked, ctx, depth, bracketTable(t.masked));
+      if (t.unsure) { if (!over && (ctx.carries(t) || namesHelper(t.code, sc))) over = true; continue; }
+      visit(t.code, t.masked, ctx, depth, bracketTable(t.masked), sc);
       if (work < 0) return;
     }
   };
   /** one call site: the same-file definitions of its name and its arguments; true = out of work (stop). */
-  const site = (defs: HelperDef[], args: Call["args"], ctx: HandlerCtx, depth: number): boolean => {
+  const site = (defs: HelperDef[], args: Call["args"], ctx: HandlerCtx, depth: number, sc: Scope): boolean => {
+    const file = sc.file, ix = sc.ix, fid = fileId(file);
     {
       const tainted = args.map((a) => ctx.carries(a));
       const anyTaint = tainted.some(Boolean);
@@ -1598,7 +2214,9 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       // interface or abstract method) only when nothing else is there
       // an argument unpacked at the call (`*xs`, `**kw`, `...xs`, Go `xs...`): which parameter takes it is unknown
       const spread = args.map((a) => (lang === "js" || lang === "php" ? /^\s*\.\.\./ : lang === "go" ? /\.\.\.\s*$/ : lang === "python" || lang === "ruby" || lang === "jvm" ? /^\s*\*/ : /$^/).test(a.masked));
-      const fits = (d: HelperDef) => { const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean) || rkey.some((k) => k !== undefined) || spread.some(Boolean); };
+      // XW35C item 8: a C# definition whose parameter list cannot be lined up (open -1) fits any call, so a readable
+      // harmless overload never filters it out: it stays a candidate and a tainted call to it is listed (never silent)
+      const fits = (d: HelperDef) => { if (lang === "dotnet" && d.open < 0) return true; const p = paramsOf(file, ix, d, lang); return p.variadic || args.length <= p.names.length || kws.some(Boolean) || rkey.some((k) => k !== undefined) || spread.some(Boolean); };
       let cands = defs.length === 1 ? defs : defs.filter(fits);
       // XW10 item 12: drop only candidates that certainly have no body (an interface / abstract declaration), and only
       // when another one is left; a body that merely cannot be lined up stays, so a tainted call to it is listed
@@ -1652,7 +2270,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         const dv = fed.size ? defaultsOf(file, ix, d, lang) : null;
         if (dv?.unsure) over = true; // an interpolated default that cannot be lined up: listed
         if (dv) {
-          const dkey = `${d.at}:=${[...fed].sort().join(",")}`;
+          const dkey = `${fid}:${d.at}:=${[...fed].sort().join(",")}`;
           if (!memo.has(dkey)) {
             if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) over = true;
             else {
@@ -1663,7 +2281,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
                 const r = sinksOnce(dv.code, dv.masked, lang, [...fed], 0, own.ctx.mode);
                 for (const h of r.res.hits) merge(h);
                 if (r.res.skipped && !skipped) skipped = r.res.skipped;
-                visit(dv.code, dv.masked, r.ctx, depth + 1);
+                visit(dv.code, dv.masked, r.ctx, depth + 1, undefined, sc);
                 if (work < 0) return true;
               }
             }
@@ -1683,20 +2301,21 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         if ((lang === "jvm" || lang === "dotnet") && body.brace >= 0 && (d.inert ??= !/[\w$>\]?)][ \t]*\(|`/.test(file.code.slice(body.brace + 1, body.end - 1)))) continue;
         const hCode = file.code.slice(body.start, body.end), hMasked = file.masked.slice(body.start, body.end);
         if (fed.size === 0 && !reads(d, hCode, hMasked)) continue;
-        const key = `${d.at}:${[...fed].sort().join(",")}`;
+        const key = `${fid}:${d.at}:${[...fed].sort().join(",")}`;
         if (memo.has(key)) continue;
         if (depth >= MAX_HELPER_DEPTH || followed >= MAX_HELPERS) { over = true; continue; }
         memo.add(key); followed++;
         const r = sinksOnce(hCode, hMasked, lang, [...fed], 0, own.ctx.mode);
         for (const h of r.res.hits) merge(h);
         if (r.res.skipped && !skipped) skipped = r.res.skipped;
-        visit(hCode, hMasked, r.ctx, depth + 1);
+        visit(hCode, hMasked, r.ctx, depth + 1, undefined, sc);
         if (work < 0) return true;
       }
     }
     return false;
   };
-  visit(code, masked, own.ctx, 0);
+  visit(code, masked, own.ctx, 0, own.ctx.table, root);
+  if (unread && !skipped) skipped = "calls_unread";
   if (over && !skipped) skipped = "over_budget";
   return { hits: [...out.values()], ...(skipped ? { skipped } : {}) };
 }

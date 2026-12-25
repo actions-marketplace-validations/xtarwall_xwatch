@@ -2,9 +2,10 @@
  * Azure Resource Manager: ARM JSON templates and Bicep (bicep.ts turns Bicep into the same resource list). ARM
  * expressions ("[parameters('x')]") are references, never evaluated. Child resources get their full type
  * (parent/child). The Front Door WAF finding is concluded per file only when no security policy is declared in it.
+ * The checks read with the null-aware field / fieldCI: an explicit null (ARM JSON null, Bicep `null`) is unset.
  */
 import { Ctx, secretInMap, secretInPairs } from "./ctx.ts";
-import { Budget, DepthExceeded, MAX_DEPTH, adminPortIn, get, getCI, isAnySource, isTrue, items, jsonLineOf, portRange, str, strs, type Value } from "./model.ts";
+import { Budget, DepthExceeded, MAX_DEPTH, adminPortIn, field, fieldCI, get, getCI, isAnySource, isTrue, items, jsonLineOf, portRange, str, strs, type Value } from "./model.ts";
 
 export interface ArmResource { type: string; name: string; props: Value | undefined; line: number; body: Value }
 
@@ -57,47 +58,47 @@ export function checkArm(resources: ArmResource[], ctx: Ctx): void {
     const name = `${r.type} ${r.name}`;
     switch (r.type) {
       case "microsoft.storage/storageaccounts":
-        if (isTrue(getCI(p, "allowBlobPublicAccess"))) ctx.hit("XW-IAC-PUBLIC-STORAGE", lineIn(getCI(p, "allowBlobPublicAccess"), r), name, "allowBlobPublicAccess");
+        if (isTrue(fieldCI(p, "allowBlobPublicAccess"))) ctx.hit("XW-IAC-PUBLIC-STORAGE", lineIn(fieldCI(p, "allowBlobPublicAccess"), r), name, "allowBlobPublicAccess");
         break;
       case "microsoft.storage/storageaccounts/blobservices/containers": {
-        const pa = (str(getCI(p, "publicAccess")) ?? "").toLowerCase();
-        if (pa === "blob" || pa === "container") ctx.hit("XW-IAC-PUBLIC-STORAGE", lineIn(getCI(p, "publicAccess"), r), name, `publicAccess ${pa}`);
+        const pa = (str(fieldCI(p, "publicAccess")) ?? "").toLowerCase();
+        if (pa === "blob" || pa === "container") ctx.hit("XW-IAC-PUBLIC-STORAGE", lineIn(fieldCI(p, "publicAccess"), r), name, `publicAccess ${pa}`);
         break;
       }
       case "microsoft.network/networksecuritygroups":
-        for (const rule of items(getCI(p, "securityRules"))) nsgRule(getCI(rule, "properties"), ctx, r, name);
+        for (const rule of items(fieldCI(p, "securityRules"))) nsgRule(fieldCI(rule, "properties"), ctx, r, name);
         break;
       case "microsoft.network/networksecuritygroups/securityrules":
         nsgRule(p, ctx, r, name);
         break;
       case "microsoft.authorization/roledefinitions":
-        for (const perm of items(getCI(p, "permissions"))) {
-          if (strs(getCI(perm, "actions")).includes("*")) { ctx.hit("XW-IAC-WILDCARD-IAM", lineIn(getCI(perm, "actions"), r), name, "actions *"); break; }
+        for (const perm of items(fieldCI(p, "permissions"))) {
+          if (strs(fieldCI(perm, "actions")).includes("*")) { ctx.hit("XW-IAC-WILDCARD-IAM", lineIn(fieldCI(perm, "actions"), r), name, "actions *"); break; }
         }
         break;
       case "microsoft.sql/servers/databases/transparentdataencryption":
-        if ((str(getCI(p, "state")) ?? "").toLowerCase() === "disabled") ctx.hit("XW-IAC-UNENCRYPTED-DATA", r.line, name, "transparent data encryption disabled");
+        if ((str(fieldCI(p, "state")) ?? "").toLowerCase() === "disabled") ctx.hit("XW-IAC-UNENCRYPTED-DATA", r.line, name, "transparent data encryption disabled");
         break;
       case "microsoft.network/applicationgateways": {
-        const tier = (str(get(getCI(p, "sku"), "tier")) ?? "").toLowerCase();
-        const hasWaf = tier.startsWith("waf") || !!getCI(p, "webApplicationFirewallConfiguration") || !!getCI(p, "firewallPolicy");
-        const isPublic = items(getCI(p, "frontendIPConfigurations")).some((f) => !!get(getCI(f, "properties"), "publicIPAddress"));
+        const tier = (str(field(fieldCI(p, "sku"), "tier")) ?? "").toLowerCase();
+        const hasWaf = tier.startsWith("waf") || !!fieldCI(p, "webApplicationFirewallConfiguration") || !!fieldCI(p, "firewallPolicy");
+        const isPublic = items(fieldCI(p, "frontendIPConfigurations")).some((f) => !!field(fieldCI(f, "properties"), "publicIPAddress"));
         if (isPublic && !hasWaf) ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, name, "application gateway");
         break;
       }
       case "microsoft.cdn/profiles": {
-        const sku = (str(get(getCI(r.body, "sku"), "name")) ?? "").toLowerCase();
+        const sku = (str(field(fieldCI(r.body, "sku"), "name")) ?? "").toLowerCase();
         if (FRONT_DOOR_SKUS.has(sku) && !types.has("microsoft.cdn/profiles/securitypolicies")) ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, name, "Front Door with no security policy");
         break;
       }
       case "microsoft.network/frontdoors": {
-        const eps = items(getCI(p, "frontendEndpoints"));
-        if (eps.length && eps.every((e) => !get(getCI(e, "properties"), "webApplicationFirewallPolicyLink"))) ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, name, "Front Door with no WAF policy link");
+        const eps = items(fieldCI(p, "frontendEndpoints"));
+        if (eps.length && eps.every((e) => !field(fieldCI(e, "properties"), "webApplicationFirewallPolicyLink"))) ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, name, "Front Door with no WAF policy link");
         break;
       }
       case "microsoft.web/sites": {
-        const l = secretInPairs(get(getCI(p, "siteConfig"), "appSettings"));
-        if (l) ctx.hit("XW-IAC-PLAIN-SECRET", lineIn(get(getCI(p, "siteConfig"), "appSettings"), r, l), name, `in ${r.type}.siteConfig.appSettings`);
+        const l = secretInPairs(field(fieldCI(p, "siteConfig"), "appSettings"));
+        if (l) ctx.hit("XW-IAC-PLAIN-SECRET", lineIn(field(fieldCI(p, "siteConfig"), "appSettings"), r, l), name, `in ${r.type}.siteConfig.appSettings`);
         break;
       }
       case "microsoft.web/sites/config": {
@@ -107,9 +108,9 @@ export function checkArm(resources: ArmResource[], ctx: Ctx): void {
         break;
       }
       case "microsoft.app/containerapps":
-        for (const c of items(get(getCI(p, "template"), "containers"))) {
-          const l = secretInPairs(getCI(c, "env"));
-          if (l) { ctx.hit("XW-IAC-PLAIN-SECRET", lineIn(getCI(c, "env"), r, l), name, `in ${r.type}.template.containers.env`); break; }
+        for (const c of items(field(fieldCI(p, "template"), "containers"))) {
+          const l = secretInPairs(fieldCI(c, "env"));
+          if (l) { ctx.hit("XW-IAC-PLAIN-SECRET", lineIn(fieldCI(c, "env"), r, l), name, `in ${r.type}.template.containers.env`); break; }
         }
         break;
     }
@@ -124,14 +125,14 @@ function lineIn(v: Value | undefined, r: ArmResource, l?: number): number {
 
 function nsgRule(p: Value | undefined, ctx: Ctx, r: ArmResource, name: string): void {
   if (!p) return;
-  if ((str(getCI(p, "direction")) ?? "").toLowerCase() !== "inbound" || (str(getCI(p, "access")) ?? "").toLowerCase() !== "allow") return;
-  const src = [...strs(getCI(p, "sourceAddressPrefix")), ...strs(getCI(p, "sourceAddressPrefixes"))];
+  if ((str(fieldCI(p, "direction")) ?? "").toLowerCase() !== "inbound" || (str(fieldCI(p, "access")) ?? "").toLowerCase() !== "allow") return;
+  const src = [...strs(fieldCI(p, "sourceAddressPrefix")), ...strs(fieldCI(p, "sourceAddressPrefixes"))];
   if (!src.some(isAnySource)) return;
-  const proto = (str(getCI(p, "protocol")) ?? "*").toLowerCase();
+  const proto = (str(fieldCI(p, "protocol")) ?? "*").toLowerCase();
   if (proto !== "*" && proto !== "tcp") return;
-  for (const s of [...strs(getCI(p, "destinationPortRange")), ...strs(getCI(p, "destinationPortRanges"))]) {
+  for (const s of [...strs(fieldCI(p, "destinationPortRange")), ...strs(fieldCI(p, "destinationPortRanges"))]) {
     const rg = portRange(s);
     const port = rg ? adminPortIn(rg[0], rg[1]) : undefined;
-    if (port !== undefined) { ctx.hit("XW-IAC-OPEN-ADMIN-PORT", lineIn(getCI(p, "sourceAddressPrefix") ?? getCI(p, "destinationPortRange"), r), name, `port ${port}`); return; }
+    if (port !== undefined) { ctx.hit("XW-IAC-OPEN-ADMIN-PORT", lineIn(fieldCI(p, "sourceAddressPrefix") ?? fieldCI(p, "destinationPortRange"), r), name, `port ${port}`); return; }
   }
 }
