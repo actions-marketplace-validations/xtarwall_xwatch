@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Infrastructure (last fix round, fail closed): a Pulumi password URL with an interpolated user and a literal password
+  (`${user}:literalpw@host`) is a plain secret, while one whose password is only an interpolation stays quiet. The
+  strings inside a parsed policy or container-definitions JSON get the same mixed-value secret check (a password URL
+  around a resolved host in an ECS environment is found; a part-literal value under a secret name is listed). No-WAF and
+  NetworkPolicy not-concluded entries each have their own share, so unread types never push them out. ARM and Bicep
+  checks treat an explicit `null` as unset: `firewallPolicy`, `webApplicationFirewallConfiguration` or
+  `webApplicationFirewallPolicyLink: null` is no WAF, and `publicIPAddress: null` is not a public front end.
 - Infrastructure (second fix round, fail closed): a Pulumi `get:` counts as a lookup only when it holds a non-empty
   `id`; any other `get:` is checked as declared and listed. `fn::secret` around a policy or container-definitions JSON
   string with `${...}` is unwrapped and parsed (a public policy or a literal key inside is found), and a string mixing
