@@ -2048,6 +2048,8 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
 /** XW33: a module-qualified call (`db.findUser(id)`, `repo.find(uid)`, Go `store.Get(id)`, `Helpers::run(x)`). */
 const QCALL_DOTTED = /(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*){1,8})\.([A-Za-z_]\w*)[ \t]*\(/g;
 const QCALL = /(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*(?:\.|::)[ \t]*([A-Za-z_$][\w$]*[!?]?)\s*\(/g;
+/** XW37C: C# also calls an injected field through `this.` and `?.` (`this._svc.Run(h)`, `_svc?.Run(h)`, `this._svc?.Run(h)`) */
+const QCALL_CS = /(?<![\w$.>:])(?:this[ \t]*\.[ \t]*)?([A-Za-z_$][\w$]*)[ \t]*(?:\??\.|::)[ \t]*([A-Za-z_$][\w$]*)\s*\(/g;
 
 function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, masked: string, lang: SinkLang, file: HelperFile): SinkResult {
   const ix0 = indexOf(file, lang);
@@ -2199,7 +2201,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (ctx.carries({ code: bodyCode.slice(m.index!, e), masked: bodyMasked.slice(m.index!, e) })) { over = true; break; }
     }
     // XW33: a module-qualified call into another project file (`db.findUser(id)`, `from . import repo; repo.find(uid)`)
-    if (sc.file.link && sc.file.nsNames?.size) for (const m of bodyMasked.matchAll(QCALL)) {
+    if (sc.file.link && sc.file.nsNames?.size) for (const m of bodyMasked.matchAll(lang === "dotnet" ? QCALL_CS : QCALL)) {
       if (work < 0) return;
       if (!sc.file.nsNames.has(m[1])) continue;
       const open = m.index! + m[0].length - 1, end = table[open];

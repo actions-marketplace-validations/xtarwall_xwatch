@@ -45,6 +45,36 @@ export function declaredNames(masked: string): Set<string> {
   return out;
 }
 
+/** XW37C (review item 7, HIGH): the heritage clause of each C# `class|struct|record Name<…>(…) : Bases {|;`, read by a
+ *  hand scanner (the old single regex had three adjacent blank runs around its optional groups: cubic on a long blank
+ *  run). One regex with a single blank run finds the keyword and name; every later step is bounded or skips one blank
+ *  run that ends at the first non-blank, so the whole text is linear. */
+const CS_HERITAGE_KW = /(?<![\w$.])(?:class|struct|record)[ \t]+([A-Za-z_]\w*)/g;
+export function csHeritages(t: string): string[] {
+  const out: string[] = [];
+  const blanks = (i: number, nl: boolean) => {
+    for (let c = t[i]; c === " " || c === "\t" || (nl && (c === "\r" || c === "\n")); c = t[++i]);
+    return i;
+  };
+  /** the index of `close` after `open` at i, within `lim` characters, with none of `bad` before it; -1 otherwise */
+  const group = (i: number, close: string, lim: number, bad: string) => {
+    for (let j = i + 1, e = Math.min(t.length, i + 1 + lim); j < e; j++) { const c = t[j]; if (c === close) return j; if (bad.includes(c)) return -1; }
+    return -1;
+  };
+  for (const m of t.matchAll(CS_HERITAGE_KW)) {
+    let i = blanks(m.index! + m[0].length, false);
+    if (t[i] === "<") { const e = group(i, ">", 201, "<{};"); if (e < 0) continue; i = blanks(e + 1, false); }
+    if (t[i] === "(") { const e = group(i, ")", 401, "({};"); if (e < 0) continue; i = e + 1; }
+    i = blanks(i, true);
+    if (t[i] !== ":") continue;
+    const s = i + 1;
+    let e = s;
+    for (const lim = Math.min(t.length, s + 400); e < lim && t[e] !== "{" && t[e] !== ";"; e++);
+    if (e > s && (t[e] === "{" || t[e] === ";")) out.push(t.slice(s, e));
+  }
+  return out;
+}
+
 export interface Linker {
   /** add `link` / `nsNames` to a prepared file (lazily parsed on first use). */
   attach(hf: HelperFile, path: string, lang: SinkLang): void;
@@ -291,7 +321,6 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
    *  be read): a type missing from it may still be a project type */
   let csPartial = false;
   const CS_TYPE = /(?<![\w$.])(?:class|struct|record|interface|enum)(?=[ \t]+([A-Za-z_]\w*))/g;
-  const CS_HERITAGE = /(?<![\w$.])(?:class|struct|record)[ \t]+[A-Za-z_]\w*[ \t]*(?:<[^<>{};]{0,200}>)?[ \t]*(?:\([^(){};]{0,400}\))?[ \t\r\n]*:([^{;]{1,400})[{;]/g;
   const push = (map: Map<string, string[]>, k: string, p: string) => { let l = map.get(k); if (!l) map.set(k, (l = [])); if (l[l.length - 1] !== p) l.push(p); };
   const csTypeFiles = (name: string): string[] | undefined => {
     if (!csTypes) {
@@ -304,13 +333,13 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         if (t === undefined) { csPartial = true; continue; }
         work -= t.length;
         for (const m of t.matchAll(CS_TYPE)) push(csTypes, m[1], p);
-        for (const m of t.matchAll(CS_HERITAGE)) for (const b of m[1].replace(/<[^<>]*>/g, "").split(",")) { const bn = /([A-Za-z_]\w*)\s*$/.exec(b.replace(/\bwhere\b[\s\S]*$/, ""))?.[1]; if (bn) push(csImpl, bn, p); }
+        for (const h of csHeritages(t)) for (const b of h.replace(/<[^<>]*>/g, "").split(",")) { const bn = /([A-Za-z_]\w*)\s*$/.exec(b.replace(/\bwhere\b[\s\S]*$/, ""))?.[1]; if (bn) push(csImpl, bn, p); }
       }
     }
     return csTypes.get(name);
   };
   /** framework / BCL types a C# file names without declaring them (never taken for a project type the table missed) */
-  const CS_FRAMEWORK = new Set("Console Math Convert String Int16 Int32 Int64 UInt32 UInt64 Byte Char Boolean Decimal Double Single Object Guid DateTime DateTimeOffset DateOnly TimeOnly TimeSpan Path File Directory FileInfo DirectoryInfo Process ProcessStartInfo Task ValueTask Enumerable Queryable Encoding Regex Environment JsonSerializer JsonConvert JsonDocument Uri HttpUtility WebUtility Activator Array Enum Buffer BitConverter Debug Trace Thread Interlocked Results TypedResults StatusCodes Request Response HttpContext User Url ModelState Assembly Type Nullable Random Stream StringBuilder Marshal Lazy Tuple ValueTuple KeyValuePair List Dictionary HashSet Queue Stack ImmutableArray Ensure Assert ArgumentNullException ArgumentException ArgumentOutOfRangeException ObjectDisposedException InvalidOperationException Base64Url SHA256 SHA1 MD5 HMACSHA256 RandomNumberGenerator Aes RSA CultureInfo StringComparer Comparer EqualityComparer Expression Parallel Monitor Volatile GC Unsafe MemoryMarshal Span ReadOnlySpan Memory HttpClient Logger LoggerFactory Options Configuration Services Ok BadRequest NotFound Content Json View Redirect".split(" "));
+  const CS_FRAMEWORK = new Set("Console Math Convert String Int16 Int32 Int64 UInt32 UInt64 Byte Char Boolean Decimal Double Single Object Guid DateTime DateTimeOffset DateOnly TimeOnly TimeSpan Path File Directory FileInfo DirectoryInfo Process ProcessStartInfo Task ValueTask Enumerable Queryable Encoding Regex Environment JsonSerializer JsonConvert JsonDocument Uri HttpUtility WebUtility Activator Array Enum Buffer BitConverter Debug Trace Thread Interlocked Results TypedResults StatusCodes Request Response HttpContext User Url ModelState Assembly Type Nullable Random Stream StringBuilder Marshal Lazy Tuple ValueTuple KeyValuePair List Dictionary HashSet Queue Stack ImmutableArray Ensure Assert ArgumentNullException ArgumentException ArgumentOutOfRangeException ObjectDisposedException InvalidOperationException Base64Url SHA256 SHA1 MD5 HMACSHA256 RandomNumberGenerator Aes RSA CultureInfo StringComparer Comparer EqualityComparer Expression Parallel Monitor Volatile GC Unsafe MemoryMarshal Span ReadOnlySpan Memory HttpClient Logger LoggerFactory Options Configuration Services Ok BadRequest NotFound Content Json View Redirect ILogger IConfiguration IOptions IOptionsSnapshot IOptionsMonitor IHttpClientFactory IMemoryCache IDistributedCache IHostEnvironment IWebHostEnvironment IServiceProvider IServiceScopeFactory IHttpContextAccessor IMediator IMapper DbContext DbSet UserManager SignInManager RoleManager CancellationToken IFormFile IFormCollection ClaimsPrincipal Exception IEnumerable IList ICollection IDictionary IReadOnlyList IQueryable IActionResult ActionResult".split(" "));
   /** PSR-4 namespace prefixes of the project's composer.json files (autoload, autoload-dev), read once */
   let psr4Keys: string[] | null = null;
   const psr4 = (): string[] => {
@@ -473,13 +502,28 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       // XW37B (item 31): a field, property, constructor or primary-constructor parameter typed by a project type
       // (`private readonly Svc _svc;`, `public C(ISvc svc)`): calls on it (`_svc.RunPing(h)`) reach that type's files and,
       // for an interface or base, the files of the classes deriving from it; a method found in none is listed
-      const vars = new Map<string, string>();
-      for (const m of masked.matchAll(/(?<![\w$.])([A-Z]\w*)(?:[ \t]*<[^<>;{}()]{0,200}>)?\??[ \t]+(_?[A-Za-z_]\w*)[ \t]*(?=[;=,){])/g)) if (m[1] !== m[2] && !vars.has(m[2])) vars.set(m[2], m[1]);
-      for (const [v, t] of vars) {
-        if (own.has(t) || CS_FRAMEWORK.has(t)) continue;
-        const fs = csTypeFiles(t);
-        if (!fs) continue;
-        const all = [...fs, ...(csImpl.get(t) ?? [])].filter((p, i, a) => p !== path && a.indexOf(p) === i);
+      // XW37C (review items 4, 8, 9): every type a name is declared with (a set: `Other s` in one method, `Svc s` a field)
+      // is looked up in the project's type table FIRST (a project class named `Logger` / `Options` is project code; the
+      // framework list only keeps a type the table does not hold from being listed); the union of the project types'
+      // files is linked. A type the table does not hold while the table is partial (past the .cs cap, the work budget, an
+      // unreadable file) may be a project type: the name is "unresolved" (listed), unless a known framework type
+      csTypeFiles(""); // the table (and csPartial) is read before any decision below
+      const vars = new Map<string, Set<string>>();
+      for (const m of masked.matchAll(/(?<![\w$.])([A-Z]\w*)(?:[ \t]*<[^<>;{}()]{0,200}>)?\??[ \t]+(_?[A-Za-z_]\w*)[ \t]*(?=[;=,){])/g)) {
+        if (m[1] === m[2]) continue;
+        let s = vars.get(m[2]); if (!s) vars.set(m[2], (s = new Set())); s.add(m[1]);
+      }
+      for (const [v, ts] of vars) {
+        const all: string[] = [];
+        let unres = false;
+        for (const t of ts) {
+          if (own.has(t)) continue;
+          const fs = csTypeFiles(t);
+          if (fs) { for (const p of [...fs, ...(csImpl.get(t) ?? [])]) if (p !== path && !all.includes(p)) all.push(p); continue; }
+          if (CS_FRAMEWORK.has(t)) continue;
+          if (csPartial) unres = true;
+        }
+        if (unres) { if (!L.ns.has(v)) addNs(v, "unresolved"); continue; }
         if (!all.length) continue;
         if (!L.ns.has(v)) addNs(v, all);
         for (const f of all) if (!L.star.includes(f)) L.star.push(f);
