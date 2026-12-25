@@ -119,11 +119,14 @@ test("3: code after a bare CR, U+0085, U+2028 or U+2029 that ends a `//` comment
   }
   NONE(body(`// c Process.Start("/bin/sh", h);`));
 });
-test("3: a line terminator ends a `//` comment inside a raw hole too (hit or listed, never silent)", () => {
+test("3: a preprocessor line ends at any line terminator too (hit)", () => {
   for (const nl of ["\r", "\u0085", "\u2028", "\u2029"]) {
-    const r = run(cs(`$"""\n            out: { F() // c${nl}RunPing(h) }\n            """`), MK);
-    assert.ok(r.kinds.includes("cmd_injection") || r.skipped === "over_budget" || r.skipped === "calls_unread", JSON.stringify(r));
+    CMD(body(`#region r${nl}Process.Start("/bin/sh", h);`));
+    CMD(body(`#pragma warning disable${nl}var s = RunPing(h);`));
   }
+});
+test("3: a line terminator ends a `//` comment inside a raw hole too (hit)", () => {
+  for (const nl of ["\r", "\u0085", "\u2028", "\u2029"]) CMD(cs(`$"""\n            out: { F() // c${nl}RunPing(h) }\n            """`));
 });
 test("3: a regular string ends at any line terminator (unsure, listed)", () => {
   for (const nl of ["\r", "\u0085", "\u2028", "\u2029"]) {

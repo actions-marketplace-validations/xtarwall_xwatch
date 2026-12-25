@@ -32,13 +32,13 @@
   generic arguments (`Svc.RunPing<string>(h)`, `Svc.Ping<int>()`, a bare `RunPing<string>(h)`). Generic helper
   definitions (`string Gen<T>(T host)`) are found too. Before, such calls were never followed, so an argument-less
   helper that reads the request itself, or a tainted argument to one, was silent.
-- Mapper (C#): a `//` comment ends at every C# line terminator (a bare CR, U+0085, U+2028, U+2029 as well as LF), and so
-  does a regular string. Before, code after a bare CR or U+2028 was read as comment text and never checked.
+- Mapper (C#): a `//` comment and a preprocessor line (`#region`, `#pragma`, …) end at every C# line terminator (a bare
+  CR, U+0085, U+2028, U+2029 as well as LF), and so does a regular string. Before, code after a bare CR or U+2028 was
+  read as comment or directive text and never checked.
 - Mapper (C#): two kinds of invalid C# that hid text with no listing are now listed when they carry input: a
   multi-dollar literal without raw quotes (`$$"{{RunPing(h)}}"`) and a line break inside any format clause. (Still on
   the 0.2.9 list: a raw format clause that runs past the closing `"""` is read as text up to the next `}`.)
-- Mapper (C#): lexed C# bodies are reused between reads of the same helper or hole (about 2x faster on large helpers;
-  work budgets unchanged).
+- Mapper (C#): lexed C# bodies are reused between reads of the same helper or hole (work budgets unchanged).
 - Mapper: after an interpolation that cannot be read, reading never skips text that was not listed (a second long
   interpolation in a CRLF Kotlin raw string is listed, not silent).
 - Mapper (Ruby): a call without brackets after another word is now read (`if run_ping h`, `unless run_ping h`,

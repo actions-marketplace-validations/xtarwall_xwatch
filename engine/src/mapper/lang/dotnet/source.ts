@@ -95,8 +95,10 @@ export function prepareCs(text: string): CsSource {
     return text[i + 2] === "'" && text[i + 1] !== "\n" ? i + 3 : i + 1;
   };
 
-  const lineEnd = (k: number) => { const e = text.indexOf("\n", k); return e < 0 ? n : e; };
-  const atLineStart = (k: number) => { let b = k - 1; while (b >= 0 && (text[b] === " " || text[b] === "\t")) b--; return b < 0 || text[b] === "\n" || text[b] === "\r"; };
+  // XW25 (review item 3): a preprocessor line ends at any C# line terminator, like a `//` comment (code after a bare CR
+  // or U+2028 is code, never blanked as part of the directive)
+  const lineEnd = (k: number) => { let e = k; while (e < n && !isCsNl(text[e])) e++; return e; };
+  const atLineStart = (k: number) => { let b = k - 1; while (b >= 0 && (text[b] === " " || text[b] === "\t")) b--; return b < 0 || isCsNl(text[b]); };
   const keyword = (k: number) => /^#\s{0,16}(\w{1,16})/.exec(text.slice(k, k + 40))?.[1] ?? "";
   /** a preprocessor line at k (outside strings and comments): blanked in code and masked; inactive #elif / #else
    *  branches are blanked whole (not lexed, as the compiler does), nested #if groups inside them included. */
