@@ -23,9 +23,27 @@
  */
 import { builtinModules } from "node:module";
 import { definesName, type HelperFile, type SinkLang, type XLink } from "./sinks.ts";
+import { PHP_BUILTIN_NAMES } from "./php-builtins.gen.ts";
 
 /** foreign files one scan may prepare for cross-file following, and their total size: past either, listed. */
 export const MAX_XFILES = 256, MAX_XBYTES = 16 * 1024 * 1024;
+/** XW33C item 4: the linker's own work budget: each file's declared-name pass costs its length, each file or target a
+ *  lookup visits costs 1. Once spent, a lookup is "over_budget" (listed when the call carries input). */
+export const MAX_XWORK = MAX_XBYTES + 4 * 1024 * 1024;
+
+/** XW33C item 4: every name a file declares other than as a function the index reads (a class, interface, type,
+ *  struct, const / let / var, Python def, `exports.x =`, a top-level `x =`), in ONE pass over the file. A Ruby `def x!`
+ *  also declares `x` (the old per-name check matched it). */
+const DECL = /(?<![\w$.])(?:class|interface|type|struct|const|let|var|def)[ \t]+([A-Za-z_$][\w$]*)([!?])?|(?<![\w$.])exports\.([A-Za-z_$][\w$]*)[ \t]*=|^([A-Za-z_$][\w$]*)[ \t]*=(?!=)/gm;
+export function declaredNames(masked: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of masked.matchAll(DECL)) {
+    const n = m[1] ?? m[3] ?? m[4];
+    out.add(n);
+    if (m[2]) out.add(n + m[2]);
+  }
+  return out;
+}
 
 export interface Linker {
   /** add `link` / `nsNames` to a prepared file (lazily parsed on first use). */
@@ -46,10 +64,14 @@ const BUILTIN: Partial<Record<SinkLang, Set<string>>> = {
   ruby: new Set((KW + " puts print p pp require require_relative raise fail format sprintf printf Integer Float String Array Hash Rational Complex rand srand sleep loop lambda proc block_given? binding catch throw exit exit! abort at_exit gets freeze attr_accessor attr_reader attr_writer include extend prepend private protected public module_function define_method send public_send respond_to? instance_variable_get instance_variable_set before_action after_action around_action skip_before_action render redirect_to head respond_to params helper_method rescue_from validates validate has_many belongs_to has_one scope get post put patch delete halt erb haml json content_type status unless elsif until then end begin ensure not and or").split(" ")),
   go: new Set((KW + " len cap make append copy delete panic recover print println close min max clear complex real imag").split(" ")),
 };
-/** PHP has thousands of built-in functions: a list of the common ones plus the extension prefixes. */
-const PHP_BUILTIN = /^(?:str\w*|array\w*|mb_\w+|preg_\w+|is_\w+|json_\w+|ctype_\w+|ob_\w+|session_\w+|curl_\w+|openssl_\w+|password_\w+|spl_\w+|date\w*|filter_\w+|html\w*|url\w+|rawurl\w+|base64_\w+|file\w*|f(?:open|close|read|write|gets|puts|lush|eof|seek|tell|stat|ile)|stream_\w+|gz\w+|iconv\w*|func_\w+|get\w*|set\w*|call_user_\w+|in_array|implode|explode|join|trim|ltrim|rtrim|chop|sprintf|printf|vsprintf|print_r|var_dump|var_export|echo|print|isset|empty|unset|die|exit|define|defined|count|sizeof|intval|floatval|boolval|settype|gettype|header|headers_sent|substr\w*|ucfirst|lcfirst|ucwords|nl2br|number_format|addslashes|stripslashes|stripcslashes|addcslashes|sha1|md5|crc32|hash\w*|random_\w+|rand|mt_rand|uniqid|microtime|time|mktime|strtotime|checkdate|round|floor|ceil|abs|min|max|pow|sqrt|intdiv|range|compact|extract|list|serialize|unserialize|function_exists|class_exists|method_exists|property_exists|dirname|basename|pathinfo|realpath|glob|mkdir|rmdir|unlink|copy|rename|touch|chmod|is_dir|sort|rsort|usort|uasort|uksort|ksort|krsort|asort|arsort|shuffle|reset|end|current|next|prev|key|each|sleep|usleep|error_log|trigger_error|htmlspecialchars|setcookie|http_build_query|parse_str|parse_url|sprintf|vprintf|levenshtein|similar_text|soundex|metaphone|wordwrap|chunk_split|bin2hex|hex2bin|dechex|hexdec|octdec|decoct|bindec|decbin|ord|chr|lcg_value|iterator_\w+|new|array|fn|function|if|for|foreach|while|switch|match|return|include|require|include_once|require_once)$/i;
+/** XW33C item 5: PHP built-ins are the exact names of PHP 8.x's get_defined_functions()["internal"] (a generated data
+ *  file: scripts/gen-php-builtins.mjs), plus the language constructs that are not functions, plus only the prefixes of
+ *  PHP-owned extension namespaces (a project function is very rarely named `mb_x` / `preg_x`). Never an open prefix like
+ *  `get` / `is_` / `str`: a project's `get_user()` behind a missing require is listed, not taken for a built-in. */
+const PHP_CONSTRUCTS = new Set("echo print isset empty unset die exit eval list array include include_once require require_once new clone fn function if elseif else for foreach while do switch match return yield throw catch try declare goto instanceof static self parent".split(" "));
+const PHP_OWNED_PREFIX = /^(?:mb|preg|curl|openssl|ctype|sodium|iconv|mysqli|pg|ldap|libxml|grapheme|gmp|pcntl|posix|socket|spl|opcache|apcu|xdebug|swoole|redis|igbinary|msgpack)_/;
 export function isBuiltin(lang: SinkLang, name: string): boolean {
-  if (lang === "php") return PHP_BUILTIN.test(name);
+  if (lang === "php") { const n = name.toLowerCase(); return PHP_BUILTIN_NAMES.has(n) || PHP_CONSTRUCTS.has(n) || PHP_OWNED_PREFIX.test(n); }
   if (BUILTIN[lang]?.has(name)) return true;
   return lang === "js" && name in globalThis;
 }
@@ -126,8 +148,8 @@ export function jsImports(code: string, masked: string): { clause: string; spec:
   return out;
 }
 
-export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => string | undefined, prepared: (p: string, lang: SinkLang) => HelperFile | undefined): Linker {
-  let files = 0, bytes = 0;
+export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => string | undefined, prepared: (p: string, lang: SinkLang) => HelperFile | undefined, budget = MAX_XWORK): Linker {
+  let files = 0, bytes = 0, work = budget;
   const seenForeign = new Set<string>();
   /** a foreign file for the follower: counted against the scan budget the first time it is read */
   const open = (p: string, lang: SinkLang): HelperFile | "unresolved" | "over_budget" => {
@@ -383,16 +405,11 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   const linksOf = new WeakMap<HelperFile, () => Links>();
   /** a name declared in a file other than as a function the index reads (a class, a type, a value binding): the
    *  follower decides (a type is inert, a value is listed) */
-  const declCache = new WeakMap<HelperFile, Map<string, boolean>>();
+  const declCache = new WeakMap<HelperFile, Set<string>>();
   const declares = (f: HelperFile, name: string): boolean => {
-    let m = declCache.get(f); if (!m) declCache.set(f, (m = new Map()));
-    let v = m.get(name);
-    if (v === undefined) {
-      const n = name.replace(/\$/g, "\\$");
-      v = new RegExp(`(?:^|[^\\w$.])(?:class|interface|type|struct|const|let|var|def)[ \\t]+${n}(?![\\w$])|(?:^|[^\\w$.])exports\\.${n}[ \\t]*=|^${n}[ \\t]*=(?!=)`, "m").test(f.masked);
-      m.set(name, v);
-    }
-    return v;
+    let set = declCache.get(f);
+    if (!set) { work -= f.masked.length; declCache.set(f, (set = declaredNames(f.masked))); }
+    return set.has(name);
   };
   /** XW33 item 2: the files reachable through wildcards / same-package / required files that hold `name`, following
    *  their own wildcards (a barrel of barrels, an include of an include), each file once. */
@@ -400,9 +417,11 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
     for (const p of pool) {
       if (seen.has(p)) continue;
       seen.add(p);
+      if (--work < 0) return "over_budget";
       const f = open(p, lang);
       if (typeof f === "string") return f;
       if (definesName(f, lang, name) || declares(f, name)) { acc.found.push({ file: f, name }); continue; }
+      if (work < 0) return "over_budget";
       const sub = linksOf.get(f)?.();
       if (!sub) continue;
       // re-exported by name from yet another file: the follower takes that hop through this file's own link
@@ -430,6 +449,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       const definers = (ps: string[], name: string): HelperFile[] | "over_budget" | "unresolved" => {
         const out: HelperFile[] = [];
         for (const p of ps) {
+          if (--work < 0) return "over_budget";
           const f = open(p, lang);
           if (typeof f === "string") return f;
           if (definesName(f, lang, name)) out.push(f);
@@ -447,6 +467,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       };
       const resolve = (name: string, ns?: string): XLink | undefined => {
         const l = get();
+        if (work < 0) return l.bare.has(name) || (ns !== undefined && (l.ns.has(ns) || l.bare.has(ns))) || l.star.length || l.siblings.length || l.unresolvedStar ? "over_budget" : undefined;
         if (ns !== undefined) {
           const t = l.ns.get(ns);
           if (t === undefined) {
@@ -457,6 +478,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
             if (b === "unresolved") return b;
             const out: { file: HelperFile; name: string }[] = [];
             for (const t2 of b) {
+              if (--work < 0) return "over_budget";
               const f = open(t2.path, lang);
               if (typeof f === "string") return f;
               if (definesName(f, lang, name)) out.push({ file: f, name });
@@ -473,6 +495,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           if (b === "unresolved") return b;
           const out: { file: HelperFile; name: string }[] = [];
           for (const t of b) {
+            if (--work < 0) return "over_budget";
             const f = open(t.path, lang);
             if (typeof f === "string") return f;
             let n = t.name;

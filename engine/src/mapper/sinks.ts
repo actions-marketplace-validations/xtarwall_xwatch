@@ -1038,13 +1038,20 @@ const DEFS: Record<SinkLang, RegExp> = {
   go: /\bfunc[ \t]+(?:\([^()\n]{0,200}\)[ \t]*)?([A-Za-z_]\w*)[ \t]*\(/g,
   php: /\bfunction[ \t]+&?([A-Za-z_]\w*)[ \t]*\(/g,
   rust: /\bfn[ \t]+([A-Za-z_]\w*)[ \t]*(?:<[^>{};\n]{0,200}>)?[ \t]*\(/g,
-  js: /\bfunction[ \t]*\*?[ \t]+([A-Za-z_$][\w$]*)[ \t]*\(/g,
+  // XW33C item 1: no two blank runs side by side (`function` + a long blank run was quadratic); `function *f(` too
+  js: /\bfunction(?:[ \t]*\*[ \t]*|[ \t]+)([A-Za-z_$][\w$]*)[ \t]*\(/g,
   // Kotlin `fun name(`, or a Java / C# method: a name after a return type (an identifier, `>` or `]`), body `{` after
   jvm: /\bfun[ \t]+(?:<[^>\n]{0,200}>[ \t]*)?(?:[\w.]+\.)?([A-Za-z_]\w*)[ \t]*\(|(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
   dotnet: /(?<=[\w>\]?][ \t]{1,8})([A-Za-z_]\w*)[ \t]*\(/g,
 };
 const helperIndex = new WeakMap<HelperFile, Map<SinkLang, HelperIndex>>();
-const JS_BOUND = /(?:\b(?:const|let|var)[ \t]+|(?<![\w$.])(?:module\.)?exports\.)([A-Za-z_$][\w$]*)[ \t]*=[ \t]*(?:async[ \t]+)?(?:function\b[ \t]*\*?[ \t]*(?:[A-Za-z_$][\w$]*[ \t]*)?)?\(/g;
+/** XW33C item 3: the first index at or after `i` that is not a blank (space, tab, CR; and line breaks when `newlines`),
+ *  or `lim`. Linear: no lookahead window. */
+function skipBlanks(m: string, i: number, newlines: boolean, lim: number): number {
+  for (; i < lim; i++) { const c = m[i]; if (c !== " " && c !== "\t" && c !== "\r" && !(newlines && c === "\n")) break; }
+  return i;
+}
+const JS_BOUND = /(?:\b(?:const|let|var)[ \t]+|(?<![\w$.])(?:module\.)?exports\.)([A-Za-z_$][\w$]*)[ \t]*=[ \t]*(?:async[ \t]+)?(?:function\b[ \t]*(?:\*[ \t]*)?(?:[A-Za-z_$][\w$]*[ \t]*)?)?\(/g;
 
 function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
   if (file.code.length !== file.masked.length || file.masked.length > 4 * MAX_HANDLER_BYTES) return null;
@@ -1078,7 +1085,7 @@ function indexOf(file: HelperFile, lang: SinkLang): HelperIndex | null {
     const name = d[1], open = d.index! + d[0].length - 1, close = ix.table[open];
     if (NOT_NAME.has(name) || close < 0) continue;
     const arrow = !/\bfunction\b/.test(d[0].slice(d[0].indexOf("=")));
-    if (arrow && !/^[ \t]*=>/.test(m.slice(close + 1, close + 40))) continue; // `const x = (a + b)`: not a function
+    if (arrow && !m.startsWith("=>", skipBlanks(m, close + 1, false, m.length))) continue; // `const x = (a + b)`: not a function
     const def: HelperDef = { name, at: d.index!, open, params: null, body: undefined, ...(arrow ? { arrow: true, headerCall: false } : {}) };
     let l = ix.byName.get(name); if (!l) ix.byName.set(name, (l = [])); l.push(def);
   }
@@ -1224,25 +1231,31 @@ function bodyOf(file: HelperFile, ix: HelperIndex, d: HelperDef, lang: SinkLang)
   } else if (d.arrow) {
     // XW33: an arrow function: a `{ .. }` body, or an expression body to the end of its statement
     const close = d.open >= 0 ? ix.table[d.open] : -1;
-    const ar = close > 0 ? /^[ \t]*=>[ \t\r\n]*/.exec(m.slice(close + 1, close + 400)) : null;
-    if (ar) {
-      const o = close + 1 + ar[0].length;
-      if (m[o] === "{") { const e = ix.table[o]; if (e > o) body = { start: d.at, end: e + 1, brace: o }; }
+    // XW33C item 3: the `=>` and the body start are found by a linear scan (no fixed window): a body that does not
+    // start within the handler-size limit cannot be lined up (null: a tainted call is listed)
+    const arAt = close > 0 ? skipBlanks(m, close + 1, false, m.length) : -1;
+    if (arAt >= 0 && m.startsWith("=>", arAt)) {
+      const oLim = Math.min(m.length, arAt + 2 + MAX_HANDLER_BYTES);
+      const o = skipBlanks(m, arAt + 2, true, oLim);
+      if (o >= oLim) body = null;
+      else if (m[o] === "{") { const e = ix.table[o]; if (e > o) body = { start: d.at, end: e + 1, brace: o }; }
       else {
-        let i = o;
+        let i = o, prev = "", nextAt = -1, lost = false;
         const lim = Math.min(m.length, o + MAX_HANDLER_BYTES);
         for (; i < lim; i++) {
           const c = m[i];
-          if ((c === "(" || c === "[" || c === "{") && ix.table[i] > i) { i = ix.table[i]; continue; }
+          if ((c === "(" || c === "[" || c === "{") && ix.table[i] > i) { i = ix.table[i]; prev = m[i]; continue; }
           if (c === ";" || c === ")" || c === "]" || c === "}" || c === ",") break;
           if (c === "\n") {
-            // a statement ends at a line break unless the expression visibly goes on (`+` at the end, `.x` next)
-            const prev = /(\S)\s*$/.exec(m.slice(Math.max(o, i - 200), i))?.[1] ?? "";
-            const next = /^\s*(\S)/.exec(m.slice(i, i + 200))?.[1] ?? "";
-            if (!/[-+*/%&|^!?:=<>,.(]/.test(prev) && !/[-+*/%&|^?:=<>.]/.test(next)) break;
-          }
+            // a statement ends at a line break unless the expression visibly goes on (`+` at the end, `.x` next); the
+            // next non-blank is found once per blank run (linear), however long the run
+            if (nextAt <= i) nextAt = skipBlanks(m, i + 1, true, lim);
+            if (nextAt >= lim) { lost = lim < m.length; break; }
+            if (!/[-+*/%&|^!?:=<>,.(]/.test(prev) && !/[-+*/%&|^?:=<>.]/.test(m[nextAt])) break;
+          } else if (c !== " " && c !== "\t" && c !== "\r") prev = c;
         }
-        if (i < lim && i > o) body = { start: d.at, end: i, brace: -1 };
+        if (!lost && i < lim && i > o) body = { start: d.at, end: i, brace: -1 };
+        else if (!lost && i === lim && lim === m.length && i > o) body = { start: d.at, end: i, brace: -1 };
       }
     }
   } else if ((lang === "jvm" || lang === "dotnet" || lang === "php") && /\babstract\b/.test(m.slice(m.lastIndexOf("\n", d.at) + 1, d.at))) {
@@ -1541,23 +1554,51 @@ const EMPTY_IX: HelperIndex = { byName: new Map(), table: new Int32Array(0) };
  *  `__init__`, `__construct`) makes no call (it only stores values); a definition = that constructor, followed like a
  *  helper (it makes calls); null = anything else (a value binding: the caller lists a tainted call). */
 const typeCache = new WeakMap<HelperFile, Map<string, HelperDef | "inert" | null>>();
-function classTarget(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: string): HelperDef | "inert" | null {
+function classTarget(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: string, depth = 0): HelperDef | "inert" | null {
   if (!/^[A-Za-z_$][\w$]*$/.test(name)) return null;
   let cache = typeCache.get(f); if (!cache) typeCache.set(f, (cache = new Map()));
   if (cache.has(name)) return cache.get(name)!;
-  const v = classTargetOnce(f, ix, lang, name);
+  if (depth > 8) return null; // a base chain too long to follow: listed
+  cache.set(name, null); // a class that extends itself (a cycle) is not known to be inert: listed
+  const v = classTargetOnce(f, ix, lang, name, depth);
   cache.set(name, v);
   return v;
 }
-function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: string): HelperDef | "inert" | null {
+/** XW33C item 2: the `{` that opens a JS / TS / PHP class body, walking from just after the class name: generics
+ *  (`<T extends { id: string }, U = () => void>`) and heritage brackets (`extends mixin({..})`) are jumped; -1 when it
+ *  cannot be lined up within the limit. `heritage` is the text between the name (and generics) and the brace. */
+function classBrace(m: string, table: Int32Array, from: number): { brace: number; heritage: string } {
+  let angle = 0, hStart = from;
+  const lim = Math.min(m.length, from + 4000);
+  for (let i = from; i < lim; i++) {
+    const c = m[i];
+    if ((c === "(" || c === "[" || (c === "{" && angle > 0)) && table[i] > i) { i = table[i]; continue; }
+    if (c === "<") angle++;
+    else if (c === ">" && m[i - 1] !== "=") { if (angle > 0 && --angle === 0) hStart = i + 1; }
+    else if (c === "{" && angle === 0) return { brace: i, heritage: m.slice(hStart, i) };
+    else if (c === ";" || c === "}") return { brace: -1, heritage: "" };
+  }
+  return { brace: -1, heritage: "" };
+}
+function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: string, depth: number): HelperDef | "inert" | null {
   const m = f.masked, n = name.replace(/\$/g, "\\$");
   // a value of the same name (TS allows `type F` beside `const F`): never suppressed by the type
   if (new RegExp(`(?:^|[^\\w$.])(?:const|let|var|function)[ \\t]+${n}(?![\\w$])|(?:^|[^\\w$.])exports\\.${n}[ \\t]*=|^[ \\t]*${n}[ \\t]*=(?![=>])`, "m").test(m)) return null;
   const cls = new RegExp(`(?:^|[^\\w$])class[ \\t]+${n}(?![\\w$])`).exec(m);
   if (!cls) return new RegExp(`(?:^|[^\\w$])(?:interface|type|struct)[ \\t]+${n}(?![\\w$])`).test(m) ? "inert" : null;
   const pos = cls.index + cls[0].lastIndexOf("class"); // the match may start at the character before `class`
-  let ctor: HelperDef | undefined;
+  let ctor: HelperDef | undefined, base: string | null | undefined; // undefined: no base; null: a base that cannot be followed
+  const afterName = cls.index + cls[0].length;
   if (lang === "python") {
+    // XW33C item 2: `class F(Base):` with no __init__ of its own runs the base's: followed when the base is a class of
+    // this file, else listed; `class F:`, `class F():` and `class F(object):` have no base
+    const o = skipBlanks(m, afterName, false, m.length);
+    if (m[o] === "(") {
+      const e = ix.table[o];
+      if (e < 0) return null;
+      const bases = m.slice(o + 1, e).split(",").map((b) => b.trim()).filter((b) => b && b !== "object");
+      base = bases.length === 0 ? undefined : bases.length === 1 && /^[A-Za-z_]\w*$/.test(bases[0]) ? bases[0] : null;
+    }
     const ls = m.lastIndexOf("\n", pos) + 1, indent = /^[ \t]*/.exec(m.slice(ls))![0].length;
     let end = m.length;
     for (let i = m.indexOf("\n", pos); i >= 0 && i < m.length;) {
@@ -1567,8 +1608,20 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
     }
     ctor = ix.byName.get("__init__")?.find((d) => d.at > pos && d.at < end);
   } else if (lang === "js" || lang === "php") {
-    const brace = m.indexOf("{", pos), end = brace >= 0 ? ix.table[brace] : -1;
+    const cb = classBrace(m, ix.table, afterName), brace = cb.brace, end = brace >= 0 ? ix.table[brace] : -1;
     if (end < 0) return null; // a class body that cannot be lined up: not known to be inert
+    // XW33C item 2: `extends X` with no constructor of its own runs X's: followed when X is a class of this file, else
+    // listed (`implements` alone has no constructor to run); a PHP trait (`use T;` in the body) may bring one: listed
+    const ext = /(?:^|[^\w$])extends(?![\w$])/.exec(cb.heritage);
+    if (ext) {
+      let b = cb.heritage.slice(ext.index + ext[0].length);
+      const im = /(?:^|[^\w$])implements(?![\w$])/.exec(b);
+      if (im) b = b.slice(0, im.index);
+      if (b.includes("<")) b = b.slice(0, b.indexOf("<"));
+      b = b.trim();
+      base = /^[A-Za-z_$][\w$]*$/.test(b) ? b : null;
+    }
+    if (lang === "php" && /(?:^|[;{}])[ \t\r\n]*use[ \t]+[\\A-Za-z_]/.test(m.slice(brace, end))) base ??= null;
     if (lang === "php") ctor = ix.byName.get("__construct")?.find((d) => d.at > brace && d.at < end);
     else for (let i = brace + 1; i < end; i++) {
       const c = m[i];
@@ -1579,7 +1632,11 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
       }
     }
   } else return "inert"; // Go has no classes; Ruby `Foo.new(..)` is not a call to `Foo(`
-  if (!ctor) return "inert"; // no constructor of its own: nothing runs but field set-up
+  if (!ctor) {
+    if (base === undefined) return "inert"; // no constructor of its own and no base: nothing runs but field set-up
+    if (base === null || base === name) return null;
+    return classTarget(f, ix, lang, base, depth + 1); // the base's constructor runs (a base not in this file: null, listed)
+  }
   const body = bodyOf(f, ix, ctor, lang), close = ctor.open >= 0 ? ix.table[ctor.open] : -1;
   if (!body || close < 0) return ctor; // cannot be lined up: the follower lists a tainted call
   return /[\w$>\]?)][ \t]*\(|`/.test(f.code.slice(close + 1, body.end)) ? ctor : "inert";

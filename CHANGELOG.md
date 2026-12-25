@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Mapper (XW33 last review round): the JS definition patterns no longer have two blank runs side by side (`function`
+  or `const f = function` followed by a long run of blanks took over 10 s; now linear), and `function *gen(` is
+  indexed. A class with no constructor of its own that `extends` another (or a Python class with a base other than
+  `object`) runs the base's constructor: followed when the base is a class of the same file, else listed (before:
+  taken as inert); the class body brace is found after generics and heritage (`class Box<T extends { id: string }>`).
+  Arrow expression bodies read past blank runs of any length (no 200-character window), linearly. The cross-file
+  linker builds one declared-name set per file in a single pass and charges its lookups to a work budget (over_budget
+  once spent). PHP built-ins are the exact names of PHP 8.x's `get_defined_functions()` (a generated data file,
+  `scripts/gen-php-builtins.mjs`), plus PHP-owned extension prefixes (`mb_`, `preg_`, `curl_`, ...): a project's
+  `get_user()` behind a missing require is now listed, not taken for a built-in.
 - Mapper (XW33 review round): tsconfig / jsconfig are now read by the real repo scan (before, only tests saw them, so
   `paths` aliases never resolved in production), as JSONC (string-aware comment and trailing-comma removal) with a
   relative `extends` followed; a config that cannot be read lists a non-dependency, non-built-in specifier. A wildcard
