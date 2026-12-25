@@ -229,7 +229,9 @@ test("Pulumi YAML: every mapped resource kind is found, and its quiet twin is si
     assert.deepEqual(rules(pulumi(res("r", type, bad))), [rule], `${type} positive`);
     const q = scanIacFiles(pulumi(res("r", type, good)));
     assert.deepEqual(q.findings, [], `${type} twin`);
-    assert.ok(!q.notUnderstood.some((c) => c.reason.startsWith("pulumi_")), `${type} twin read`);
+    // a twin that takes its value from config (`${pw}`) has that one value listed (REVIEW-XW-PR34: never silent)
+    assert.ok(!q.notUnderstood.some((c) => c.reason.startsWith("pulumi_") && c.reason !== "pulumi_properties_unresolved"), `${type} twin read`);
+    assert.equal(q.notUnderstood.length > 0, JSON.stringify(good).includes("${"), `${type} twin listed only for its \${...}`);
   }
 });
 

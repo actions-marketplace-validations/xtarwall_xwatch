@@ -84,13 +84,17 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
   const assocRefs = dir.resources.filter(isAssoc).map(refsOf);
   // an association inside a followed module that names its own resources attaches those, never ours (same names in two
   // folders are different resources); one fed from an input (var.*) may target ours: not concluded
-  const DIRECT = /(aws_lb|aws_alb|aws_api_gateway_stage)\./;
-  const wafUnresolved = noConclude || assocRefs.some((t) => !DIRECT.test(t)) || linked.filter(isAssoc).some((r) => !DIRECT.test(refsOf(r)));
+  // a managed resource only: `data.aws_lb.x` (a lookup, which may be the caller's or another stack's) and an input,
+  // local or module output anywhere in the reference leave the association unresolved (REVIEW-XW-PR34 finding 6)
+  const DIRECT = /(?<![.\w])(aws_lb|aws_alb|aws_api_gateway_stage)\./;
+  const INDIRECT = /(?<![.\w])(data|var|local|module)\./;
+  const resolvedRef = (t: string) => DIRECT.test(t) && !INDIRECT.test(t);
+  const wafUnresolved = noConclude || assocRefs.some((t) => !resolvedRef(t)) || linked.filter(isAssoc).some((r) => !resolvedRef(refsOf(r)));
   const linkedTypes = new Set(linked.map((r) => r.type));
   // Everything the per-resource checks look up is indexed ONCE here, so the loop below stays linear in the directory
   // (REVIEW-XWIAC H2: a .some / .find per resource was quadratic across a directory's files).
   const attachedIds = new Set<string>();
-  const ATTACH = /(aws_lb|aws_alb|aws_api_gateway_stage)\.([A-Za-z0-9_-]{1,128})[.[]/g;
+  const ATTACH = /(?<![.\w])(aws_lb|aws_alb|aws_api_gateway_stage)\.([A-Za-z0-9_-]{1,128})[.[]/g;
   for (const t of assocRefs) { budget.spend(); ATTACH.lastIndex = 0; for (let m = ATTACH.exec(t); m !== null; m = ATTACH.exec(t)) { budget.spend(); attachedIds.add(`${m[1]}.${m[2]}`); } }
   const attached = (r: TfResource) => attachedIds.has(`${r.type}.${r.name}`);
   const types = new Set<string>();
@@ -144,7 +148,7 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
         if (OLD_CF_TLS.has(str(mpv) ?? "")) ctx.hit("XW-IAC-PLAIN-TRANSPORT", mpv!.line, id, `minimum_protocol_version ${str(mpv)}`);
         // CloudFront takes its WAF on the distribution itself (web_acl_id), never through an association resource
         const acl = a("web_acl_id");
-        if (!acl || str(acl) === "") ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "CloudFront distribution with no web_acl_id");
+        if (!acl || acl.k === "null" || str(acl) === "") ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "CloudFront distribution with no web_acl_id"); // `= null` is an explicit none
         for (const o of items(a("origin"))) {
           const s3c = items(get(o, "s3_origin_config"))[0];
           const dn = refText(get(o, "domain_name"));

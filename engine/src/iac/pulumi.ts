@@ -8,15 +8,19 @@
  *   - Property keys: camelCase → snake_case, plus the plural keys Pulumi uses for repeated blocks (allows, securityRules,
  *     inlinePolicies, envs, origins, orderedCacheBehaviors). Keys inside free-form maps (environment variables, app
  *     settings, policy JSON, tags) are never rewritten.
- *   - `fn::toJSON` is unwrapped (its value is free-form); any other `fn::` call is an unknown value; a string holding
- *     `${...}` is an unknown reference. `${name.attr}` naming a resource of this file becomes `<tf type>.<name>.<attr>`,
- *     so WAF associations, public access blocks and CloudFront S3 origins match the same way they do in Terraform.
+ *   - `fn::toJSON` is unwrapped (its value is free-form) and so is `fn::secret` (a literal argument is plain text in the
+ *     repo, so it is checked); any other `fn::` call and a YAML alias are unknown values listed at their line. A string
+ *     holding `${...}` is an unknown reference, listed unless every interpolation names a resource of this file.
+ *     `${name.attr}` naming a resource of this file becomes `<tf type>.<name>.<attr>`, so WAF associations, public access
+ *     blocks and CloudFront S3 origins match the same way they do in Terraform. A policy / container-definitions JSON
+ *     string with interpolations is parsed with an opaque placeholder for each, so its statements are still checked.
+ *   - A resource with `get:` is a lookup: not checked, and a reference to it counts as a data source (never ours).
  *   - The finding label keeps Pulumi's own type token: `name (aws:s3:Bucket)`.
  * Programs in other runtimes (nodejs, python, go, dotnet, java) are not read here: listed as before.
  */
 import type { Ctx } from "./ctx.ts";
 import type { TfDir } from "./terraform.ts";
-import { DepthExceeded, MAX_DEPTH, get, str, type Value } from "./model.ts";
+import { BudgetExceeded, DepthExceeded, MAX_DEPTH, fromJson, get, str, type Value } from "./model.ts";
 
 /** normalized token (lowercase, `/sub` module segment dropped) → Terraform type. Only kinds with a positive test and a
  *  quiet twin in engine/test/iac-gaps.test.ts are rows; a WAF / Cloud Armor policy itself is a row with no check of its
@@ -99,35 +103,92 @@ export const pulumiRuntime = (doc: Value | undefined): string | undefined => {
 
 const SIMPLE_REF = /^\$\{([A-Za-z0-9_.-]{1,200})\}$/;
 const NAME = /^[A-Za-z0-9_-]{1,128}$/;
+/** one `${...}` interpolation (bounded, no nesting: linear). */
+const INTERP = /\$\{([^}]{0,200})\}/g;
+/** keys whose string value may be a JSON document (an IAM / bucket policy, ECS container definitions). */
+const JSON_STRING_KEYS = new Set(["policy", "assumeRolePolicy", "containerDefinitions"]);
+/** stands in for an interpolation inside a JSON string: never `*`, never secret-shaped (it holds spaces), no quotes. */
+const PLACEHOLDER = "<pulumi ref>";
+const MAX_JSON_STRING = 256 * 1024;
+/** Pulumi's built-in names: plain text such as a stack name, never a value a check reads. */
+const BUILTIN = new Set(["pulumi"]);
 
-/** a string holding `${...}` → an unknown reference; `${name.attr}` on a resource of this file → its Terraform form. */
-function reference(text: string, refs: Map<string, string>, line: number): Value {
+/** is every `${...}` in the text a reference to a resource of this file (or a built-in name)? An unclosed `${` is not. */
+function allResolved(text: string, refs: Map<string, string>): boolean {
+  let ok = true, n = 0;
+  INTERP.lastIndex = 0;
+  for (let m = INTERP.exec(text); m !== null; m = INTERP.exec(text)) {
+    n++;
+    const head = m[1]!.split(".")[0]!.trim();
+    if (!refs.has(head) && !BUILTIN.has(head)) { ok = false; break; }
+  }
+  // as many `${` as matched interpolations: no unclosed or over-long one left behind
+  return ok && text.split("${").length - 1 === n;
+}
+
+/** a string holding `${...}` → an unknown reference; `${name.attr}` on a resource of this file → its Terraform form.
+ *  An interpolation that names nothing in this file (config, variables, an unmapped resource) is listed at its line. */
+function reference(text: string, refs: Map<string, string>, line: number, ctx: Ctx): Value {
   const m = SIMPLE_REF.exec(text);
   if (m) {
     const parts = m[1]!.split(".");
     const type = refs.get(parts[0]!);
     if (type && parts.length >= 2 && parts.every((p) => p !== "")) return { k: "unknown", ref: `${type}.${parts[0]}${parts.slice(1).map((p) => "." + snake(p)).join("")}`, line };
   }
+  if (!allResolved(text, refs)) note(ctx, line);
   return { k: "unknown", ref: text.slice(0, 200), line };
+}
+
+/** a policy / container-definitions JSON string with interpolations: each `${...}` becomes an opaque placeholder and the
+ *  JSON is parsed, so a public or wildcard statement is still found (REVIEW-XW-PR34 finding 1). A string that does not
+ *  parse that way (an interpolation outside a JSON string) or names something not in this file is listed. */
+function jsonString(v: { v: string; line: number }, refs: Map<string, string>, ctx: Ctx): Value {
+  if (v.v.length > MAX_JSON_STRING) { note(ctx, v.line); return { k: "unknown", ref: v.v.slice(0, 200), line: v.line }; }
+  if (!allResolved(v.v, refs)) note(ctx, v.line);
+  INTERP.lastIndex = 0;
+  const text = v.v.replace(INTERP, PLACEHOLDER);
+  if (text.includes("${")) { note(ctx, v.line); return { k: "unknown", ref: v.v.slice(0, 200), line: v.line }; }
+  try { return fromJson(JSON.parse(text), ctx.budget, 0, v.line); }
+  catch (e) {
+    if (e instanceof BudgetExceeded || e instanceof DepthExceeded) throw e;
+    note(ctx, v.line); // the parse message can quote the file: never kept
+    return { k: "unknown", ref: v.v.slice(0, 200), line: v.line };
+  }
+}
+
+/** one `pulumi_properties_unresolved` line per source line (Ctx keeps at most 50 entries). */
+const noted = new WeakMap<Ctx, Set<number>>();
+function note(ctx: Ctx, line: number): void {
+  let s = noted.get(ctx);
+  if (!s) { s = new Set(); noted.set(ctx, s); }
+  if (s.has(line)) return;
+  s.add(line);
+  ctx.note(line, "pulumi_properties_unresolved");
 }
 
 function convert(v: Value, free: boolean, refs: Map<string, string>, ctx: Ctx, depth: number): Value {
   ctx.budget.spend();
   if (depth > MAX_DEPTH) throw new DepthExceeded("depth");
-  if (v.k === "str") return v.v.includes("${") ? reference(v.v, refs, v.line) : v;
+  if (v.k === "str") return v.v.includes("${") ? reference(v.v, refs, v.line, ctx) : v;
+  if (v.k === "unknown") { note(ctx, v.line); return v; } // a YAML alias (*name) or a tag: never expanded, so listed
   if (v.k === "list") return { k: "list", items: v.items.map((x) => convert(x, free, refs, ctx, depth + 1)), line: v.line };
   if (v.k !== "obj") return v;
   if (v.entries.size === 1) {
     const [k, x] = [...v.entries][0]!;
     if (/^fn::/i.test(k)) {
-      if (k.toLowerCase() === "fn::tojson") return convert(x, true, refs, ctx, depth + 1);
-      return { k: "unknown", ref: k.slice(0, 32), line: v.line }; // fn::invoke, fn::join, fn::secret ...: not evaluated
+      const fn = k.toLowerCase();
+      if (fn === "fn::tojson") return convert(x, true, refs, ctx, depth + 1);
+      // fn::secret only marks its argument secret: a literal argument sits in plain text in the repo, so it is checked
+      if (fn === "fn::secret") return convert(x, free, refs, ctx, depth + 1);
+      note(ctx, v.line); // fn::invoke, fn::join, fn::select, fn::readFile ...: not evaluated, listed at its line
+      return { k: "unknown", ref: k.slice(0, 32), line: v.line };
     }
   }
   const m = new Map<string, Value>();
   for (const [k, x] of v.entries) {
+    const json = JSON_STRING_KEYS.has(k) && x.k === "str" && x.v.includes("${") && /^\s*[[{]/.test(x.v);
     if (free) { m.set(k, convert(x, true, refs, ctx, depth + 1)); continue; }
-    m.set(PLURAL[k] ?? snake(k), convert(x, FREE_FORM.has(k), refs, ctx, depth + 1));
+    m.set(PLURAL[k] ?? snake(k), json && x.k === "str" ? jsonString(x, refs, ctx) : convert(x, FREE_FORM.has(k), refs, ctx, depth + 1));
   }
   return { k: "obj", entries: m, line: v.line };
 }
@@ -136,7 +197,11 @@ function convert(v: Value, free: boolean, refs: Map<string, string>, ctx: Ctx, d
  *  not read is a coverage note at its line, and sets `dir.hasModules` (no cross-resource conclusions for the file). */
 export function collectPulumi(doc: Value, ctx: Ctx, dir: TfDir): boolean {
   const res = get(doc, "resources");
-  if (!res || res.k !== "obj") return false;
+  // an empty map is no program here (it lives in Main.yaml, a main: folder or nowhere): listed, never read as clean (P5b)
+  if (!res || res.k !== "obj" || res.entries.size === 0) return false;
+  // `main:` points the program at another folder (its Main.yaml is read there by Pulumi, not here): listed, and no
+  // cross-resource conclusions for this file, since the other part may attach a WAF
+  if (get(doc, "main") !== undefined) { ctx.note(get(doc, "main")!.line, "pulumi_yaml_no_resources"); dir.hasModules = true; }
   const refs = new Map<string, string>();
   const todo: { name: string; token: string; type: string; r: Value }[] = [];
   const miss = (line: number, reason: string) => { ctx.note(line, reason); dir.hasModules = true; };
@@ -149,13 +214,16 @@ export function collectPulumi(doc: Value, ctx: Ctx, dir: TfDir): boolean {
     const norm = normalizeToken(token);
     const type = norm === null ? undefined : TOKENS[norm];
     if (type === undefined) { miss(r.line, "pulumi_type_not_read"); continue; }
-    if (NAME.test(name)) refs.set(name, type);
+    // a lookup of an existing resource (`get:`; its properties are state filters): declared elsewhere, never checked
+    // here, and a reference to it reads like a Terraform data source (not one of ours, so it never settles a WAF)
+    const lookup = get(r, "get") !== undefined;
+    if (NAME.test(name)) refs.set(name, lookup ? `data.${type}` : type);
+    if (lookup) continue;
     todo.push({ name, token, type, r });
   }
   for (const { name, token, type, r } of todo) {
     const props = get(r, "properties");
     if (!props) {
-      if (get(r, "get")) continue; // a lookup of an existing resource: nothing is declared here
       dir.resources.push({ kind: "resource", type, name, body: { k: "obj", entries: new Map(), line: r.line }, line: r.line, ctx, label: `${name} (${token})` });
       continue;
     }

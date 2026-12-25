@@ -289,7 +289,13 @@ size, findings) is listed, never silent.
 **Listed as not understood, never guessed:** Helm `templates/` (not rendered), Pulumi programs in a general-purpose
 language and stack settings files (`Pulumi.<stack>.yaml`) (noted; the program code is read by the language packs, not as
 infrastructure), Pulumi YAML resource types with no mapping yet (`azure-native` included; the classic `azure` provider is
-read) and `fn::` calls other than `fn::toJSON`, each listed at its line, Terraform JSON (`.tf.json`), remote modules
+read), and Pulumi values that are not evaluated, each listed at its line: `fn::` calls other than `fn::toJSON` and
+`fn::secret` (whose literal argument is checked, since it sits in plain text in the repo), a `${...}` that names config, a
+variable or anything not declared in the same file, and YAML aliases (a policy JSON string with `${...}` is parsed with
+a placeholder for each, so its statements are still checked; a resource with `get:` is a lookup and is not checked); a
+Pulumi YAML project whose program sits in `Main.yaml` or a `main:` folder (listed, and no-WAF is not concluded for it),
+Terraform JSON (`.tf.json`; its folder counts as partial, so no-WAF is not concluded there and a module call into it is
+not followed), remote modules
 (Terraform registry, git and URL sources, Bicep `br:` / `ts:` modules) and local modules past one level (local Terraform
 module folders and local Bicep module files are followed one level, in memory: their resources are checked in their own
 files and count for cross-file conclusions such as no-WAF; a module that calls further modules stops those conclusions), expressions and references (variables, functions, `!Ref`, ARM

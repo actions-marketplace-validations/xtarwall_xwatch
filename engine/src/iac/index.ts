@@ -56,11 +56,11 @@ export const IAC_REASONS: Record<string, string> = {
   yaml_reader_unavailable: "the YAML reader is not installed here (run XWatch from npm or after npm ci to read YAML)",
   helm_template_not_rendered: "Helm templates are not rendered (values.yaml is read)",
   pulumi_program_not_read: "Pulumi resources are built by program code; that code is read by the language packs, not as infrastructure",
-  pulumi_yaml_no_resources: "a Pulumi YAML project with no resources map in Pulumi.yaml (resources in another file or a compiled program are not read)",
+  pulumi_yaml_no_resources: "a Pulumi YAML project whose program is not (all) in Pulumi.yaml's resources map (no map, an empty map, a main: folder or a Main.yaml / Main.json): that part is not read, so cross-resource conclusions (no WAF) are not drawn",
   pulumi_type_not_read: "a Pulumi resource type the reader has no mapping for: not checked, so cross-resource conclusions (no WAF) are not drawn for this file",
   pulumi_azure_native_not_read: "an azure-native Pulumi resource: not read yet (the classic azure provider is), so cross-resource conclusions are not drawn for this file",
-  pulumi_properties_unresolved: "the resource's properties are a function call (fn::...) that is not evaluated: not checked",
-  terraform_json_not_read: "Terraform JSON syntax (.tf.json) is not read yet",
+  pulumi_properties_unresolved: "a Pulumi value that is not evaluated (a fn:: call, a ${...} naming config, a variable or something not in this file, a YAML alias, or a JSON string that does not parse): that value is not checked",
+  terraform_json_not_read: "Terraform JSON syntax (.tf.json) is not read yet, so its folder is partial (no cross-file conclusions such as no WAF, and a module call into it is not followed)",
   module_not_followed: "a module call: the module's resources are not followed",
   module_remote_not_read: "a remote module (Terraform registry, git, URL, or a Bicep registry / template spec): its resources are not read, so cross-file conclusions (no WAF) are not drawn",
   module_local_not_read: "a local module that was not read here (outside the scanned folder, skipped, capped, unparsable or missing): its resources are not followed",
@@ -129,6 +129,8 @@ const MAX_SNIFF_TOTAL = 64 * 1024 * 1024;
 export function headLooksIac(path: string, head: string): boolean {
   const base = basename(path);
   if (/^(Chart|kustomization)\.ya?ml$/.test(base) || /^Pulumi(\.[^/]+)?\.ya?ml$/.test(base) || /^values[^/]*\.ya?ml$/.test(base)) return true;
+  // .tf.json is listed (and makes its folder partial); a Main.yaml / Main.json next to a Pulumi.yaml holds its program
+  if (path.endsWith(".tf.json") || /^Main\.(ya?ml|json)$/.test(base)) return true;
   if (/(^|\/)cdk\.out\/[^/]+\.template\.json$/.test(path)) return true;
   if (head.includes("AWSTemplateFormatVersion") || head.includes("AWS::") || head.includes("deploymentTemplate.json")) return true;
   return /^apiVersion:/m.test(head) && /^kind:/m.test(head);
@@ -221,7 +223,7 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
   };
   const ctxs: Ctx[] = [];
   const tfDirs = new Map<string, TfDir>();
-  for (const sk of skipped) if (sk.reason === "tf_dir_partial" || sk.file.endsWith(".tf")) {
+  for (const sk of skipped) if (sk.reason === "tf_dir_partial" || sk.file.endsWith(".tf") || sk.file.endsWith(".tf.json")) {
     const d = sk.reason === "tf_dir_partial" ? sk.file : dirname(sk.file);
     tfDirs.set(d, tfDirs.get(d) ?? { resources: [], hasModules: true, ctxs: [] }); // never conclude no-WAF on a partial folder
   }
@@ -235,10 +237,20 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
   let filesRead = 0;
   const bicepFiles = new Map<string, BicepFile>();
   const pulumiDirs: TfDir[] = [];
+  // folders with a Main.yaml / Main.json: a Pulumi YAML project there keeps (part of) its program in that file
+  const mainDirs = new Set(files.filter((f) => /^Main\.(ya?ml|json)$/.test(basename(f.path))).map((f) => dirname(f.path)));
 
   for (const f of files) {
     const p = f.path;
-    if (p.endsWith(".tf.json")) { notUnderstood.push({ file: p, line: 0, reason: "terraform_json_not_read" }); continue; }
+    if (p.endsWith(".tf.json")) {
+      notUnderstood.push({ file: p, line: 0, reason: "terraform_json_not_read" });
+      // an unread file of the folder: never conclude no-WAF there, and a caller never follows it as complete (M3)
+      const d = dirname(p);
+      const dir = tfDirs.get(d) ?? { resources: [], hasModules: true, ctxs: [] };
+      dir.hasModules = true;
+      tfDirs.set(d, dir);
+      continue;
+    }
     const budget = budgetFor(f.text.length);
     if (p.endsWith(".tf")) {
       const d = dirname(p);
@@ -273,7 +285,9 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
         const doc = readYaml(f.text, budget)[0];
         if (pulumiRuntime(doc) !== "yaml") { notUnderstood.push({ file: p, line: 0, reason: "pulumi_program_not_read" }); count("pulumi"); continue; }
         const dir: TfDir = { resources: [], hasModules: false, ctxs: [ctx] };
-        if (!collectPulumi(doc!, ctx, dir)) { notUnderstood.push({ file: p, line: 0, reason: "pulumi_yaml_no_resources" }); count("pulumi"); continue; }
+        const hasMain = mainDirs.has(dirname(p));
+        if (hasMain) { notUnderstood.push({ file: p, line: 0, reason: "pulumi_yaml_no_resources" }); dir.hasModules = true; }
+        if (!collectPulumi(doc!, ctx, dir)) { if (!hasMain) notUnderstood.push({ file: p, line: 0, reason: "pulumi_yaml_no_resources" }); count("pulumi"); continue; }
         pulumiDirs.push(dir); ctxs.push(ctx); count("pulumi"); filesRead++;
       } catch (e) { fail(p, e, "yaml_unparsed"); }
       continue;

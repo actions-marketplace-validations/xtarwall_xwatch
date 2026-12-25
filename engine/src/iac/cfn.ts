@@ -119,7 +119,7 @@ export function checkCfn(root: Value, ctx: Ctx, text: string | null): void {
         const mpv = getCI(getCI(dc, "ViewerCertificate"), "MinimumProtocolVersion");
         if (OLD_CF_TLS.has(str(mpv) ?? "")) ctx.hit("XW-IAC-PLAIN-TRANSPORT", at(mpv), name, `MinimumProtocolVersion ${str(mpv)}`);
         const acl = getCI(dc, "WebACLId");
-        if (!acl || str(acl) === "") ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", line, name, "CloudFront distribution with no WebACLId");
+        if (!acl || acl.k === "null" || str(acl) === "") ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", line, name, "CloudFront distribution with no WebACLId");
         for (const o of items(getCI(dc, "Origins"))) {
           const s3c = getCI(o, "S3OriginConfig");
           const dn = str(getCI(o, "DomainName")) ?? "";

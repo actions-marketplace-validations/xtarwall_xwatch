@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Infrastructure (fix round on the Pulumi YAML and module reading, fail closed): a Pulumi policy written as a JSON
+  string with `${...}` is parsed with a placeholder for each interpolation, so a public bucket policy or a wildcard IAM
+  policy is found; `fn::secret` around a literal is unwrapped and checked (a literal key is plain text in the repo);
+  every other `fn::` call, a YAML alias and a `${...}` naming config, a variable or anything not in the file is listed
+  at its line instead of being dropped silently. A Pulumi YAML project with `resources: {}`, a `main:` folder or a
+  `Main.yaml` beside it is listed and never concluded no-WAF. A Pulumi resource with `get:` is a lookup (not checked).
+  Bicep child resources nested in an `existing` resource's body are read (a Front Door security policy there stops the
+  caller's no-WAF; a public blob container there is found). A folder with a `.tf.json` file (now listed by the real
+  scan, not dropped at the content sniff) counts as partial: no no-WAF conclusion there, and a module call into it is not
+  followed. A WAF association on `data.aws_lb...` (or fed from an input, local or module output) leaves no-WAF
+  unconcluded. CloudFront `web_acl_id = null` / `WebACLId: null` is reported as no WAF.
 - Infrastructure: Pulumi YAML is read. The `resources:` of a `Pulumi.yaml` whose runtime is `yaml` go through an
   explicit type table (short `aws:s3:Bucket` and long `aws:s3/bucket:Bucket` forms) to the same checks as Terraform, for
   AWS, Google Cloud and the classic Azure provider; findings keep Pulumi's type in their label. `${name.attr}` naming a

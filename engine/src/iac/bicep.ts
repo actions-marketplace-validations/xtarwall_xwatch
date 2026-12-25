@@ -136,7 +136,14 @@ class Parser {
     const typeTok = this.next()!;
     const rawType = typeTok.v.split("@")[0]!;
     const type = parentType && !rawType.includes(".") ? `${parentType}/${rawType}` : rawType;
-    if (this.peek()?.t === "id" && this.peek()!.v === "existing") { this.skipStatement(); return; } // a reference to something declared elsewhere
+    if (this.peek()?.t === "id" && this.peek()!.v === "existing") {
+      // a reference to something declared elsewhere: never checked itself, but the child resources declared in its body
+      // (a Front Door security policy, a blob container) are ours, so the body is walked for them (REVIEW-XW-PR34 3)
+      this.next();
+      if (this.isP(this.peek(), "=")) { this.next(); if (this.isP(this.peek(), "{")) this.object(1, type); }
+      this.skipStatement();
+      return;
+    }
     if (!this.isP(this.peek(), "=")) { this.skipStatement(); return; }
     this.next();
     if (this.peek()?.t === "id" && this.peek()!.v === "if") { this.next(); if (this.isP(this.peek(), "(")) this.balanced(); }
