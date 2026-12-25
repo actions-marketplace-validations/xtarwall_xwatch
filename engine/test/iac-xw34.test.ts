@@ -124,6 +124,27 @@ test("XW34-15: ${name} to a literal config default or variable is checked (kind 
   assert.deepEqual(inj.notUnderstood, []);
 });
 
+test("XW34-15 fail closed: a safe default is never concluded when a stack setting may replace it", () => {
+  // default `private` (quiet if resolved), so each case proves the dangerous direction: listed, never silently clean
+  const site = res("site", "aws:s3:Bucket", { acl: I("acl") });
+  const cfg = proj("config:\n  acl:\n    default: private\n", site);
+  const listed = (files: F[], why: string) => {
+    const r = scan(files);
+    assert.deepEqual(r.findings, [], why);
+    assert.ok(r.notUnderstood.some((c) => c.reason === "pulumi_properties_unresolved"), why);
+  };
+  listed([{ path: "Pulumi.yaml", text: cfg }, { path: "Pulumi.prod.yaml", text: "config:\n  app:acl: public-read\n" }], "stack file sets the key");
+  listed([{ path: "Pulumi.yaml", text: cfg }, { path: "Pulumi.prod.yaml", text: "environment:\n  - shared/prod\n" }], "ESC environment import");
+  listed([{ path: "Pulumi.yaml", text: "stackConfigDir: config\n" + cfg }, { path: "config/Pulumi.prod.yaml", text: "config:\n  app:acl: public-read\n" }], "stackConfigDir");
+  listed([{ path: "Pulumi.yaml", text: "stackConfigDir: ../../x\n" + cfg }], "stackConfigDir outside the root");
+  const big = scanIacFiles([{ path: "Pulumi.yaml", text: cfg }], [{ file: "Pulumi.prod.yaml", line: 0, reason: "file_too_large" }]);
+  assert.ok(big.notUnderstood.some((c) => c.reason === "pulumi_properties_unresolved"), "unread stack file");
+  // twin: a stack file in another folder that is not the stack folder does not stop the default
+  const ok = scan([{ path: "Pulumi.yaml", text: cfg }, { path: "other/Pulumi.prod.yaml", text: "config:\n  app:acl: public-read\n" }]);
+  assert.deepEqual(ok.findings, []);
+  assert.ok(!ok.notUnderstood.some((c) => c.reason === "pulumi_properties_unresolved"));
+});
+
 test("XW34-15 quiet twins: a default a stack file sets, config with no default and non-literal variables stay listed", () => {
   const site = res("site", "aws:s3:Bucket", { acl: I("acl") });
   const stacked = scan([{ path: "Pulumi.yaml", text: proj("config:\n  acl:\n    default: public-read\n", site) }, { path: "Pulumi.prod.yaml", text: "config:\n  app:acl: private\n" }]);

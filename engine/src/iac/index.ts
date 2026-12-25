@@ -246,7 +246,7 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
   const byPath = new Map(files.map((f) => [f.path, f] as const));
   for (const f of files) {
     if (!/^Pulumi\.ya?ml$/.test(basename(f.path))) continue;
-    const r = readPulumiProject(f, files, byPath, consumed, fail);
+    const r = readPulumiProject(f, files, byPath, consumed, fail, skipped);
     if (!r) continue;
     notUnderstood.push(...r.notes);
     for (let i = 0; i < r.counted; i++) count("pulumi");
@@ -373,7 +373,7 @@ const MAIN_NAMES = ["Main.yaml", "Main.yml", "Main.json"];
  *  leaves the scan root or has no Main file read here is listed and stops the project's cross-resource conclusions. */
 function readPulumiProject(
   f: { path: string; text: string }, files: { path: string; text: string }[], byPath: Map<string, { path: string; text: string }>,
-  consumed: Set<string>, fail: (file: string, e: unknown, kind: string) => void,
+  consumed: Set<string>, fail: (file: string, e: unknown, kind: string) => void, skipped: readonly IacCoverage[],
 ): { dir?: TfDir; read: Ctx[]; notes: IacCoverage[]; counted: number; filesRead: number } | null {
   const p = f.path, d = dirname(p);
   const budget = budgetFor(f.text.length);
@@ -402,13 +402,24 @@ function readPulumiProject(
       dir.ctxs.push(mctx); read.push(mctx);
     } catch (e) { fail(mainFile.path, e, mainFile.path.endsWith(".json") ? "json_unparsed" : "yaml_unparsed"); dir.hasModules = true; noted = true; }
   }
-  // stack settings files of this project: a config key they set may differ from the default, so it is not resolved
+  // stack settings files of this project (beside it, or in its stackConfigDir:): a config key they set may differ from
+  // the default, so it is not resolved. No default resolves at all ("all") when a stack file could not be parsed, pulls
+  // config from a Pulumi ESC environment (`environment:`), was not read here (too large, a symlink, past a cap), or the
+  // stack folder is an expression or outside the scan root: the deployed value is then unknown.
   const project = str(get(doc, "name"))?.trim();
   let overridden: Set<string> | "all" = new Set<string>();
-  for (const s of files) {
-    if (dirname(s.path) !== d || !/^Pulumi\.[^/]+\.ya?ml$/.test(basename(s.path))) continue;
-    try { stackConfigKeys(readYaml(s.text, budgetFor(s.text.length))[0], project, overridden as Set<string>); }
-    catch { overridden = "all"; break; }
+  const scd = get(doc, "stackConfigDir");
+  const stackDir = scd === undefined ? d : str(scd) === undefined ? null : localModuleTarget(d, str(scd)!);
+  const isStack = (path: string) => dirname(path) === stackDir && /^Pulumi\.[^/]+\.ya?ml$/.test(basename(path));
+  const PARTIAL_LISTING = new Set(["file_cap", "listing_cap", "sniff_cap"]);
+  if (stackDir === null || skipped.some((k) => PARTIAL_LISTING.has(k.reason) || isStack(k.file))) overridden = "all";
+  else for (const s of files) {
+    if (!isStack(s.path)) continue;
+    try {
+      const sd = readYaml(s.text, budgetFor(s.text.length))[0];
+      if (get(sd, "environment") !== undefined) { overridden = "all"; break; }
+      stackConfigKeys(sd, project, overridden);
+    } catch { overridden = "all"; break; }
   }
   let lits;
   try {

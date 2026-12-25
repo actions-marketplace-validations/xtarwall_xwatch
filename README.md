@@ -256,7 +256,7 @@ names Pulumi's own type, for example `site (aws:s3:Bucket)`). `node_modules`, `v
 `.github` are never read; fixture and build-output folders are skipped and listed (see **Paths** below); `test/` and
 `tests/` are read.
 
-**What is found.** Each kind below has a planted example and a safe twin in the tests for every format it applies to: fixture files for Terraform on AWS, Google Cloud and Azure, CloudFormation, CDK output, ARM, Bicep, Kubernetes and Helm values, and inline cases (`engine/test/iac-gaps.test.ts`) for the newer rows: Google Cloud IAM, CloudFront, local modules and every Pulumi YAML resource type that is read. Some resource types in the examples are checked by the same code but not yet planted in a fixture of their own: EFS, Redshift and ElastiCache encryption, `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule`, Cloud Functions, App Service settings, classic Front Door and CloudFormation API Gateway stages.
+**What is found.** Each kind below has a planted example and a safe twin in the tests for every format it applies to: fixture files for Terraform on AWS, Google Cloud and Azure, CloudFormation, CDK output, ARM, Bicep, Kubernetes and Helm values, and inline cases (`engine/test/iac-gaps.test.ts`, `engine/test/iac-xw34.test.ts`) for the newer rows: Google Cloud IAM, CloudFront, local modules and every Pulumi YAML resource type that is read. Some resource types in the examples are checked by the same code but not yet planted in a fixture of their own: EFS, Redshift and ElastiCache encryption, `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule`, Cloud Functions, App Service settings, classic Front Door and CloudFormation API Gateway stages.
 
 | Finding | Examples of what triggers it |
 |---|---|

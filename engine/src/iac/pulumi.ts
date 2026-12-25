@@ -35,7 +35,7 @@ import type { TfDir } from "./terraform.ts";
 import { BudgetExceeded, DepthExceeded, MAX_DEPTH, fromJson, get, getCI, secretName, secretShaped, str, type Value } from "./model.ts";
 
 /** normalized token (lowercase, `/sub` module segment dropped) → Terraform type. Only kinds with a positive test and a
- *  quiet twin in engine/test/iac-gaps.test.ts are rows; a WAF / Cloud Armor policy itself is a row with no check of its
+ *  quiet twin in engine/test/iac-gaps.test.ts or iac-xw34.test.ts are rows; a WAF / Cloud Armor policy itself is a row with no check of its
  *  own, so it does not stop the conclusions for the resources it protects. */
 const TOKENS: Record<string, string> = {
   // AWS
