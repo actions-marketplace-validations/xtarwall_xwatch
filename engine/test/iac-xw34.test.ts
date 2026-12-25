@@ -270,3 +270,14 @@ test("XW34B-6: a stack file whose keys cannot all be known (alias, merge key, ro
     assert.deepEqual(rules([{ path: "Pulumi.yaml", text: cfg("public-read") }, { path: "Pulumi.prod.yaml", text: stack }]), ["XW-IAC-PUBLIC-STORAGE"], JSON.stringify(stack));
   }
 });
+
+test("XW34B-7: a shared Main's findings stay when the first project naming it fails", () => {
+  // project a fails while read (a policy JSON nested past the depth cap, its brackets YAML-escaped so the file parses)
+  const deep = "\\u005b".repeat(70) + '\\"' + I("x") + '\\"' + "]".repeat(70);
+  const a = { path: "a/Pulumi.yaml", text: `name: a\nruntime: yaml\nmain: ../shared\nresources:\n  pol:\n    type: aws:s3:BucketPolicy\n    properties:\n      bucket: x\n      policy: "${deep}"\n` };
+  const b = { path: "b/Pulumi.yaml", text: proj("main: ../shared\n") };
+  const main = { path: "shared/Main.yaml", text: "resources:\n" + res("site", "aws:s3:Bucket", { acl: "public-read" }) };
+  const r = scan([a, b, main]);
+  assert.ok(r.notUnderstood.some((c) => c.file === "a/Pulumi.yaml" && c.reason === "too_deep"), "project a is listed");
+  assert.deepEqual(at(r), ["XW-IAC-PUBLIC-STORAGE@shared/Main.yaml:4"]);
+});

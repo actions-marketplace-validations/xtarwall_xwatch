@@ -7,8 +7,8 @@
   project, folder or organization is a public-IAM finding again (it opens every service there); on one service or
   function, or in a policy document, it stays quiet. A `${name}` literal is bounded: a literal longer than 4,096
   characters is never put in, and a value that would grow past 256 KiB is listed instead of built. A `Main.yaml` that
-  several Pulumi projects name (`main: ../shared`) is read once and its findings are reported once; past 8 projects the
-  rest list it (`pulumi_main_shared_cap`). Config defaults with a `stackConfigDir:` resolve only when a stack file there
+  several Pulumi projects name (`main: ../shared`) is read once and its findings are reported once, even when the first
+  project naming it cannot be read; past 8 projects the rest list it (`pulumi_main_shared_cap`). Config defaults with a `stackConfigDir:` resolve only when a stack file there
   was read, and never when that folder is skipped (`build/`, `.github/`, a fixture folder, a folded skipped-folder
   entry) or is a link. A stack file whose keys cannot all be known (the root is not a map, `config:` is an alias or a
   list, a merge key `<<` or a complex key, more than one document) stops every default from resolving.

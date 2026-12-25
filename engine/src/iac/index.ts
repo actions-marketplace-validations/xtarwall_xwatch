@@ -256,6 +256,12 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
     ctxs.push(...r.read); // their notes (a main: folder not read, a value listed) are reported even with no program
     if (r.dir) pulumiDirs.push(r.dir);
   }
+  // every parsed Main file once (item 7): its findings stay when the first project naming it failed
+  for (const m of mains.values()) {
+    if (m.doc === null) continue;
+    ctxs.push(m.ctx); count("pulumi");
+    if (m.ok) filesRead++;
+  }
 
   for (const f of files) {
     const p = f.path;
@@ -371,8 +377,10 @@ const MAIN_NAMES = ["Main.yaml", "Main.yml", "Main.json"];
 /** projects that may share one Main file (`main: ../shared`); past this the Main is not read for the project (XW34B). */
 export const MAX_PROJECTS_PER_MAIN = 8;
 /** a Main file read once per scan (XW34B, REVIEW-AUTO-XW34 item 3): its doc and Ctx are shared by every project naming
- *  it (one parse, one budget, findings once: Ctx.hit dedupes); null doc = it could not be parsed (listed once). */
-interface MainRead { doc: Value | null; ctx: Ctx; uses: number }
+ *  it (one parse, one budget, findings once: Ctx.hit dedupes); null doc = it could not be parsed (listed once). Its Ctx
+ *  is reported once after every project is read (item 7), never through one project that may fail; ok = some project
+ *  naming it was read (it counts as a file read). */
+interface MainRead { doc: Value | null; ctx: Ctx; uses: number; ok: boolean }
 
 /** One Pulumi YAML project (XW34, 0.2.9-LIST item 15): Pulumi.yaml, plus the Main.yaml / Main.json that holds its
  *  program (beside it, or in the folder its `main:` names), read as ONE program; `config:` defaults and `variables:`
@@ -398,17 +406,18 @@ function readPulumiProject(
   const mainV = get(doc, "main");
   const mainS = str(mainV);
   const progDir = mainV === undefined ? d : mainS === undefined ? null : localModuleTarget(d, mainS);
+  let main: MainRead | undefined;
   const mainFile = progDir === null ? undefined : MAIN_NAMES.map((n) => byPath.get(progDir === "." ? n : `${progDir}/${n}`)).find((x) => x !== undefined);
   if (mainV !== undefined && !mainFile) { ctx.note(mainV.line, "pulumi_yaml_no_resources"); dir.hasModules = true; noted = true; }
   if (mainFile) {
     consumed.add(mainFile.path);
     let m = mains.get(mainFile.path);
     if (!m) {
-      // first project naming it: parsed here, and its Ctx is reported once (read)
+      // first project naming it: parsed here; its Ctx is reported by the caller, once, after the project loop
       const mb = budgetFor(mainFile.text.length);
-      m = { doc: null, ctx: new Ctx(mainFile.path, "pulumi", mb), uses: 0 };
+      m = { doc: null, ctx: new Ctx(mainFile.path, "pulumi", mb), uses: 0, ok: false };
       mains.set(mainFile.path, m);
-      try { m.doc = readYaml(mainFile.text, mb)[0] ?? { k: "null", line: 0 }; read.push(m.ctx); }
+      try { m.doc = readYaml(mainFile.text, mb)[0] ?? { k: "null", line: 0 }; }
       catch (e) { fail(mainFile.path, e, mainFile.path.endsWith(".json") ? "json_unparsed" : "yaml_unparsed"); }
     }
     if (++m.uses > MAX_PROJECTS_PER_MAIN) { ctx.note(mainV?.line ?? 0, "pulumi_main_shared_cap"); dir.hasModules = true; noted = true; }
@@ -416,6 +425,7 @@ function readPulumiProject(
     else {
       if (m.doc.k !== "null") parts.push({ doc: m.doc, ctx: m.ctx });
       dir.ctxs.push(m.ctx);
+      main = m;
     }
   }
   // stack settings files of this project (beside it, or in its stackConfigDir:): a config key they set may differ from
@@ -457,6 +467,7 @@ function readPulumiProject(
       return { read, notes, counted: read.length, filesRead: 0 };
     }
   } catch (e) { fail(p, e, "yaml_unparsed"); return { read: [], notes, counted: read.length, filesRead: 0 }; }
+  if (main) main.ok = true;
   return { dir, read, notes, counted: read.length, filesRead: read.length };
 }
 
