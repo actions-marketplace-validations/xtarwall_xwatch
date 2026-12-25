@@ -111,3 +111,63 @@ test("CloudFront (CloudFormation): plain HTTP, old TLS, no WAF and an open S3 or
   assert.ok(r.findings.every((f) => f.line > 1));
   assert.deepEqual(rules([{ path: "infra/cdn.yaml", text: safe }]), []);
 });
+
+// ---- 3. Terraform and Bicep modules ----
+const LB = `resource "aws_lb" "web" {\n  internal = false\n  load_balancer_type = "application"\n}\n`;
+test("Terraform modules: a local module is followed one level (its resources found in its own files, no-WAF concluded)", () => {
+  const files = [
+    { path: "infra/main.tf", text: `module "net" {\n  source = "./modules/net"\n}\n` + LB },
+    { path: "infra/modules/net/main.tf", text: `resource "aws_s3_bucket" "b" {\n  acl = "public-read"\n}\n` },
+  ];
+  const r = scanIacFiles(files);
+  assert.deepEqual([...new Set(r.findings.map((f) => f.rule))].sort(), ["XW-IAC-PUBLIC-ENTRY-NO-WAF", "XW-IAC-PUBLIC-STORAGE"]);
+  assert.ok(r.findings.some((f) => f.rule === "XW-IAC-PUBLIC-STORAGE" && f.file === "infra/modules/net/main.tf"));
+  assert.ok(!r.notUnderstood.some((c) => c.reason.startsWith("module_")));
+});
+
+test("Terraform modules quiet twin: a WAF association in the module fed from an input, remote and missing modules are listed, never concluded", () => {
+  const viaInput = scanIacFiles([
+    { path: "infra/main.tf", text: `module "waf" {\n  source = "./modules/waf"\n  lb_arn = aws_lb.web.arn\n}\n` + LB },
+    { path: "infra/modules/waf/main.tf", text: `resource "aws_wafv2_web_acl_association" "a" {\n  resource_arn = var.lb_arn\n  web_acl_arn = "x"\n}\n` },
+  ]);
+  assert.deepEqual(viaInput.findings, []);
+  assert.ok(viaInput.notUnderstood.some((c) => c.reason === "waf_not_concluded"));
+  for (const [src, why] of [["terraform-aws-modules/alb/aws", "module_remote_not_read"], ["git::https://example.com/m.git", "module_remote_not_read"], ["./missing", "module_local_not_read"], ["../../../outside", "module_local_not_read"]]) {
+    const r = scanIacFiles([{ path: "infra/main.tf", text: `module "m" {\n  source = "${src}"\n}\n` + LB }]);
+    assert.deepEqual(r.findings, [], src);
+    assert.ok(r.notUnderstood.some((c) => c.reason === why && c.line === 1), src);
+    assert.ok(r.notUnderstood.some((c) => c.reason === "waf_not_concluded"), src);
+  }
+  // one level only: the module's own module call stops the caller's conclusion
+  const nested = scanIacFiles([
+    { path: "infra/main.tf", text: `module "a" {\n  source = "./a"\n}\n` + LB },
+    { path: "infra/a/main.tf", text: `module "b" {\n  source = "./b"\n}\n` },
+    { path: "infra/a/b/main.tf", text: `resource "aws_s3_bucket" "x" {\n  bucket = "x"\n}\n` },
+  ]);
+  assert.ok(!nested.findings.some((f) => f.rule === "XW-IAC-PUBLIC-ENTRY-NO-WAF"));
+  assert.ok(nested.notUnderstood.some((c) => c.reason === "module_nested_not_followed"));
+});
+
+const FD = `resource fd 'Microsoft.Cdn/profiles@2023-05-01' = {\n  name: 'fd'\n  location: 'global'\n  sku: {\n    name: 'Standard_AzureFrontDoor'\n  }\n}\n`;
+test("Bicep modules: a local module is followed; no Front Door policy anywhere is concluded", () => {
+  const r = scanIacFiles([
+    { path: "infra/main.bicep", text: `module st './storage.bicep' = {\n  name: 'st'\n}\n` + FD },
+    { path: "infra/storage.bicep", text: `resource sa 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  name: 'sa'\n  properties: {\n    allowBlobPublicAccess: true\n  }\n}\n` },
+  ]);
+  assert.deepEqual([...new Set(r.findings.map((f) => f.rule))].sort(), ["XW-IAC-PUBLIC-ENTRY-NO-WAF", "XW-IAC-PUBLIC-STORAGE"]);
+  assert.ok(!r.notUnderstood.some((c) => c.reason.startsWith("module_")));
+});
+
+test("Bicep modules quiet twin: a policy in the module, a registry module and a missing file are listed, not concluded", () => {
+  const withPolicy = scanIacFiles([
+    { path: "infra/main.bicep", text: `module sec './sec.bicep' = {\n  name: 'sec'\n}\n` + FD },
+    { path: "infra/sec.bicep", text: `resource sp 'Microsoft.Cdn/profiles/securityPolicies@2023-05-01' = {\n  name: 'fd/sp'\n  properties: {}\n}\n` },
+  ]);
+  assert.deepEqual(withPolicy.findings, []);
+  assert.ok(withPolicy.notUnderstood.some((c) => c.reason === "waf_not_concluded"));
+  for (const [path, why] of [["br/public:avm/res/cdn/profile:0.1.0", "module_remote_not_read"], ["br:example.azurecr.io/m:1", "module_remote_not_read"], ["./gone.bicep", "module_local_not_read"]]) {
+    const r = scanIacFiles([{ path: "infra/main.bicep", text: `module m '${path}' = {\n  name: 'm'\n}\n` + FD }]);
+    assert.deepEqual(r.findings, [], path);
+    assert.ok(r.notUnderstood.some((c) => c.reason === why), path);
+  }
+});

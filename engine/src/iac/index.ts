@@ -12,12 +12,12 @@
  */
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, posix } from "node:path";
 import { git, within, MAX_PATH_LEN, type ResolvedRepo } from "../mcp/repo.ts";
 import { Ctx } from "./ctx.ts";
 import { checkCfn, looksLikeCfn } from "./cfn.ts";
 import { armNormalize, armResources, checkArm, looksLikeArm } from "./arm.ts";
-import { parseBicep } from "./bicep.ts";
+import { parseBicep, type BicepModuleCall } from "./bicep.ts";
 import { parseHcl } from "./hcl.ts";
 import { checkTfDir, collectTf, type TfDir } from "./terraform.ts";
 import { checkHelmValues, checkK8sDoc, looksLikeK8s, newNamespaces } from "./k8s.ts";
@@ -56,6 +56,11 @@ export const IAC_REASONS: Record<string, string> = {
   pulumi_program_not_read: "Pulumi resources are built by program code; that code is read by the language packs, not as infrastructure",
   terraform_json_not_read: "Terraform JSON syntax (.tf.json) is not read yet",
   module_not_followed: "a module call: the module's resources are not followed",
+  module_remote_not_read: "a remote module (Terraform registry, git, URL, or a Bicep registry / template spec): its resources are not read, so cross-file conclusions (no WAF) are not drawn",
+  module_local_not_read: "a local module that was not read here (outside the scanned folder, skipped, capped, unparsable or missing): its resources are not followed",
+  module_source_unresolved: "a module whose source is an expression: not followed",
+  module_nested_not_followed: "the module calls further modules; modules are followed one level only, so cross-file conclusions (no WAF) are not drawn",
+  module_follow_cap: "more module calls (or module resources) than the reader follows for one folder or file; the rest are not followed",
   waf_not_concluded: "a firewall may be attached from somewhere not read here (module, other stack or unresolved reference), so no-WAF is not concluded",
   networkpolicy_not_concluded: "not every manifest could be read (or Helm templates hold some), so a missing NetworkPolicy is not concluded",
   iac_skipped_path: "a fixture, generated or build-output folder (fixtures, testdata, __tests__, dist, build, coverage): not read as infrastructure",
@@ -222,6 +227,7 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
   const kustomize = files.find((f) => /(^|\/)kustomization\.ya?ml$/.test(f.path));
   if (kustomize) { k8sComplete = false; notUnderstood.push({ file: kustomize.path, line: 0, reason: "kustomize_overlays_not_applied" }); }
   let filesRead = 0;
+  const bicepFiles = new Map<string, BicepFile>();
 
   for (const f of files) {
     const p = f.path;
@@ -234,8 +240,7 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
       const ctx = new Ctx(p, "terraform", budget);
       try {
         const root = parseHcl(f.text, budget);
-        if (root.k === "obj" && root.entries.has("module")) for (const m of (root.entries.get("module") as { items?: { line: number }[] }).items ?? []) ctx.note(m.line, "module_not_followed");
-        collectTf(root, ctx, dir);
+        collectTf(root, ctx, dir); // module calls are resolved after every file is read (resolveTfModules)
         dir.ctxs.push(ctx); ctxs.push(ctx); count("terraform"); filesRead++;
       } catch (e) { dir.hasModules = true; fail(p, e, "hcl_unparsed"); }
       continue;
@@ -243,13 +248,10 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
     if (p.endsWith(".bicep")) {
       const ctx = new Ctx(p, "bicep", budget);
       try {
-        const { resources, modules, strays } = parseBicep(f.text, budget);
+        const { resources, modules, moduleCalls, strays } = parseBicep(f.text, budget);
         if (strays > 0) ctx.note(0, "bicep_stray_bracket");
         checkArm(resources, ctx);
-        if (modules > 0) {
-          ctx.findings = ctx.findings.filter((x) => { if (x.rule === "XW-IAC-PUBLIC-ENTRY-NO-WAF" && x.detail?.startsWith("Front Door with no security")) { ctx.note(x.line, "waf_not_concluded"); return false; } return true; });
-          ctx.note(0, "module_not_followed");
-        }
+        bicepFiles.set(p, { ctx, types: new Set(resources.map((r) => r.type)), modules, calls: moduleCalls });
         ctxs.push(ctx); count("bicep"); filesRead++;
       } catch (e) { fail(p, e, "bicep_unparsed"); }
       continue;
@@ -282,8 +284,10 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
     }
   }
 
+  resolveTfModules(tfDirs);
+  resolveBicepModules(bicepFiles);
   for (const dir of tfDirs.values()) {
-    try { checkTfDir(dir, new Budget(200_000 + dir.resources.length * 200)); }
+    try { checkTfDir(dir, new Budget(200_000 + (dir.resources.length + (dir.linked?.length ?? 0)) * 200)); }
     catch (e) { fail(dir.ctxs[0]?.file ?? "?", e, "hcl_unparsed"); }
   }
 
@@ -311,6 +315,77 @@ export function scanIacFiles(files: { path: string; text: string }[], skipped: I
 }
 
 class JsonUnreadable extends Error {}
+
+// ---- modules: local sources followed one level (in memory: every local module folder / .bicep file is already read
+// on its own, so no extra file is opened and containment is unchanged); everything else is listed, never silent ----
+const MAX_MODULES_FOLLOWED = 32;
+const MAX_LINKED_RESOURCES = 20_000;
+
+/** a module source relative to the caller's folder → a repo-relative path, or null when it leaves the scan root. */
+export function localModuleTarget(fromDir: string, src: string): string | null {
+  if (src.length > MAX_PATH_LEN || src.includes("\0")) return null;
+  const t = posix.normalize(posix.join(fromDir, src)).replace(/\/+$/, "");
+  if (t === ".." || t.startsWith("../") || posix.isAbsolute(t)) return null;
+  return t === "" ? "." : t;
+}
+
+const TF_WAF_TYPES = new Set(["aws_wafv2_web_acl_association", "aws_wafregional_web_acl_association", "azurerm_cdn_frontdoor_security_policy"]);
+
+function resolveTfModules(tfDirs: Map<string, TfDir>): void {
+  // decided on what each folder was as read (partial / unparsed), before any caller marks itself unresolved below
+  const partial = new Map([...tfDirs].map(([d, x]) => [d, x.hasModules] as const));
+  for (const [d, dir] of tfDirs) {
+    const calls = dir.calls ?? [];
+    if (calls.length === 0) continue;
+    const callerMayAttach = !!partial.get(d) || dir.resources.some((r) => TF_WAF_TYPES.has(r.type));
+    let followed = 0, linkedN = 0;
+    for (const c of calls) {
+      const miss = (reason: string) => { c.ctx.note(c.line, reason); dir.hasModules = true; };
+      if (c.source === undefined) { miss("module_source_unresolved"); continue; }
+      if (!/^\.\.?\//.test(c.source)) { miss("module_remote_not_read"); continue; } // registry, git::, github.com/, https://, s3::
+      const t = localModuleTarget(d, c.source);
+      const child = t === null ? undefined : tfDirs.get(t);
+      if (!child || child === dir || child.ctxs.length === 0 || partial.get(t!)) { miss("module_local_not_read"); continue; }
+      if (followed >= MAX_MODULES_FOLLOWED || linkedN + child.resources.length > MAX_LINKED_RESOURCES) { miss("module_follow_cap"); continue; }
+      followed++;
+      if ((child.calls?.length ?? 0) > 0) { c.ctx.note(c.line, "module_nested_not_followed"); dir.hasModules = true; }
+      const linked = (dir.linked ??= []);
+      for (const r of child.resources) linked.push(r);
+      linkedN += child.resources.length;
+      if (callerMayAttach) child.wafElsewhere = true; // the caller may attach a WAF to the module's outputs
+    }
+  }
+}
+
+interface BicepFile { ctx: Ctx; types: Set<string>; modules: number; calls: BicepModuleCall[] }
+const FD_POLICY = "microsoft.cdn/profiles/securitypolicies";
+
+function resolveBicepModules(files: Map<string, BicepFile>): void {
+  const demote = (ctx: Ctx) => {
+    ctx.findings = ctx.findings.filter((x) => { if (x.rule === "XW-IAC-PUBLIC-ENTRY-NO-WAF" && x.detail?.startsWith("Front Door with no security")) { ctx.note(x.line, "waf_not_concluded"); return false; } return true; });
+  };
+  const children: BicepFile[] = [];
+  for (const [p, bf] of files) {
+    if (bf.modules === 0) continue;
+    let unresolved = false, followed = 0;
+    if (bf.modules > bf.calls.length) { bf.ctx.note(0, "module_follow_cap"); unresolved = true; }
+    for (const c of bf.calls) {
+      const miss = (reason: string) => { bf.ctx.note(c.line, reason); unresolved = true; };
+      if (c.path === null) { miss("module_source_unresolved"); continue; }
+      if (/^(br|ts)[:/]/.test(c.path)) { miss("module_remote_not_read"); continue; } // Bicep registry / template spec
+      const t = localModuleTarget(dirname(p), c.path);
+      const child = t === null ? undefined : files.get(t);
+      if (!child || child === bf) { miss("module_local_not_read"); continue; }
+      if (followed++ >= MAX_MODULES_FOLLOWED) { miss("module_follow_cap"); continue; }
+      if (child.modules > 0) { bf.ctx.note(c.line, "module_nested_not_followed"); unresolved = true; }
+      // a security policy in the module may target our profile (and ours may target the module's)
+      if (child.types.has(FD_POLICY)) unresolved = true;
+      if (bf.types.has(FD_POLICY)) children.push(child);
+    }
+    if (unresolved) demote(bf.ctx);
+  }
+  for (const c of children) demote(c.ctx);
+}
 
 /** One line per finding, OUR words plus repo names (the caller escapes repo text for its medium). */
 export function findingText(f: IacFinding): string {

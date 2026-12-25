@@ -87,6 +87,7 @@ class Parser {
   i = 0;
   out: ArmResource[] = [];
   modules = 0;
+  moduleCalls: BicepModuleCall[] = [];
   strays = 0;
   readonly toks: Tok[];
   readonly src: string;
@@ -110,7 +111,12 @@ class Parser {
       const t = this.peek();
       if (!t) break;
       if (t.t === "id" && t.v === "resource" && this.peek(1)?.t === "id" && this.peek(2)?.t === "str") { this.resource("", 0); continue; }
-      if (t.t === "id" && t.v === "module") this.modules++;
+      if (t.t === "id" && t.v === "module") {
+        this.modules++;
+        // `module sym 'path' = ...`: a literal path is kept (followed one level by the caller); a template is not
+        const pt = this.peek(1)?.t === "id" ? this.peek(2) : undefined;
+        if (this.moduleCalls.length < 256) this.moduleCalls.push({ path: pt && pt.t === "str" ? pt.v : null, line: t.line });
+      }
       const at = this.i;
       this.skipStatement();
       if (this.i === at) { this.next(); this.strays++; } // a stray close bracket: step over it, counted (always move on)
@@ -228,9 +234,12 @@ class Parser {
   }
 }
 
-export function parseBicep(src: string, budget: Budget): { resources: ArmResource[]; modules: number; strays: number } {
+/** a `module` statement: its literal path ('./x.bicep', 'br:...', 'ts:...'), or null for an interpolated one. */
+export interface BicepModuleCall { path: string | null; line: number }
+
+export function parseBicep(src: string, budget: Budget): { resources: ArmResource[]; modules: number; moduleCalls: BicepModuleCall[]; strays: number } {
   if (bracketDepthOver(src, MAX_DEPTH * 4)) throw new DepthExceeded("depth"); // cheap, before any recursion (L1)
   const p = new Parser(tokenize(src, budget), src, budget);
   p.file();
-  return { resources: p.out, modules: p.modules, strays: p.strays };
+  return { resources: p.out, modules: p.modules, moduleCalls: p.moduleCalls, strays: p.strays };
 }

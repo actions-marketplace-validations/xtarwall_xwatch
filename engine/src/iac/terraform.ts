@@ -8,12 +8,22 @@ import { Ctx, publicPrincipalLine, secretInMap, secretInPairs, wildcardStatement
 import { Budget, adminPortIn, fromJson, get, isAnySource, isFalse, isTrue, items, lineOf, num, portRange, str, strs, type Value } from "./model.ts";
 
 export interface TfResource { kind: "resource" | "data"; type: string; name: string; body: Value; line: number; ctx: Ctx }
-export interface TfDir { resources: TfResource[]; hasModules: boolean; ctxs: Ctx[] }
+/** a `module` call: its literal source, or undefined when the source is an expression. */
+export interface TfModuleCall { source: string | undefined; line: number; ctx: Ctx }
+/** One Terraform folder. `hasModules` means "do not draw cross-file conclusions here" (a partial folder, a file that
+ *  could not be parsed, or a module call that was not followed); module calls themselves are in `calls` and are
+ *  resolved by index.ts before the checks run. `linked` = the resources of local modules followed one level, used only
+ *  for cross-resource matching (their own findings are reported in their own files). `wafElsewhere` = a caller of this
+ *  folder (as a module) declares WAF associations or security policies that may target resources here. */
+export interface TfDir { resources: TfResource[]; hasModules: boolean; ctxs: Ctx[]; calls?: TfModuleCall[]; linked?: TfResource[]; wafElsewhere?: boolean }
 
 /** collect resource / data blocks of one parsed file into the directory. */
 export function collectTf(root: Value, ctx: Ctx, dir: TfDir): void {
   if (root.k !== "obj") return;
-  if (root.entries.has("module")) dir.hasModules = true;
+  for (const m of items(root.entries.get("module"))) {
+    ctx.budget.spend();
+    (dir.calls ??= []).push({ source: str(get(m, "source")), line: m.line, ctx });
+  }
   for (const kind of ["resource", "data"] as const) {
     for (const b of items(root.entries.get(kind))) {
       ctx.budget.spend();
@@ -66,9 +76,16 @@ function policyDoc(body: Value): Value {
 const refText = (v: Value | undefined): string => (v && v.k === "unknown" ? v.ref : v && v.k === "str" ? v.v : "");
 
 export function checkTfDir(dir: TfDir, budget: Budget): void {
-  const assoc = dir.resources.filter((r) => r.type === "aws_wafv2_web_acl_association" || r.type === "aws_wafregional_web_acl_association");
-  const assocRefs = assoc.map((r) => refText(get(r.body, "resource_arn")) + " " + refText(get(r.body, "resource_id")));
-  const wafUnresolved = dir.hasModules || assocRefs.some((t) => !/(aws_lb|aws_alb|aws_api_gateway_stage)\./.test(t));
+  const linked = dir.linked ?? [];
+  const noConclude = dir.hasModules || !!dir.wafElsewhere;
+  const isAssoc = (r: TfResource) => r.type === "aws_wafv2_web_acl_association" || r.type === "aws_wafregional_web_acl_association";
+  const refsOf = (r: TfResource) => refText(get(r.body, "resource_arn")) + " " + refText(get(r.body, "resource_id"));
+  const assocRefs = dir.resources.filter(isAssoc).map(refsOf);
+  // an association inside a followed module that names its own resources attaches those, never ours (same names in two
+  // folders are different resources); one fed from an input (var.*) may target ours: not concluded
+  const DIRECT = /(aws_lb|aws_alb|aws_api_gateway_stage)\./;
+  const wafUnresolved = noConclude || assocRefs.some((t) => !DIRECT.test(t)) || linked.filter(isAssoc).some((r) => !DIRECT.test(refsOf(r)));
+  const linkedTypes = new Set(linked.map((r) => r.type));
   // Everything the per-resource checks look up is indexed ONCE here, so the loop below stays linear in the directory
   // (REVIEW-XWIAC H2: a .some / .find per resource was quadratic across a directory's files).
   const attachedIds = new Set<string>();
@@ -258,7 +275,7 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
       case "google_compute_backend_service": {
         const scheme = (str(a("load_balancing_scheme")) ?? "EXTERNAL").toUpperCase();
         if ((scheme === "EXTERNAL" || scheme === "EXTERNAL_MANAGED") && !a("security_policy") && !a("edge_security_policy")) {
-          if (dir.hasModules) ctx.note(r.line, "waf_not_concluded");
+          if (noConclude) ctx.note(r.line, "waf_not_concluded");
           else ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "external backend service with no Cloud Armor policy");
         }
         break;
@@ -305,7 +322,8 @@ export function checkTfDir(dir: TfDir, budget: Budget): void {
       }
       case "azurerm_cdn_frontdoor_profile":
         if (!has("azurerm_cdn_frontdoor_security_policy")) {
-          if (dir.hasModules) ctx.note(r.line, "waf_not_concluded");
+          // a security policy in a followed module may target this profile: listed, never concluded either way
+          if (noConclude || linkedTypes.has("azurerm_cdn_frontdoor_security_policy")) ctx.note(r.line, "waf_not_concluded");
           else ctx.hit("XW-IAC-PUBLIC-ENTRY-NO-WAF", r.line, id, "Front Door with no security policy");
         }
         break;

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Infrastructure: Google Cloud IAM is read (new finding `XW-IAC-PUBLIC-IAM`): any role granted to `allUsers` /
+  `allAuthenticatedUsers` on a project, folder, organization, secret, dataset, topic, key or service account, and
+  `roles/owner` / `roles/editor` granted to a whole domain; a public Cloud Run / Cloud Functions invoker stays quiet.
+- Infrastructure: CloudFront is read in Terraform and CloudFormation: plain HTTP allowed or a TLS minimum older than 1.2
+  (new finding `XW-IAC-PLAIN-TRANSPORT`), no WAF (`web_acl_id` / `WebACLId`), and an S3 origin with no origin access
+  control or identity, or an S3 website endpoint (public storage).
+- Infrastructure: local Terraform module folders and local Bicep module files are followed one level (in memory, no new
+  file reads): they count for cross-file conclusions such as no-WAF. Remote modules (registry, git, URL, Bicep `br:` /
+  `ts:`), missing or unread local ones, expression sources, nested modules and the follow cap are each listed with their
+  own reason, never silent. Before, every module call stopped the no-WAF conclusion with one generic line.
 - Mapper: compound writes and the multi-statement SQL reading now share one rule for when a statement goes on past a
   line break. A ternary split over lines (`x ?\n a :\n b`, `x\n ? a\n : b`), `??`, and more trailing operators
   (`-`, `*`, `%`, `^`, `=`, `<`, `=>`) or a leading `&&` / `->` now keep reading; before, input on a later line was

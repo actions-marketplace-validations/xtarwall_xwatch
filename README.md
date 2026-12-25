@@ -256,11 +256,13 @@ ARM JSON, Bicep, Kubernetes manifests and Helm `values.yaml`. Folders named `tes
 
 | Finding | Examples of what triggers it |
 |---|---|
-| Public storage | S3 public ACL, a bucket policy open to `*`, the public access block turned off; GCS `allUsers` / `allAuthenticatedUsers`; Azure blob public access, public containers |
+| Public storage | S3 public ACL, a bucket policy open to `*`, the public access block turned off; GCS `allUsers` / `allAuthenticatedUsers`; Azure blob public access, public containers; a CloudFront S3 origin with no origin access control or identity, or an S3 website endpoint origin (the bucket must be public) |
 | Unencrypted data | RDS instance or cluster without storage encryption, EBS / EFS / Redshift / ElastiCache encryption turned off, Azure SQL transparent data encryption off |
 | Admin or database port open to the internet | `0.0.0.0/0`, `::/0`, `*` or `Internet` on SSH, RDP, WinRM, VNC, MySQL, Postgres, SQL Server, Oracle, MongoDB, Redis, Elasticsearch and similar ports (security groups, GCP firewalls, Cloud SQL authorised networks, Azure NSGs) |
 | `*` on `*` permissions | AWS IAM policies (inline, managed, policy documents), Azure role definitions with `actions: ["*"]` |
-| Public entry with no WAF | internet-facing AWS application load balancers and API Gateway stages with no WAF association, Azure Application Gateway without WAF, Front Door with no security policy, GCP external backend services without a Cloud Armor policy |
+| Public entry with no WAF | internet-facing AWS application load balancers and API Gateway stages with no WAF association, Azure Application Gateway without WAF, Front Door with no security policy, GCP external backend services without a Cloud Armor policy, CloudFront distributions with no `web_acl_id` / `WebACLId` |
+| Public or broad cloud permissions | Google Cloud IAM: any role granted to `allUsers` / `allAuthenticatedUsers` on a project, folder, organization, secret, BigQuery dataset or table, Pub/Sub, KMS key or service account; `roles/owner` / `roles/editor` granted to a whole `domain:`; the same in a `google_iam_policy` document (a public Cloud Run or Cloud Functions invoker is not flagged: that is how a public endpoint is published) |
+| Plain HTTP or old TLS on a public endpoint | CloudFront (Terraform and CloudFormation) with a cache behaviour that allows plain HTTP (`allow-all`) or a minimum protocol version older than TLS 1.2 (`SSLv3`, `TLSv1`, `TLSv1_2016`, `TLSv1.1_2016`) |
 | Plain secrets in environment settings | Lambda, ECS, Cloud Run, Cloud Functions, App Service / Function apps, Container Apps, Kubernetes and Helm env values that look like a secret (by shape: provider key formats, or a literal under a name such as `*_PASSWORD` / `*_TOKEN` / `*_SECRET`). The value is never printed: the report says only where it is |
 | Kubernetes | privileged containers, `hostPath` volumes, containers that may run as root, namespaces with workloads and no NetworkPolicy, Ingress without TLS |
 
@@ -283,11 +285,12 @@ infrastructure); fixture, generated and build-output folders (`fixtures`, `__fix
 size, findings) is listed, never silent.
 
 **Listed as not understood, never guessed:** Helm `templates/` (not rendered), Pulumi programs (`Pulumi.yaml` is noted;
-the program code is read by the language packs, not as infrastructure), Terraform JSON (`.tf.json`), module calls
-(Terraform and Bicep modules are not followed), expressions and references (variables, functions, `!Ref`, ARM
+the program code is read by the language packs, not as infrastructure), Terraform JSON (`.tf.json`), remote modules
+(Terraform registry, git and URL sources, Bicep `br:` / `ts:` modules) and local modules past one level (local Terraform
+module folders and local Bicep module files are followed one level, in memory: their resources are checked in their own
+files and count for cross-file conclusions such as no-WAF; a module that calls further modules stops those conclusions), expressions and references (variables, functions, `!Ref`, ARM
 `[parameters()]`) which are never evaluated, and files too large, too deep or unparsable. A missing WAF or
-NetworkPolicy is only reported when nothing that could hold it was left unread. Not yet read: Google Cloud IAM
-wildcards (Google Cloud has no `*` permission), CloudFront, Pulumi YAML resources.
+NetworkPolicy is only reported when nothing that could hold it was left unread. Not yet read: Pulumi YAML resources.
 
 ## What it doesn't cover yet
 
