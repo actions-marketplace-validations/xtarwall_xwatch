@@ -1986,6 +1986,9 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
   const pos = cls.pos;
   let ctor: HelperDef | undefined, base: string | null | undefined; // undefined: no base; null: a base that cannot be followed
   let baseNs: string | undefined;
+  /** XW39 (0.2.10 item 5): a PHP base written qualified (`\\Exception`, `\\Vendor\\Base`, `Sub\\Base`): resolved by the
+   *  file's link (libBase) as written, never taken for a class of this file */
+  let phpQ: string | undefined;
   const afterName = cls.afterName;
   if (lang === "python") {
     // XW33C item 2: `class F(Base):` with no __init__ of its own runs the base's: followed when the base is a class of
@@ -2019,6 +2022,7 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
       b = b.trim();
       const q = /^([A-Za-z_$][\w$]*)[ \t]*\.[ \t]*([A-Za-z_$][\w$]*)$/.exec(b); // XW37 (item 18): `extends ns.Base`
       if (q && lang === "js") { baseNs = q[1]; base = q[2]; }
+      else if (lang === "php" && /^\\?[A-Za-z_]\w*(?:\\[A-Za-z_]\w*)*$/.test(b) && b.includes("\\")) { phpQ = b; base = b.slice(b.lastIndexOf("\\") + 1); }
       else base = /^[A-Za-z_$][\w$]*$/.test(b) ? b : null;
     }
     if (lang === "php" && /(?:^|[;{}])[ \t\r\n]*use[ \t]+[\\A-Za-z_]/.test(m.slice(brace, end))) base ??= null;
@@ -2038,6 +2042,7 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
     // the base's constructor runs: a class of this file is read here; XW37 (item 18) a base from another file is read
     // there, through this file's own link (an import, a required / included file); a base the link names as a library
     // or built-in (`extends Error`) runs library code (not followed, like a library call); a base that cannot be read: null
+    if (phpQ !== undefined) return f.libBase?.(phpQ) ? "inert" : null;
     const bci = classIndex(f);
     if (baseNs === undefined && (bci.classes.has(base) || bci.types.has(base) || bci.values.has(base) || !f.link)) return classTarget(f, ix, lang, base, depth + 1);
     const ln = f.link?.(base, baseNs);

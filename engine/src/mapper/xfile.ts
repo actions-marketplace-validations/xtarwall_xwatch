@@ -24,7 +24,7 @@
 import { builtinModules } from "node:module";
 import { definesName, type HelperFile, type SinkLang, type XLink } from "./sinks.ts";
 import { PHP_BUILTIN_CLASSES } from "./php-builtins.gen.ts";
-import { isBuiltin } from "./builtins.ts";
+import { isBuiltin, PY_STDLIB } from "./builtins.ts";
 
 /** foreign files one scan may prepare for cross-file following, and their total size: past either, listed. */
 export const MAX_XFILES = 256, MAX_XBYTES = 16 * 1024 * 1024;
@@ -84,7 +84,9 @@ export interface Linker {
 type Target = { path: string; name: string };
 /** unresolvedStar (XW33 item 2): a wildcard / required / included project file that cannot be read: a name found
  *  nowhere else (and not a language built-in) is then "unresolved", never silently a library call. */
-interface Links { bare: Map<string, Target[] | "unresolved">; ns: Map<string, string[] | "unresolved">; star: string[]; siblings: string[]; nsNames: Set<string>; unresolvedStar: boolean; libNames: Set<string> }
+/** phpUses / phpNamespaced (XW39, 0.2.10 item 5): every `use` of a PHP file (lower-case local name -> fully qualified
+ *  name) and whether the file declares a namespace: a base class is resolved the way PHP resolves it */
+interface Links { bare: Map<string, Target[] | "unresolved">; ns: Map<string, string[] | "unresolved">; star: string[]; siblings: string[]; nsNames: Set<string>; unresolvedStar: boolean; libNames: Set<string>; phpUses: Map<string, string>; phpNamespaced: boolean }
 
 /** XW39: the built-in name tables live in builtins.ts (a leaf module: sinks.ts reads them too, with no import cycle) */
 export { isBuiltin };
@@ -291,6 +293,55 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   };
   const firstSegs = new Set<string>();
   for (const p of paths) if (p.endsWith(".py")) for (const seg of p.split("/")) firstSegs.add(seg.replace(/\.py$/, ""));
+  /** XW39 (0.2.10 item 6): the import names of the project's declared Python requirements (PEP 503-normalised to
+   *  `a_b`), read once from requirements*.txt, pyproject.toml (PEP 621 / Poetry / PDM), setup.cfg, setup.py and Pipfile;
+   *  a distribution whose import name differs (PyYAML -> yaml) through a small table. An unknown mismatch is not
+   *  declared: a base class from it is listed (fail closed). */
+  let pyDecl: Set<string> | null = null;
+  const PY_DIST_IMPORT: Record<string, string[]> = { pyyaml: ["yaml"], beautifulsoup4: ["bs4"], pillow: ["pil"], scikit_learn: ["sklearn"], python_dateutil: ["dateutil"], opencv_python: ["cv2"], opencv_python_headless: ["cv2"], opencv_contrib_python: ["cv2"], python_dotenv: ["dotenv"], psycopg2_binary: ["psycopg2"], psycopg_binary: ["psycopg"], pyjwt: ["jwt"], attrs: ["attr", "attrs"], djangorestframework: ["rest_framework"], python_jose: ["jose"], mysqlclient: ["mysqldb"], protobuf: ["google"], pycryptodome: ["crypto"], pycryptodomex: ["cryptodome"], python_multipart: ["multipart"], websocket_client: ["websocket"], python_magic: ["magic"], setuptools: ["setuptools", "pkg_resources"], pymongo: ["pymongo", "bson", "gridfs"], python_socketio: ["socketio"], flask_sqlalchemy: ["flask_sqlalchemy"], google_cloud_storage: ["google"], google_api_python_client: ["googleapiclient"], django_cors_headers: ["corsheaders"], python_slugify: ["slugify"], email_validator: ["email_validator"], ruamel_yaml: ["ruamel"], msgpack_python: ["msgpack"], faiss_cpu: ["faiss"], pyopenssl: ["openssl"], pyserial: ["serial"], pyzmq: ["zmq"], pywin32: ["win32api", "win32con"] };
+  const pyNorm = (n: string) => n.toLowerCase().replace(/[-_.]+/g, "_");
+  const pyDeclared = (top: string): boolean => {
+    if (!pyDecl) {
+      const d = (pyDecl = new Set<string>());
+      const add = (spec: string) => {
+        const nm = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(spec)?.[1];
+        if (!nm) return;
+        const k = pyNorm(nm);
+        d.add(k);
+        for (const i of PY_DIST_IMPORT[k] ?? []) d.add(i);
+        if (k.startsWith("google_")) d.add("google");
+      };
+      const strings = (t: string) => { for (const q of t.matchAll(/"([^"\n]{1,300})"|'([^'\n]{1,300})'/g)) add(q[1] ?? q[2]); };
+      for (const p of paths) {
+        const b = p.slice(p.lastIndexOf("/") + 1);
+        const isReq = /^requirements[^/]*\.txt$/.test(b) || /(^|\/)requirements\/[^/]+\.txt$/.test(p);
+        if (!isReq && !["pyproject.toml", "setup.cfg", "setup.py", "Pipfile"].includes(b)) continue;
+        const t = textOf(p);
+        if (t === undefined) continue;
+        if (isReq) { for (const line of t.split("\n")) { const l = line.replace(/(^|\s)#.*$/, "").trim(); if (l && !l.startsWith("-")) add(l); } continue; }
+        if (b === "setup.py") { for (const m of t.matchAll(/\b(?:install_requires|extras_require|requires)\s*=\s*([\[{](?:"[^"\n]*"|'[^'\n]*'|[^\]}"'])*[\]}])/g)) strings(m[1]); continue; }
+        if (b === "setup.cfg") {
+          const ir = /^[ \t]*install_requires[ \t]*=([^\n]*(?:\n[ \t]+[^\n]*)*)/m.exec(t)?.[1];
+          if (ir) for (const l of ir.split("\n")) add(l.replace(/#.*$/, ""));
+          const ex = /\[options\.extras_require\]([^[]*)/.exec(t)?.[1];
+          if (ex) for (const l of ex.split("\n")) { const v = l.includes("=") ? l.slice(l.indexOf("=") + 1) : l; add(v); }
+          continue;
+        }
+        // pyproject.toml / Pipfile: quoted strings inside any `...dependencies = [ ]` / `requires = [ ]` array, and the
+        // keys of every `[...dependencies]` / `[packages]` / `[dev-packages]` table
+        let sec = "";
+        for (const line of t.split("\n")) {
+          const h = /^\s*\[+([^\]]+)\]+\s*$/.exec(line);
+          if (h) { sec = h[1].trim(); continue; }
+          if (/(?:^|\.)(?:dependencies|dev-dependencies|packages|dev-packages|optional-dependencies|dependency-groups)$/.test(sec)) { const k = /^\s*"?([A-Za-z0-9][A-Za-z0-9._-]*)"?\s*=/.exec(line); if (k && k[1] !== "python") add(k[1]); }
+        }
+        // an array is read up to its first `]` outside a string (`"pkg[extra]>=1"` keeps its extras inside the string)
+        for (const m of t.matchAll(/(?:^|\n)\s*[\w.-]*(?:dependencies|requires)\s*=\s*\[((?:"[^"\n]*"|'[^'\n]*'|[^\]"'])*)\]/g)) strings(m[1]);
+        if (/\[project\.optional-dependencies\]|\[dependency-groups\]/.test(t)) for (const m of t.matchAll(/(?:^|\n)\s*[\w.-]+\s*=\s*\[((?:"[^"\n]*"|'[^'\n]*'|[^\]"'])*)\]/g)) strings(m[1]);
+      }
+    }
+    return pyDecl.has(pyNorm(top));
+  };
   /** an absolute Python module: the file, "unresolved" (its package is in the project, the module is not), or null */
   const pyAbs = (from: string, mod: string): string | "unresolved" | null => {
     for (let d: string | null = dirOf(from); d !== null; d = d === "" ? null : dirOf(d)) { const f = pyMod(d, mod); if (f) return f; }
@@ -391,7 +442,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   };
 
   function parse(hf: HelperFile, path: string, lang: SinkLang): Links {
-    const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set(), unresolvedStar: false, libNames: new Set() };
+    const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set(), unresolvedStar: false, libNames: new Set(), phpUses: new Map(), phpNamespaced: false };
     const { code, masked } = hf;
     const addBare = (local: string, t: Target[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*$/.test(local)) { L.bare.set(local, t); L.nsNames.add(local); } };
     const addNs = (local: string, t: string[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(local)) { L.ns.set(local, t); L.nsNames.add(local); } };
@@ -447,7 +498,19 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         for (let i = 1; i < dots && base !== null; i++) base = base === "" ? null : dirOf(base);
         const file = dots ? (base === null ? "unresolved" : mod ? (pyMod(base, mod) ?? "unresolved") : (pyMod(base, "__init__") ?? null)) : mod ? pyAbs(path, mod) : null;
         // XW37C: `from flask.views import MethodView` (no project module): the names it binds are library code
-        if (file === null && !dots) { for (const part of m[3].replace(/[()]/g, "").split(",")) { const n = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part); if (n) L.libNames.add(n[2] ?? n[1]); } continue; }
+        // XW39 (0.2.10 item 6): only when the module is in the standard library or a declared requirement
+        // (requirements*.txt, pyproject.toml, setup.cfg, setup.py, Pipfile); a module whose first segment is a name of the
+        // project's own files or folders is project code that could not be found: its names are "unresolved" (listed)
+        if (file === null && !dots) {
+          const top = mod.split(".")[0];
+          const kind = firstSegs.has(top) ? "unresolved" : PY_STDLIB.has(top) || pyDeclared(top) ? "lib" : null;
+          if (kind) for (const part of m[3].replace(/[()]/g, "").split(",")) {
+            const n = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part);
+            if (!n) continue;
+            if (kind === "lib") L.libNames.add(n[2] ?? n[1]); else addBare(n[2] ?? n[1], "unresolved");
+          }
+          continue;
+        }
         if (file === null && !(dots && !mod)) continue;
         const pkgDir = dots ? (base === null ? null : join(base, mod.split(".").join("/"))) : file && file !== "unresolved" && file.endsWith("/__init__.py") ? dirOf(file) : null;
         for (const part of m[3].replace(/[()]/g, "").split(",")) {
@@ -509,13 +572,15 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       // one nothing shows to be a dependency) stays unknown: listed when it cannot be read
       for (const m of masked.matchAll(/(?:^|[;{}])[ \t\r\n]*use[ \t]+\\?([A-Za-z_][\w\\]*)(?:[ \t]*\{([^}]{0,2000})\}|[ \t]+as[ \t]+([A-Za-z_]\w*))?[ \t]*;/g)) {
         const one = (fq: string, alias?: string) => {
-          if (!phpLib(fq)) return; // XW37C (review item 5): positive evidence only
           const local = alias ?? fq.split("\\").pop()!;
+          if (local) L.phpUses.set(local.toLowerCase(), fq.replace(/^\\+/, ""));
+          if (!phpLib(fq)) return; // XW37C (review item 5): positive evidence only
           if (local) L.libNames.add(local);
         };
         if (m[2] !== undefined) for (const part of m[2].split(",")) { const g = /^\s*\\?([A-Za-z_][\w\\]*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part); if (g) one(m[1] + g[1], g[2]); }
         else one(m[1], m[3]);
       }
+      L.phpNamespaced = /(?:^|[;{}])[ \t\r\n]*namespace[ \t]+\\?[A-Za-z_]/.test(masked);
     } else if (lang === "dotnet") {
       // XW37 (item 27): `using static App.Net;` puts Net's members in scope like a wildcard; a project type named before
       // a call (`Net.RunPing(h)`) is a namespace to its files. A type this file declares itself is left to the same-file
@@ -646,7 +711,21 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       // XW37C (review items 6, 10): a built-in CLASS (never the function list, never a name suffix) or a verified library
       // import; a project-declared class of any name is followed / listed
       hf.libBase = (name: string, ns?: string) => ns !== undefined ? get().libNames.has(ns)
+        : lang === "php" ? phpLibBase(name)
         : isBuiltinClass(lang, name) || get().libNames.has(name);
+      /** XW39 (0.2.10 item 5): a PHP base resolved as PHP does: `\\Name` is the global class (a built-in class, or a
+       *  library on positive evidence); a name the file `use`s is that class (a built-in class only by a single-segment
+       *  `use Name;`, else library only when phpLib accepts it); any other name in a namespaced file is a class of that
+       *  (project) namespace, never a built-in; in a file with no namespace, a built-in class */
+      const phpLibBase = (name: string): boolean => {
+        const l = get();
+        if (name.startsWith("\\")) { const g = name.replace(/^\\+/, ""); return g.includes("\\") ? phpLib(g) : isBuiltinClass("php", g); }
+        const [head, ...rest] = name.split("\\");
+        const u = l.phpUses.get(head.toLowerCase());
+        if (u !== undefined) { const fq = [u, ...rest].join("\\"); return fq.includes("\\") ? phpLib(fq) : isBuiltinClass("php", fq); }
+        if (l.phpNamespaced) return false;
+        return rest.length ? phpLib(name) : isBuiltinClass("php", name);
+      };
       /** the files in `ps` that define `name`; "over_budget" / "unresolved" when one cannot be opened */
       const definers = (ps: string[], name: string): HelperFile[] | "over_budget" | "unresolved" => {
         const out: HelperFile[] = [];
