@@ -169,3 +169,25 @@ test("XW39C-LOW: definedNames counts `for <names> in` targets and def / function
   const t2 = minMs(() => definedNames("def f(" + "a,".repeat(500_000)));
   assert.ok(t2 < 400, `def params 1 MB: ${t2.toFixed(0)} ms`);
 });
+
+/* ---------------- late auto-review items 16-17 (dispatcher round) ---------------- */
+test("XW39C-17: a plain `import helpers` of a skipped project module is unresolved (listed)", () => {
+  const view = (body: string): F => ({ path: "app.py", text: `from flask import Flask, request\n${body}\napp = Flask(__name__)\n\n@app.get("/x")\ndef x():\n    h = request.args.get("h")\n    return helpers.run_ping(h)\n` });
+  const helpers: F = { path: "helpers.py", text: `import os\ndef run_ping(h):\n    os.system("ping " + h)\n` };
+  const req: F = { path: "requirements.txt", text: "flask\n" };
+  assert.deepEqual(at(mapFiles([req, view("import helpers"), helpers])).kinds, ["cmd_injection"]);
+  assert.ok(listed(at(mapFiles([req, view("import helpers")], skip("helpers.py")))), "skipped helpers.py: listed");
+  assert.ok(listed(at(mapFiles([{ path: "requirements.txt", text: "flask\nhelpers\n" }, view("import helpers")], skip("helpers.py")))), "skipped + declared: listed");
+});
+
+test("XW39C-16: a PHP group `use` with a long prefix and many items stays linear (expansion is bounded)", { timeout: 60_000 }, () => {
+  const php = (n: number) => {
+    const pre = "A\\".repeat(Math.floor(n / 4)) + "B";
+    const items = Array.from({ length: Math.floor(n / 4) }, (_, i) => `C${i}`).join(",");
+    return [{ path: "composer.json", text: '{"autoload":{"psr-4":{"App\\\\":"src/"}}}' },
+      { path: "src/X.php", text: `<?php\nnamespace App;\nuse ${pre}\\{${items}};\nclass X extends Controller { public function x() { system($_GET["h"]); } }\n` }];
+  };
+  const t1 = minMs(() => mapFiles(php(64_000))), t2 = minMs(() => mapFiles(php(128_000)));
+  assert.ok(t2 < 2000, `128k: ${t2.toFixed(0)} ms`);
+  assert.ok(t2 < 3 * Math.max(t1, 20), `doubling: ${t1.toFixed(0)} -> ${t2.toFixed(0)} ms`);
+});

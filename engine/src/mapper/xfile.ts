@@ -504,7 +504,10 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   const pyAbs = (from: string, mod: string): string | "unresolved" | null => {
     for (let d: string | null = dirOf(from); d !== null; d = d === "" ? null : dirOf(d)) { const f = pyMod(d, mod); if (f) return f; }
     for (const r of ["src", "app"]) { const f = pyMod(r, mod); if (f) return f; }
-    return firstSegs.has(mod.split(".")[0]) && dirFiles.has(mod.split(".")[0]) ? "unresolved" : null;
+    if (firstSegs.has(mod.split(".")[0]) && dirFiles.has(mod.split(".")[0])) return "unresolved";
+    // auto-review PR42 item 17: `import helpers` where helpers.py was skipped (cap / size) is a project module we
+    // could not read: unresolved (listed), never silent
+    return pySkipped.length && pyOwnModule(mod).some((p) => pySkipped.includes(p)) ? "unresolved" : null;
   };
   const goModule = (dir: string): { root: string; name: string } | null => {
     for (let d: string | null = dir; d !== null; d = d === "" ? null : dirOf(d)) {
