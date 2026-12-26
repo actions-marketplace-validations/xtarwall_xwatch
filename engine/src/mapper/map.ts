@@ -269,7 +269,7 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     const hp = x.r.sinkFile ?? x.r.file, hl = x.r.lang ?? "js";
     const hf = helperFile(hp, hl);
     const s = handlerSinks(code, masked, hl, hf ?? (unprepared.has(`${hl}:${hp}`) ? { code: "", masked: "", blind: true, unreadable: true }
-      : (byPathText(hp)?.length ?? 0) > 4 * 256 * 1024 ? { code: "", masked: "", blind: true } : undefined));
+      : (byPathText(hp)?.length ?? 0) > 4 * 256 * 1024 ? { code: "", masked: "", blind: true, raw: byPathText(hp) } : undefined));
     if (s.skipped) local.skipped.push({ ...at, reason: s.skipped });
     const kinds = new Map<SinkKind, { weak: boolean; guardAt?: number }>(s.hits.map((h) => [h.kind, { weak: h.weak === true, guardAt: h.guardAt }]));
     if (!x.r.lang && buildsSqlFromInput(code, masked)) kinds.set("sql_concat", { weak: false });

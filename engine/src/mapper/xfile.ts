@@ -86,7 +86,7 @@ type Target = { path: string; name: string };
  *  nowhere else (and not a language built-in) is then "unresolved", never silently a library call. */
 /** phpUses / phpNamespaced (XW39, 0.2.10 item 5): every `use` of a PHP file (lower-case local name -> fully qualified
  *  name) and whether the file declares a namespace: a base class is resolved the way PHP resolves it */
-interface Links { bare: Map<string, Target[] | "unresolved">; ns: Map<string, string[] | "unresolved">; star: string[]; siblings: string[]; nsNames: Set<string>; unresolvedStar: boolean; libNames: Set<string>; phpUses: Map<string, string>; phpNamespaced: boolean }
+interface Links { bare: Map<string, Target[] | "unresolved">; ns: Map<string, string[] | "unresolved">; star: string[]; siblings: string[]; nsNames: Set<string>; unresolvedStar: boolean; libNames: Set<string>; phpUses: Map<string, string>; phpNamespaced: boolean; unknownNames: Set<string>; phpUseBad: boolean }
 
 /** XW39: the built-in name tables live in builtins.ts (a leaf module: sinks.ts reads them too, with no import cycle) */
 export { isBuiltin };
@@ -388,6 +388,24 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
     }
     return pyDecl.has(pyNorm(top));
   };
+  /** XW39B (XW39 leftover): the project files that would be module `mod` on the path (`.../a/b.py`, `.../a/b/__init__.py`),
+   *  once per module; and whether one of them defines `name` at top level (its text charged to the work budget once) */
+  const pyOwnMods = new Map<string, string[]>(), pyDefCache = new Map<string, string>();
+  const pyOwnModule = (mod: string): string[] => {
+    let l = pyOwnMods.get(mod);
+    if (l) return l;
+    const s = mod.split(".").join("/"), tails = [`${s}.py`, `${s}/__init__.py`];
+    pyOwnMods.set(mod, (l = [...paths].filter((p) => tails.some((x) => p === x || p.endsWith(`/${x}`)))));
+    return l;
+  };
+  const pyDefines = (p: string, name: string): boolean => {
+    let t = pyDefCache.get(p);
+    if (t === undefined) { t = textOf(p); if (t === undefined) return true; work -= t.length; pyDefCache.set(p, t); }
+    if (new RegExp(`^(?:(?:async[ \\t]+)?def|class)[ \\t]+${name}\\b|^${name}[ \\t]*(?::[^=\\n]*)?=`, "m").test(t)) return true;
+    const w = new RegExp(`\\b${name}\\b`);
+    for (const m of t.matchAll(/^(?:from|import)[ \t][^\n]*/gm)) if (w.test(m[0])) return true;
+    return false;
+  };
   /** an absolute Python module: the file, "unresolved" (its package is in the project, the module is not), or null */
   const pyAbs = (from: string, mod: string): string | "unresolved" | null => {
     for (let d: string | null = dirOf(from); d !== null; d = d === "" ? null : dirOf(d)) { const f = pyMod(d, mod); if (f) return f; }
@@ -545,7 +563,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   };
 
   function parse(hf: HelperFile, path: string, lang: SinkLang): Links {
-    const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set(), unresolvedStar: false, libNames: new Set(), phpUses: new Map(), phpNamespaced: false };
+    const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set(), unresolvedStar: false, libNames: new Set(), phpUses: new Map(), phpNamespaced: false, unknownNames: new Set(), phpUseBad: false };
     const { code, masked } = hf;
     const addBare = (local: string, t: Target[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*$/.test(local)) { L.bare.set(local, t); L.nsNames.add(local); } };
     const addNs = (local: string, t: string[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(local)) { L.ns.set(local, t); L.nsNames.add(local); } };
@@ -604,13 +622,21 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         // XW39 (0.2.10 item 6): only when the module is in the standard library or a declared requirement
         // (requirements*.txt, pyproject.toml, setup.cfg, setup.py, Pipfile); a module whose first segment is a name of the
         // project's own files or folders is project code that could not be found: its names are "unresolved" (listed)
+        // XW39B (XW39 leftover): stdlib / declared first; a project file or folder of the same name makes a name
+        // "unresolved" only when the project module itself defines it. XW39B (review XW39 4): `*` from such a module is
+        // an unresolved wildcard. XW39B (review XW39 6): names from an unknown module (neither) are never built-ins.
         if (file === null && !dots) {
           const top = mod.split(".")[0];
-          const kind = firstSegs.has(top) ? "unresolved" : PY_STDLIB.has(top) || pyDeclared(top) ? "lib" : null;
-          if (kind) for (const part of m[3].replace(/[()]/g, "").split(",")) {
-            const n = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part);
+          const kind = PY_STDLIB.has(top) || pyDeclared(top) ? "lib" : firstSegs.has(top) ? "unresolved" : null;
+          const own = kind === "lib" && firstSegs.has(top) ? pyOwnModule(mod) : [];
+          for (const part of m[3].replace(/[()]/g, "").split(",")) {
+            const n = /^\s*([A-Za-z_]\w*|\*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(part);
             if (!n) continue;
-            if (kind === "lib") L.libNames.add(n[2] ?? n[1]); else addBare(n[2] ?? n[1], "unresolved");
+            if (n[1] === "*") { if (kind === "unresolved" || own.length) L.unresolvedStar = true; continue; }
+            const local = n[2] ?? n[1];
+            if (kind === null) L.unknownNames.add(local);
+            else if (kind === "lib" && !own.some((p) => pyDefines(p, n[1]))) L.libNames.add(local);
+            else addBare(local, "unresolved");
           }
           continue;
         }
@@ -818,6 +844,8 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       // import; a project-declared class of any name is followed / listed
       hf.libBase = (name: string, ns?: string) => ns !== undefined ? get().libNames.has(ns)
         : lang === "php" ? phpLibBase(name)
+        // XW39B (review XW39 6): a name an unknown Python import binds is never a built-in class
+        : lang === "python" && get().unknownNames.has(name) ? false
         : isBuiltinClass(lang, name) || get().libNames.has(name);
       /** XW39 (0.2.10 item 5): a PHP base resolved as PHP does: `\\Name` is the global class (a built-in class, or a
        *  library on positive evidence); a name the file `use`s is that class (a built-in class only by a single-segment

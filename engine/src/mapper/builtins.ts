@@ -29,3 +29,33 @@ export function isBuiltin(lang: SinkLang, name: string): boolean {
 /** XW39 (0.2.10 item 6): Python standard-library top-level modules (`sys.stdlib_module_names` of 3.14, plus the modules
  *  removed since 3.12, so an older app's import is still known). An import from one of these is library code. */
 export const PY_STDLIB = new Set("__future__ abc annotationlib antigravity argparse array ast asynchat asyncio asyncore atexit base64 bdb binascii bisect builtins bz2 cProfile calendar cgi cgitb chunk cmath cmd code codecs codeop collections colorsys compileall compression concurrent configparser contextlib contextvars copy copyreg crypt csv ctypes curses dataclasses datetime dbm decimal difflib dis distutils doctest email encodings ensurepip enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http idlelib imaplib imghdr imp importlib inspect io ipaddress itertools json keyword lib2to3 linecache locale logging lzma mailbox mailcap marshal math mimetypes mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath nturl2path numbers opcode operator optparse os ossaudiodev pathlib pdb pickle pickletools pipes pkgutil platform plistlib poplib posix posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re readline reprlib resource rlcompleter runpy sched secrets select selectors shelve shlex shutil signal site smtpd smtplib sndhdr socket socketserver spwd sqlite3 sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct subprocess sunau symtable sys sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle turtledemo types typing unicodedata unittest urllib uu uuid venv warnings wave weakref webbrowser winreg winsound wsgiref xdrlib xml xmlrpc zipapp zipfile zipimport zlib zoneinfo".split(" "));
+
+/** XW39B (review XW39 1): the exact built-ins a blind (> 1 MiB) handler file may call with input and stay quiet: pure
+ *  conversions, measures and output to stdout (no I/O a security sink cares about, no callback, no dynamic dispatch). A
+ *  name is skipped only when the file's own text defines no such name (definedNames). Never a prefix, never globalThis. */
+const SAFE_BUILTIN: Partial<Record<SinkLang, Set<string>>> = {
+  js: new Set("String Number Boolean BigInt parseInt parseFloat isNaN isFinite encodeURIComponent decodeURIComponent encodeURI decodeURI".split(" ")),
+  python: new Set("str int float bool len repr abs print".split(" ")),
+  ruby: new Set("String Integer Float puts p".split(" ")),
+  go: new Set("len cap".split(" ")),
+  php: new Set("strlen intval strval floatval boolval count".split(" ")),
+};
+export function isSafeBuiltin(lang: SinkLang, name: string): boolean {
+  return SAFE_BUILTIN[lang]?.has(lang === "php" ? name.toLowerCase() : name) ?? false;
+}
+
+/** XW39B (review XW39 1): every name a source text may define or bind, read in one pass over the raw text (comments and
+ *  strings included: a name only seen there counts too, which keeps listing): after def / class / function / func / fn /
+ *  const / let / var / alias / as, an assignment `name =` / `name :=`, and every identifier on an import line
+ *  (`import ...`, `from x import ...`, `import { ... }`, `use ...;`) or in a destructuring `const { ... } =`. Linear:
+ *  each bounded capture is read once. */
+export function definedNames(text: string): Set<string> {
+  const out = new Set<string>();
+  const RE = /(?<![\w$.])(?:def|class|function\*?|func|fn|const|let|var|alias|as)[ \t]+(?:self\.)?&?\$?([A-Za-z_$][\w$]*[!?]?)|(?<![\w$.])\$?([A-Za-z_$][\w$]*)[ \t]*(?:=(?![=>~])|:=)|(?:^|[;{}])[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?(?:import|use)\b([^\n;]{0,2000})|(?<![\w$.])(?:const|let|var)[ \t]*[{[]([^\n=]{0,2000})/gm;
+  for (const m of text.matchAll(RE)) {
+    if (m[1]) out.add(m[1]);
+    else if (m[2]) out.add(m[2]);
+    else for (const id of (m[3] ?? m[4] ?? "").matchAll(/[A-Za-z_$][\w$]*/g)) out.add(id[0]);
+  }
+  return out;
+}

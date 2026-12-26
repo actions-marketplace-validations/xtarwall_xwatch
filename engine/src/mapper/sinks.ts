@@ -14,7 +14,7 @@ import { preparePy } from "./lang/python/source.ts";
 import { prepareJvm } from "./lang/jvm/source.ts";
 import { prepareCs } from "./lang/dotnet/source.ts";
 import { preparePhp } from "./lang/php/source.ts";
-import { isBuiltin } from "./builtins.ts";
+import { definedNames, isSafeBuiltin } from "./builtins.ts";
 
 export type SinkKind = "cmd_injection" | "ssrf" | "path_traversal" | "sql_concat";
 /** weak = a guard-like check was found in the handler (at offset `guardAt` of the handler text): it may or may not cover
@@ -1174,6 +1174,8 @@ export interface HelperFile {
   libBase?: (name: string, ns?: string) => boolean;
   /** XW37C: the file was too large to prepare (code / masked are empty): its same-file helpers cannot be read */
   blind?: boolean;
+  /** XW39B (review XW39 1): a blind file's raw text, when it could be read (only to see which names the file defines) */
+  raw?: string;
   /** XW38 (0.2.10 item 7): the file could not be read again or prepared (the read or the lexer threw): nothing about its
    *  helpers or links is known, so any call in the handler (bare or qualified, input or not: a same-file helper may read
    *  the request itself) lists the route as calls_unread */
@@ -2104,6 +2106,14 @@ function* csQualifiedCalls(m: string): Generator<{ index: number; recv: string; 
   }
 }
 
+/** XW39B (review XW39 1): the names a blind / unindexed file defines, read once per file */
+const BLIND_DEFS = new WeakMap<HelperFile, Set<string>>();
+function defsOf(file: HelperFile, src: string): Set<string> {
+  let d = BLIND_DEFS.get(file);
+  if (!d) BLIND_DEFS.set(file, (d = definedNames(src)));
+  return d;
+}
+
 function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, masked: string, lang: SinkLang, file: HelperFile): SinkResult {
   const ix0 = indexOf(file, lang);
   // XW37C: a file that cannot be indexed (over 4 x MAX_HANDLER_BYTES, or its texts do not line up) hides its same-file
@@ -2119,15 +2129,20 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
   if (!ix0 || file.blind) {
     const t = own.ctx.table;
     // XW39 (0.2.10 item 7): a language built-in (`String(h)`, `str(h)`, `len(h)`) is no hidden helper: not listed
+    // XW39B (review XW39 1): only an exact side-effect-free list (isSafeBuiltin), and only when the file's own text is
+    // known and defines no such name (a same-file `def str(h)` / `const String = ...` / `from x import len` is a helper);
+    // with no text, every such call keeps listing
+    const src = file.blind ? file.raw : file.code;
+    const skipName = (n: string) => NOT_NAME.has(n) || (isSafeBuiltin(lang, n) && src !== undefined && src !== "" && !defsOf(file, src).has(n));
     for (const m of masked.matchAll(/(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*\(/g)) {
-      if (NOT_NAME.has(m[1]) || isBuiltin(lang, m[1])) continue;
+      if (skipName(m[1])) continue;
       const o = m.index! + m[0].length - 1, e = t && t[o] > o ? t[o] : Math.min(masked.length, o + 4000);
       if (own.ctx.carries({ code: code.slice(o, e), masked: masked.slice(o, e) })) { blind = true; break; }
     }
     // XW39 (0.2.10 item 7): a Ruby call without brackets (`run_ping params[:h]`) may be a same-file helper too: listed
     // when the rest of its line carries input (one pass, each line read from the one match before it)
     if (!blind && lang === "ruby") for (const m of masked.matchAll(RUBY_BARE)) {
-      if (NOT_NAME.has(m[1]) || isBuiltin(lang, m[1])) continue;
+      if (skipName(m[1])) continue;
       const from = m.index! + m[0].length, nl = masked.indexOf("\n", from), e = Math.min(nl < 0 ? masked.length : nl, from + MULTI_CHARS);
       if (own.ctx.carries({ code: code.slice(from, e), masked: masked.slice(from, e) })) { blind = true; break; }
     }
