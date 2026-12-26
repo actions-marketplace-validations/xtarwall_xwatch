@@ -2071,13 +2071,36 @@ const QCALL = /(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*(?:\.|::)[ \t]*([A-Za-z_$][\
  *  (`_svc⏎⏎    .Run(h)` was silent). One `\s*` between each pair of non-blank tokens, never two blank runs side by side:
  *  each run is read from the one token before it (linear). */
 const QNAME_CS = /(?<![\w$.>:])(?:this\s*\.\s*)?([A-Za-z_$][\w$]*)\s*(?:!?\??\.|::)\s*([A-Za-z_$][\w$]*)(?![\w$])/g;
-/** C# qualified calls in `m` as { index, recv, name, open }: one regex pass plus a bounded scan per name (linear). */
-function* csQualifiedCalls(m: string): Generator<{ index: number; recv: string; name: string; open: number }> {
+/** C# qualified calls in `m` as { index, recv, name, open }: one regex pass plus a bounded scan per name (linear).
+ *  XW39 (0.2.10 item 12, review XW38 1): generic arguments csAngleEnd cannot line up (over its bound, a `*`, a `=`) were
+ *  dropped (silent). When a `>` then blanks then `(` follows before the statement ends (`;` `{` `}`), or the scan reaches
+ *  its bound, the call is yielded with open -1 and `unlined` (the text from the `<` to the end of the call's arguments):
+ *  the follower lists it when that text carries input. A comparison (`_svc.Count < h.Length)`) has no `>(` and is not a
+ *  call. One forward scan per body: a `<` inside text an earlier scan read reuses that scan's answer (linear). */
+const UNLINED_SCAN = 4000;
+function* csQualifiedCalls(m: string): Generator<{ index: number; recv: string; name: string; open: number; unlined?: { from: number; paren: number } }> {
+  let scanned = -1, foundAt = -1;
   for (const q of m.matchAll(QNAME_CS)) {
     // blanks (a masked comment is blanks) before `<` / `(` and after `>` are skipped with no cap, as `\s*\(` did: linear,
     // as matches never overlap and each blank run is read from the one name or `>` before it
-    const open = csOpenAfter(m, q.index! + q[0].length, MAX_HANDLER_BYTES, true);
-    if (open >= 0) yield { index: q.index!, recv: q[1], name: q[2], open };
+    const after = q.index! + q[0].length;
+    const open = csOpenAfter(m, after, MAX_HANDLER_BYTES, true);
+    if (open >= 0) { yield { index: q.index!, recv: q[1], name: q[2], open }; continue; }
+    const lt = skipBlanks(m, after, true, m.length);
+    if (m[lt] !== "<") continue;
+    if (lt >= scanned) {
+      foundAt = -1;
+      let i = lt + 1;
+      const lim = Math.min(m.length, lt + 1 + UNLINED_SCAN);
+      for (; i < lim; i++) {
+        const c = m[i];
+        if (c === ";" || c === "{" || c === "}") break;
+        if (c === ">") { const p = skipBlanks(m, i + 1, true, lim); if (m[p] === "(") { foundAt = p; break; } }
+      }
+      if (foundAt < 0 && i >= lim && lim < m.length) foundAt = lim; // the bound: not lined up, listed when it carries input
+      scanned = foundAt >= 0 ? foundAt + 1 : i + 1;
+    }
+    if (foundAt >= lt) yield { index: q.index!, recv: q[1], name: q[2], open: -1, unlined: { from: lt, paren: foundAt } };
   }
 }
 
@@ -2258,12 +2281,22 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (ctx.carries({ code: bodyCode.slice(m.index!, e), masked: bodyMasked.slice(m.index!, e) })) { over = true; break; }
     }
     // XW33: a module-qualified call into another project file (`db.findUser(id)`, `from . import repo; repo.find(uid)`)
-    const qcalls: Iterable<{ recv: string; name: string; open: number }> = !(sc.file.link && sc.file.nsNames?.size) ? []
+    const qcalls: Iterable<{ recv: string; name: string; open: number; unlined?: { from: number; paren: number } }> = !(sc.file.link && sc.file.nsNames?.size) ? []
       : lang === "dotnet" ? csQualifiedCalls(bodyMasked)
       : (function* () { for (const m of bodyMasked.matchAll(QCALL)) yield { recv: m[1], name: m[2], open: m.index! + m[0].length - 1 }; })();
     for (const m of qcalls) {
       if (work < 0) return;
       if (!sc.file.nsNames!.has(m.recv)) continue;
+      // XW39 (0.2.10 item 12): generic arguments that cannot be lined up on a project receiver: the call is not followed;
+      // listed (over_budget) when the text from its `<` to the end of its arguments carries input
+      if (m.unlined) {
+        const { from, paren } = m.unlined;
+        const e = m.open < 0 && bodyMasked[paren] === "(" && table[paren] > paren ? table[paren] + 1 : Math.min(bodyMasked.length, paren + UNLINED_SCAN);
+        work -= 1 + (e - from);
+        if (work < 0) { over = true; return; }
+        if (ctx.carries({ code: bodyCode.slice(from, e), masked: bodyMasked.slice(from, e) })) over = true;
+        continue;
+      }
       const open = m.open, end = table[open];
       work -= 1 + (end > open ? end - open : Math.min(4000, bodyMasked.length - open));
       if (work < 0) { over = true; return; }

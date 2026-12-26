@@ -74,6 +74,10 @@ test("XW39-12: a qualified C# call on a project receiver whose `<...>` cannot be
   }
   // a library receiver with such arguments stays quiet
   assert.deepEqual(at(mapFiles([csproj, svc(), ctl("", field, `Console.Out.Write<int*>(h)`)])), QUIET);
+  // a comparison on a project receiver is not a call (no `>` then `(` before the statement ends)
+  for (const cmp of ["_svc.Count < h.Length", "_svc.Count < h.Length ? h : \"\"", "_svc.Count<h.Length && h.Length > 2"]) {
+    assert.deepEqual(at(mapFiles([csproj, svc(), ctl("", field, cmp)])), QUIET, cmp);
+  }
 });
 
 /* ---------------- item 13 (XW38 residual): a receiver split over 2+ blank lines before the `.` ---------------- */
