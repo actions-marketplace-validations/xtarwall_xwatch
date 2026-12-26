@@ -176,6 +176,10 @@ test("XW39B-3: while partial, a composer.lock prefix does not cover a class a pr
   assert.deepEqual(phpRun(`use Acme\\Core\\Base;`, "Base", [c, lock(), ...phpFiller, ownBase], "'x'"), QUIET);
   // twins: partial with no such project path; a vendor/ path does not count
   assert.deepEqual(phpRun(`use Acme\\Core\\Base;`, "Base", [c, lock(), ...phpFiller]), QUIET);
+  // a project file named after the class whose namespace WAS read (a Laravel app's own Controller.php) does not count
+  const illum: F = { path: "composer.lock", text: JSON.stringify({ packages: [{ name: "laravel/framework", autoload: { "psr-4": { "Illuminate\\": "src/Illuminate/" } } }] }) };
+  const appCtl: F = { path: "app/Http/Controllers/Controller.php", text: `<?php\nnamespace App\\Http\\Controllers;\nabstract class Controller {}\n` };
+  assert.deepEqual(phpRun(`use Illuminate\\Routing\\Controller;`, "Controller", [c, illum, appCtl, ...phpFiller]), QUIET);
   // a path package (in-repo code): its autoload prefix is no library evidence, partial or not (it was quiet)
   assert.deepEqual(phpRun(`use Acme\\Core\\Base;`, "Base", [c, lock({ type: "path", url: "./packages/core" })]).skipped, ["calls_unread"]);
   assert.deepEqual(phpRun(`use Acme\\Core\\Base;`, "Base", [c, lock({ type: "zip", url: "https://x/y.zip" })]), QUIET);
@@ -195,6 +199,13 @@ test("XW39B-5: PHP `use` with commas, aliases and brace groups is parsed; an unp
   assert.deepEqual(phpRun(`use App\\Other, Exception;`, "Exception"), QUIET);
   assert.deepEqual(phpRun(`use Illuminate\\Database\\{Eloquent\\Model, Query\\Builder};`, "Model"), QUIET);
   assert.deepEqual(phpRun(`use function App\\Support\\Exception;`, "Exception"), QUIET);
+  // only statement-level imports: a trait `use` in a class body (lists, conflict blocks, odd clauses) and a closure's
+  // `use ($x)` are not imports and never make the file's imports "unparsable"
+  const pinger = (text: string, arg = "$h") => at(mapFiles([comp(PSR4), phpRoute(`(new Pinger(${arg}))->x`), { path: "app/Pinger.php", text }]));
+  assert.deepEqual(pinger(`<?php\nclass Pinger extends Exception {\n    use HasFactory, Notifiable;\n    use A, B { A::x insteadof B; }\n    use Weird\\{Thing as};\n    public function f($x) { return function () use ($x) { return $x; }; }\n}\n`), QUIET);
+  // a braced global `namespace { }` block: its `use` is an import (depth 1 inside the namespace brace)
+  assert.deepEqual(pinger(`<?php\nnamespace {\nuse App\\Support\\Exception;\nclass Pinger extends Exception {\n}\n}\n`).skipped, ["calls_unread"]);
+  assert.deepEqual(pinger(`<?php\nnamespace {\nuse Exception;\nclass Pinger extends Exception {\n}\n}\n`), QUIET);
 });
 
 /* ---------------- C# helpers (as XW39-1/2) ---------------- */
