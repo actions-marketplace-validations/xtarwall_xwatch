@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- XW39 review fix round (independent review of PR #42: 2 HIGH, 4 MEDIUM, 1 LOW fixed). requirements*.txt and setup.cfg
+- XW39 review fix round (independent review of PR #42: 2 HIGH, 3 MEDIUM and 1 of 2 LOW fixed). requirements*.txt and setup.cfg
   comments are cut by one forward scan, and `\r` ends a line: a 512 KiB line of `#` runs ending in `\r` or U+2028 took
   about a minute (quadratic) and now takes milliseconds; the dependency-summary reader had the same shape and is fixed
   the same way. A PHP `use` that cannot be parsed now keeps every base class that is not fully qualified from counting
