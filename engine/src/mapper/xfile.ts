@@ -366,6 +366,8 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   /** XW37B (review item 3): the type table is partial (past MAX_XFILES .cs files, the work budget, or a file that could not
    *  be read): a type missing from it may still be a project type */
   let csPartial = false;
+  /** XW39 (0.2.10 item 2): the .cs files the table read, and the `global using` namespaces they declare */
+  const csRead = new Set<string>(), csGlobalUsings = new Set<string>();
   const CS_TYPE = /(?<![\w$.])(?:class|struct|record|interface|enum)(?=[ \t]+([A-Za-z_]\w*))/g;
   const push = (map: Map<string, string[]>, k: string, p: string) => { let l = map.get(k); if (!l) map.set(k, (l = [])); if (l[l.length - 1] !== p) l.push(p); };
   const csTypeFiles = (name: string): string[] | undefined => {
@@ -378,6 +380,8 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         const t = textOf(p);
         if (t === undefined) { csPartial = true; continue; }
         work -= t.length;
+        csRead.add(p);
+        for (const m of t.matchAll(/(?:^|[;{}])[ \t\r\n]*global[ \t]+using[ \t]+(?!static\b)(?:global::)?([A-Za-z_][\w.]*)[ \t]*;/g)) csGlobalUsings.add(m[1]);
         for (const m of t.matchAll(CS_TYPE)) push(csTypes, m[1], p);
         for (const h of csHeritages(t)) for (const b of h.replace(/<[^<>]*>/g, "").split(",")) { const bn = /([A-Za-z_]\w*)\s*$/.exec(b.replace(/\bwhere\b[\s\S]*$/, ""))?.[1]; if (bn) push(csImpl, bn, p); }
       }
@@ -386,6 +390,56 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   };
   /** framework / BCL types a C# file names without declaring them (never taken for a project type the table missed) */
   const CS_FRAMEWORK = new Set("Console Math Convert String Int16 Int32 Int64 UInt32 UInt64 Byte Char Boolean Decimal Double Single Object Guid DateTime DateTimeOffset DateOnly TimeOnly TimeSpan Path File Directory FileInfo DirectoryInfo Process ProcessStartInfo Task ValueTask Enumerable Queryable Encoding Regex Environment JsonSerializer JsonConvert JsonDocument Uri HttpUtility WebUtility Activator Array Enum Buffer BitConverter Debug Trace Thread Interlocked Results TypedResults StatusCodes Request Response HttpContext User Url ModelState Assembly Type Nullable Random Stream StringBuilder Marshal Lazy Tuple ValueTuple KeyValuePair List Dictionary HashSet Queue Stack ImmutableArray Ensure Assert ArgumentNullException ArgumentException ArgumentOutOfRangeException ObjectDisposedException InvalidOperationException Base64Url SHA256 SHA1 MD5 HMACSHA256 RandomNumberGenerator Aes RSA CultureInfo StringComparer Comparer EqualityComparer Expression Parallel Monitor Volatile GC Unsafe MemoryMarshal Span ReadOnlySpan Memory HttpClient Logger LoggerFactory Options Configuration Services Ok BadRequest NotFound Content Json View Redirect ILogger IConfiguration IOptions IOptionsSnapshot IOptionsMonitor IHttpClientFactory IMemoryCache IDistributedCache IHostEnvironment IWebHostEnvironment IServiceProvider IServiceScopeFactory IHttpContextAccessor IMediator IMapper DbContext DbSet UserManager SignInManager RoleManager CancellationToken IFormFile IFormCollection ClaimsPrincipal Exception IEnumerable IList ICollection IDictionary IReadOnlyList IQueryable IActionResult ActionResult".split(" "));
+  /** XW39 (0.2.10 item 2, review XW37 12): the namespace(s) of each CS_FRAMEWORK type. While the type table is partial, a
+   *  framework-named type counts as the framework's only when the file can see that namespace (a `using`, a `global using`
+   *  in a file the table read, a csproj `<Using Include>`, or the SDK's implicit usings when `<ImplicitUsings>` is on)
+   *  and no project file named `<Type>.cs` went unread; otherwise it may be the project's own type: "unresolved". Names
+   *  that are controller / builder MEMBERS (`Request.Query`, `Ok(...)`) need no using as a qualifier. */
+  const CS_FW_NS = new Map<string, string[]>();
+  for (const part of ("System:Console Math Convert String Int16 Int32 Int64 UInt32 UInt64 Byte Char Boolean Decimal Double Single Object Guid DateTime DateTimeOffset DateOnly TimeOnly TimeSpan Activator Array Enum Buffer BitConverter Nullable Random Lazy Tuple ValueTuple Uri Environment Type GC Span ReadOnlySpan Memory Exception ArgumentNullException ArgumentException ArgumentOutOfRangeException ObjectDisposedException InvalidOperationException StringComparer IServiceProvider" +
+    "|System.IO:Path File Directory FileInfo DirectoryInfo Stream|System.Diagnostics:Process ProcessStartInfo Debug Trace|System.Threading.Tasks:Task ValueTask Parallel" +
+    "|System.Threading:Thread Interlocked Monitor Volatile CancellationToken|System.Linq:Enumerable Queryable IQueryable|System.Linq.Expressions:Expression|System.Text:Encoding StringBuilder" +
+    "|System.Text.RegularExpressions:Regex|System.Text.Json:JsonSerializer JsonDocument|Newtonsoft.Json:JsonConvert|System.Web:HttpUtility|System.Net:WebUtility|System.Reflection:Assembly" +
+    "|System.Runtime.InteropServices:Marshal MemoryMarshal|System.Runtime.CompilerServices:Unsafe|System.Buffers.Text:Base64Url" +
+    "|System.Collections.Generic:KeyValuePair List Dictionary HashSet Queue Stack IEnumerable IList ICollection IDictionary IReadOnlyList Comparer EqualityComparer" +
+    "|System.Collections.Immutable:ImmutableArray|System.Security.Cryptography:SHA256 SHA1 MD5 HMACSHA256 RandomNumberGenerator Aes RSA|System.Globalization:CultureInfo" +
+    "|System.Net.Http:HttpClient IHttpClientFactory|Microsoft.Extensions.Http:IHttpClientFactory|Microsoft.AspNetCore.Http:Results TypedResults StatusCodes HttpContext IFormFile IFormCollection IHttpContextAccessor" +
+    "|Microsoft.Extensions.Logging:ILogger Logger LoggerFactory|Microsoft.Extensions.Options:IOptions IOptionsSnapshot IOptionsMonitor Options|Microsoft.Extensions.Configuration:IConfiguration" +
+    "|Microsoft.Extensions.Caching.Memory:IMemoryCache|Microsoft.Extensions.Caching.Distributed:IDistributedCache|Microsoft.Extensions.Hosting:IHostEnvironment|Microsoft.AspNetCore.Hosting:IWebHostEnvironment" +
+    "|Microsoft.Extensions.DependencyInjection:IServiceScopeFactory|MediatR:IMediator|AutoMapper:IMapper|Microsoft.EntityFrameworkCore:DbContext DbSet" +
+    "|Microsoft.AspNetCore.Identity:UserManager SignInManager RoleManager|System.Security.Claims:ClaimsPrincipal|Microsoft.AspNetCore.Mvc:IActionResult ActionResult Ok BadRequest NotFound Content Json View Redirect" +
+    "|Xunit:Assert|NUnit.Framework:Assert").split("|")) {
+    const [ns, names] = part.split(":");
+    for (const n of names.split(" ")) { const l = CS_FW_NS.get(n); if (l) l.push(ns); else CS_FW_NS.set(n, [ns]); }
+  }
+  const CS_MEMBERS = new Set("Request Response User Url ModelState HttpContext Ok BadRequest NotFound Content Json View Redirect Services Configuration Ensure Assert Logger Options".split(" "));
+  const CS_IMPLICIT = "System System.Collections.Generic System.IO System.Linq System.Net.Http System.Threading System.Threading.Tasks".split(" ");
+  const CS_IMPLICIT_WEB = "System.Net.Http.Json Microsoft.AspNetCore.Builder Microsoft.AspNetCore.Hosting Microsoft.AspNetCore.Http Microsoft.AspNetCore.Routing Microsoft.Extensions.Configuration Microsoft.Extensions.DependencyInjection Microsoft.Extensions.Hosting Microsoft.Extensions.Logging".split(" ");
+  let csProjUsings: Set<string> | null = null;
+  const projUsings = (): Set<string> => {
+    if (csProjUsings) return csProjUsings;
+    const u = (csProjUsings = new Set<string>());
+    for (const p of paths) {
+      if (!p.endsWith(".csproj")) continue;
+      const t = textOf(p) ?? "";
+      if (/<ImplicitUsings>\s*(?:enable|true)\s*</i.test(t)) {
+        for (const n of CS_IMPLICIT) u.add(n);
+        if (/Sdk="Microsoft\.NET\.Sdk\.(?:Web|Razor|BlazorWebAssembly)"/.test(t)) for (const n of CS_IMPLICIT_WEB) u.add(n);
+        if (/Sdk="Microsoft\.NET\.Sdk\.Worker"/.test(t)) for (const n of CS_IMPLICIT_WEB.slice(5)) u.add(n);
+      }
+      for (const m of t.matchAll(/<Using[ \t\r\n]+Include="([A-Za-z_][\w.]*)"/g)) u.add(m[1]);
+    }
+    return u;
+  };
+  /** a CS_FRAMEWORK name `t` is the framework's in this file (see CS_FW_NS); `qualifier`: it stands before `.Method(` */
+  const csFramework = (t: string, fileUsings: Set<string>, qualifier: boolean): boolean => {
+    if (!CS_FRAMEWORK.has(t)) return false;
+    if (!csPartial) return true;
+    for (const p of paths) if ((p === `${t}.cs` || p.endsWith(`/${t}.cs`)) && !csRead.has(p)) return false;
+    if (qualifier && CS_MEMBERS.has(t)) return true;
+    // a `using static NS.T;` of this very type names its namespace too (recorded in fileUsings as `NS.T`)
+    return (CS_FW_NS.get(t) ?? []).some((ns) => fileUsings.has(ns) || fileUsings.has(`${ns}.${t}`) || csGlobalUsings.has(ns) || projUsings().has(ns));
+  };
   /** XW37C (review item 5): what is known about PHP namespaces, read once. `project`: namespaces the project declares
    *  (its composer.json PSR-4 / PSR-0 keys and every `namespace X;` line of its own .php files, within the .php file cap
    *  and the work budget). `lib`: positive evidence of library code (composer.lock package autoload keys, the vendors and
@@ -587,13 +641,16 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       // reader (a partial class elsewhere is then not read: its calls stay with the same-file rules)
       const own = new Set<string>();
       for (const m of masked.matchAll(CS_TYPE)) own.add(m[1]);
+      const fileUsings = new Set<string>();
+      for (const m of masked.matchAll(/(?:^|[;{}])[ \t\r\n]*(?:global[ \t]+)?using[ \t]+(?:static[ \t]+)?(?:global::)?([A-Za-z_][\w.]*)[ \t]*;/g)) fileUsings.add(m[1]);
       for (const m of masked.matchAll(/\busing[ \t]+static[ \t]+(?:global::)?([A-Za-z_][\w.]*)[ \t]*;/g)) {
         const t = m[1].split(".").pop()!;
         const fs = own.has(t) ? undefined : csTypeFiles(t)?.filter((p) => p !== path);
         if (fs?.length) L.star.push(...fs);
         // XW37B (review item 3): a type the partial table does not hold may be a project type whose members are now in
         // scope: a name found nowhere is listed (never a System / Microsoft type)
-        else if (!own.has(t) && !fs && csPartial && !/^(?:System|Microsoft)\./.test(m[1]) && !CS_FRAMEWORK.has(t)) L.unresolvedStar = true;
+        // XW39 (item 2): a framework type only when the `using static` names its framework namespace
+        else if (!own.has(t) && !fs && csPartial && !/^(?:System|Microsoft)\./.test(m[1]) && !(CS_FW_NS.get(t) ?? []).includes(m[1].slice(0, Math.max(0, m[1].lastIndexOf("."))))) L.unresolvedStar = true;
       }
       // XW37B (item 31): a partial class this file declares has its other parts in other files: their members are in scope
       for (const m of masked.matchAll(/(?<![\w$.])partial[ \t]+(?:class|struct|record|interface)[ \t]+([A-Za-z_]\w*)/g)) {
@@ -620,7 +677,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           if (own.has(t)) continue;
           const fs = csTypeFiles(t);
           if (fs) { for (const p of [...fs, ...(csImpl.get(t) ?? [])]) if (p !== path && !all.includes(p)) all.push(p); continue; }
-          if (CS_FRAMEWORK.has(t)) continue;
+          if (csFramework(t, fileUsings, false)) continue;
           if (csPartial) unres = true;
         }
         // XW39 (0.2.10 item 1): a type the partial table missed beside known project types: the call is listed
@@ -646,7 +703,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       // XW37B (review item 3): the type table is partial: a PascalCase qualifier `Type.Method(` that is not in it, not a
       // type of this file, not a variable and not a framework type may be a project type the table missed: listed
       if (csPartial) for (const m of masked.matchAll(/(?<![\w$.>:])([A-Z]\w*)[ \t]*\.[ \t]*[A-Za-z_]\w*[ \t]*\(/g)) {
-        if (own.has(m[1]) || vars.has(m[1]) || L.ns.has(m[1]) || CS_FRAMEWORK.has(m[1]) || csTypeFiles(m[1])) continue;
+        if (own.has(m[1]) || vars.has(m[1]) || L.ns.has(m[1]) || csFramework(m[1], fileUsings, true) || csTypeFiles(m[1])) continue;
         addNs(m[1], "unresolved");
       }
     } else if (lang === "ruby") {

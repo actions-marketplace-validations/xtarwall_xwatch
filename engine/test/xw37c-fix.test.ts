@@ -65,7 +65,10 @@ test("XW37C-8: past the .cs file cap, an injected field whose type the table mis
   assert.ok(listed(at(mapFiles(files(field, "_svc.RunPing(h)")))));
   assert.deepEqual(at(mapFiles(files(field, `_svc.RunPing("x")`))), QUIET);
   assert.deepEqual(at(mapFiles(files(`    private readonly ILogger<C> _log;\n`, `_log.LogInformation(h)`))), QUIET);
-  assert.deepEqual(at(mapFiles(files(`    private readonly IConfiguration _cfg;\n`, `_cfg.GetSection(h)`))), QUIET);
+  // SUPERSEDED by XW39 (0.2.10 item 2, review XW37 12): with no `using Microsoft.Extensions.Configuration;` (this file has
+  // none, nor implicit usings) a partial table cannot tell `IConfiguration` from a project type: listed; with it: quiet
+  assert.ok(listed(at(mapFiles(files(`    private readonly IConfiguration _cfg;\n`, `_cfg.GetSection(h)`)))));
+  assert.deepEqual(at(mapFiles(files(`    private readonly IConfiguration _cfg;\n`, `_cfg.GetSection(h)`).map((f) => f.path === "C.cs" ? { ...f, text: "using Microsoft.Extensions.Configuration;\n" + f.text } : f))), QUIET);
 });
 
 /* ---------------- review item 9: one variable name, several types: the union is followed ---------------- */
