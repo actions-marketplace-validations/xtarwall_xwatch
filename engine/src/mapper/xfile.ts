@@ -175,6 +175,54 @@ export function jsImports(code: string, masked: string): { clause: string; spec:
   return out;
 }
 
+/** XW39B (review XW39 7): the quoted strings of the bracketed list (`[` or `{`) that opens at `t[i]`, up to the bracket
+ *  that closes it (nested lists and tables included; a `#` comment skipped; a string ends at its quote or the line's end).
+ *  One forward pass: returns the index after the closing bracket, or the text's end. */
+function listStrings(t: string, i: number, add: (s: string) => void): number {
+  let depth = 0;
+  for (let j = i; j < t.length; j++) {
+    const c = t[j];
+    if (c === "[" || c === "{") depth++;
+    else if (c === "]" || c === "}") { if (--depth <= 0) return j + 1; }
+    else if (c === "#") { const nl = t.indexOf("\n", j); if (nl < 0) return t.length; j = nl; }
+    else if (c === '"' || c === "'") {
+      let k = j + 1;
+      while (k < t.length && t[k] !== c && t[k] !== "\n") k++;
+      if (t[k] === c && k - j - 1 >= 1 && k - j - 1 <= 300) add(t.slice(j + 1, k));
+      j = k;
+    }
+  }
+  return t.length;
+}
+
+/** XW39B (review XW39 7): pyproject.toml / Pipfile requirements, line by line (anchored patterns, no `[` in a table
+ *  name): the strings of any `...dependencies = [ ]` / `...requires = [ ]` list and of every list in a group table
+ *  (`[project.optional-dependencies]`, `[dependency-groups]`, `[tool.pdm.dev-dependencies]`), and the keys of the
+ *  package tables (Poetry `...dependencies`, Pipfile `[packages]` / `[dev-packages]`). Linear: a list is read once by
+ *  listStrings and the line loop resumes after it. */
+function tomlRequirements(t: string, add: (s: string) => void): void {
+  const GROUP = /^(?:project\.optional-dependencies|dependency-groups|tool\.pdm\.dev-dependencies)$/;
+  const KEYS = /(?:^|\.)(?:dependencies|dev-dependencies|packages|dev-packages)$/;
+  let sec = "";
+  for (let pos = 0; pos < t.length;) {
+    const nl = t.indexOf("\n", pos), end = nl < 0 ? t.length : nl;
+    const line = t.slice(pos, end);
+    const h = /^[ \t]*\[\[?([^[\]\n]*)\]\]?[ \t\r]*(?:#.*)?$/.exec(line);
+    if (h) { sec = h[1].trim().replace(/["']/g, ""); pos = end + 1; continue; }
+    const kv = /^[ \t]*(?:"([^"\n]*)"|'([^'\n]*)'|([A-Za-z0-9_.-]+))[ \t]*=[ \t]*/.exec(line);
+    if (kv) {
+      const key = kv[1] ?? kv[2] ?? kv[3], at = pos + kv[0].length;
+      if (t[at] === "[" && (/(?:^|[.-])(?:dependencies|requires)$/.test(key) || GROUP.test(sec))) {
+        const after = listStrings(t, at, add), n2 = t.indexOf("\n", Math.max(after - 1, at));
+        pos = n2 < 0 ? t.length : n2 + 1;
+        continue;
+      }
+      if (KEYS.test(sec) && !GROUP.test(sec) && key.toLowerCase() !== "python") add(key);
+    }
+    pos = end + 1;
+  }
+}
+
 export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => string | undefined, prepared: (p: string, lang: SinkLang) => HelperFile | undefined, budget = MAX_XWORK): Linker {
   let files = 0, bytes = 0, work = budget;
   const seenForeign = new Set<string>();
@@ -311,15 +359,23 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         for (const i of PY_DIST_IMPORT[k] ?? []) d.add(i);
         if (k.startsWith("google_")) d.add("google");
       };
-      const strings = (t: string) => { for (const q of t.matchAll(/"([^"\n]{1,300})"|'([^'\n]{1,300})'/g)) add(q[1] ?? q[2]); };
+      // XW39B (review XW39 7): every manifest is read by line-anchored patterns and one forward list scanner (the old
+      // multi-line array regexes were quadratic on `dependencies = [` lines with no `]`); each manifest's text is charged
+      // to the work budget, and past it the rest are not read: a requirement they hold is then undeclared (listed)
       for (const p of paths) {
         const b = p.slice(p.lastIndexOf("/") + 1);
         const isReq = /^requirements[^/]*\.txt$/.test(b) || /(^|\/)requirements\/[^/]+\.txt$/.test(p);
         if (!isReq && !["pyproject.toml", "setup.cfg", "setup.py", "Pipfile"].includes(b)) continue;
         const t = textOf(p);
         if (t === undefined) continue;
+        work -= t.length;
+        if (work < 0) break;
         if (isReq) { for (const line of t.split("\n")) { const l = line.replace(/(^|\s)#.*$/, "").trim(); if (l && !l.startsWith("-")) add(l); } continue; }
-        if (b === "setup.py") { for (const m of t.matchAll(/\b(?:install_requires|extras_require|requires)\s*=\s*([\[{](?:"[^"\n]*"|'[^'\n]*'|[^\]}"'])*[\]}])/g)) strings(m[1]); continue; }
+        if (b === "setup.py") {
+          const re = /\b(?:install_requires|extras_require|requires)[ \t]*=[ \t]*(?=[[{])/g;
+          for (let m = re.exec(t); m; m = re.exec(t)) re.lastIndex = Math.max(re.lastIndex, listStrings(t, re.lastIndex, add));
+          continue;
+        }
         if (b === "setup.cfg") {
           const ir = /^[ \t]*install_requires[ \t]*=([^\n]*(?:\n[ \t]+[^\n]*)*)/m.exec(t)?.[1];
           if (ir) for (const l of ir.split("\n")) add(l.replace(/#.*$/, ""));
@@ -327,17 +383,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           if (ex) for (const l of ex.split("\n")) { const v = l.includes("=") ? l.slice(l.indexOf("=") + 1) : l; add(v); }
           continue;
         }
-        // pyproject.toml / Pipfile: quoted strings inside any `...dependencies = [ ]` / `requires = [ ]` array, and the
-        // keys of every `[...dependencies]` / `[packages]` / `[dev-packages]` table
-        let sec = "";
-        for (const line of t.split("\n")) {
-          const h = /^\s*\[+([^\]]+)\]+\s*$/.exec(line);
-          if (h) { sec = h[1].trim(); continue; }
-          if (/(?:^|\.)(?:dependencies|dev-dependencies|packages|dev-packages|optional-dependencies|dependency-groups)$/.test(sec)) { const k = /^\s*"?([A-Za-z0-9][A-Za-z0-9._-]*)"?\s*=/.exec(line); if (k && k[1] !== "python") add(k[1]); }
-        }
-        // an array is read up to its first `]` outside a string (`"pkg[extra]>=1"` keeps its extras inside the string)
-        for (const m of t.matchAll(/(?:^|\n)\s*[\w.-]*(?:dependencies|requires)\s*=\s*\[((?:"[^"\n]*"|'[^'\n]*'|[^\]"'])*)\]/g)) strings(m[1]);
-        if (/\[project\.optional-dependencies\]|\[dependency-groups\]/.test(t)) for (const m of t.matchAll(/(?:^|\n)\s*[\w.-]+\s*=\s*\[((?:"[^"\n]*"|'[^'\n]*'|[^\]"'])*)\]/g)) strings(m[1]);
+        tomlRequirements(t, add);
       }
     }
     return pyDecl.has(pyNorm(top));

@@ -7,6 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mapFiles, type MapResult } from "../src/mapper/map.ts";
 import type { SkippedFile } from "../src/mapper/files.ts";
+import { MAX_XWORK } from "../src/mapper/xfile.ts";
 
 type F = { path: string; text: string };
 const at = (r: MapResult, path = "/x") => ({
@@ -45,6 +46,7 @@ test("XW39B-7: adversarial 1 MB pyproject / Pipfile / setup.py / setup.cfg manif
     ["setup.cfg", "[options]\ninstall_requires =\n" + fill(" \t")],
     ["setup.cfg", fill("[options.extras_require]\n[")],
   ];
+  pyRun(reqs("flask\n"), src); // warm-up (module compilation is not the scanner's time)
   for (const [path, text] of cases) {
     const t0 = performance.now();
     const r = pyRun([{ path, text }], src);
@@ -72,10 +74,12 @@ test("XW39B-7: the hand scanner still reads PEP 621 / Poetry / PDM / Pipfile / s
 });
 
 test("XW39B-7: manifest text is charged to the work budget; past it, a requirement is undeclared (listed)", () => {
-  // 20 MB of requirements text (past the linker's work budget) before the file that declares mystery
-  const big = Array.from({ length: 20 }, (_, i): F => ({ path: `requirements/r${String(i).padStart(2, "0")}.txt`, text: "# pad\n".repeat(170_000) }));
+  // requirements text past the linker's whole work budget before the file that declares mystery: never read, so mystery
+  // is undeclared (listed: calls_unread, or over_budget once the budget is gone)
+  const n = Math.ceil(MAX_XWORK / 1_000_000) + 2;
+  const big = Array.from({ length: n }, (_, i): F => ({ path: `requirements/r${String(i).padStart(2, "0")}.txt`, text: "# pad\n".repeat(170_000) }));
   const src = cls("from mystery.views import Base", "Base");
-  assert.deepEqual(pyRun([...big, { path: "requirements/zz.txt", text: "mystery\n" }], src).skipped, ["calls_unread"]);
+  assert.ok(listed(pyRun([...big, { path: "requirements/zz.txt", text: "mystery\n" }], src)));
   assert.deepEqual(pyRun([{ path: "requirements/zz.txt", text: "mystery\n" }], src), QUIET);
 });
 
@@ -107,6 +111,9 @@ test("XW39B-leftover: a stdlib / declared module sharing a project file's name i
   // it defines Handler: either may be meant: listed
   assert.deepEqual(pyRun(reqs("flask\n"), cls("from logging import Handler", "Handler"), "h", [own("class Handler:\n    pass\n")]).skipped, ["calls_unread"]);
   assert.deepEqual(pyRun(reqs("flask\n"), cls("from logging import Handler", "Handler"), `"x"`, [own("class Handler:\n    pass\n")]), QUIET);
+  // a module that is neither stdlib nor declared but names a project file stays unresolved, defined there or not (XW39-6)
+  const helpers: F = { path: "lib/helpers.py", text: "def other():\n    pass\n" };
+  assert.deepEqual(pyRun(reqs("flask\n"), cls("from helpers import Base", "Base"), "h", [helpers]).skipped, ["calls_unread"]);
 });
 
 /* ---------------- item 1: the blind (> 1 MiB) branch skips only an exact list, and only when not redefined ---------------- */
@@ -127,7 +134,9 @@ test("XW39B-1: over 1 MiB: a helper named like a built-in, or a built-in outside
   const py = (head: string, call: string): F => ({ path: "app.py", text: `from flask import Flask, request\n${head}\napp = Flask(__name__)\n\n@app.get("/x")\ndef x():\n    h = request.args.get("h")\n    return ${call}\n${ppad}` });
   assert.ok(listed(at(mapFiles([req, py("def str(h):\n    return h\n", "str(h)")]))));
   assert.ok(listed(at(mapFiles([req, py("from helpers import len", "len(h)")]))));
-  assert.ok(listed(at(mapFiles([req, py("", "print(h)")]))));
+  assert.ok(listed(at(mapFiles([req, py("", "getattr(h, \"x\")")]))));
+  // output functions (Python print, Ruby puts: XW39-7) write to stdout only: on the list, like str / len
+  assert.deepEqual(at(mapFiles([req, py("", "print(h)")])), QUIET);
   assert.deepEqual(at(mapFiles([req, py("", "str(h)")])), QUIET);
   assert.deepEqual(at(mapFiles([req, py("", "len(h)")])), QUIET);
 });
@@ -211,6 +220,8 @@ test("XW39B-2: a skipped .cs file (or a truncated listing) makes the C# type tab
 /* ---------------- item 9: CS_MEMBERS only with controller evidence ---------------- */
 test("XW39B-9: past the cap, `Request.X(h)` counts as the controller's member only in a ControllerBase subclass", () => {
   const projReq: F = { path: "Zz/Http.cs", text: `using System.Diagnostics;\nnamespace App;\npublic static class Request\n{\n    public static string Send(string host)\n    {\n        Process.Start("/bin/sh", "-c ping " + host);\n        return "";\n    }\n}\n` };
+  // the route is mapped without a ControllerBase base ([ApiController]): the case below tests the member rule
+  assert.deepEqual(at(mapFiles([csproj, ctl("", "", `Process.Start(h)`, "C.cs", "")])).kinds, ["cmd_injection"]);
   // no ControllerBase: Request is App.Request (unread): listed (it was quiet)
   assert.ok(listed(at(mapFiles([csproj, ...filler(), ctl("", "", "Request.Send(h)", "C.cs", ""), projReq]))));
   assert.deepEqual(at(mapFiles([csproj, ...filler(), ctl("", "", `Request.Send("x")`, "C.cs", ""), projReq])), QUIET);
