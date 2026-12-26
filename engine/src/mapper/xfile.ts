@@ -268,6 +268,26 @@ function xmlNoComments(t: string): string {
   }
 }
 
+/** XW39B (review XW39 7): the requirement specs of one Python manifest (`kind`: requirements.txt, setup.py, setup.cfg,
+ *  pyproject.toml or Pipfile), each passed to `add`. Linear in the text: line-anchored patterns, listStrings and
+ *  tomlRequirements (exported so the scanner's own time is tested apart from the packs that also read the file). */
+export function pyManifestSpecs(kind: string, t: string, add: (s: string) => void): void {
+  if (kind === "requirements.txt") { for (const line of t.split("\n")) { const l = line.replace(/(^|\s)#.*$/, "").trim(); if (l && !l.startsWith("-")) add(l); } return; }
+  if (kind === "setup.py") {
+    const re = /\b(?:install_requires|extras_require|requires)[ \t]*=[ \t]*(?=[[{])/g;
+    for (let m = re.exec(t); m; m = re.exec(t)) re.lastIndex = Math.max(re.lastIndex, listStrings(t, re.lastIndex, add));
+    return;
+  }
+  if (kind === "setup.cfg") {
+    const ir = /^[ \t]*install_requires[ \t]*=([^\n]*(?:\n[ \t]+[^\n]*)*)/m.exec(t)?.[1];
+    if (ir) for (const l of ir.split("\n")) add(l.replace(/#.*$/, ""));
+    const ex = /\[options\.extras_require\]([^[]*)/.exec(t)?.[1];
+    if (ex) for (const l of ex.split("\n")) { const v = l.includes("=") ? l.slice(l.indexOf("=") + 1) : l; add(v); }
+    return;
+  }
+  tomlRequirements(t, add);
+}
+
 export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => string | undefined, prepared: (p: string, lang: SinkLang) => HelperFile | undefined, budget = MAX_XWORK, missing: { paths?: readonly string[]; truncated?: boolean } = {}): Linker {
   /** XW39B (review XW39 2): project files never read (the reader's caps / size limit / links) and a truncated listing */
   const skippedPaths = missing.paths ?? [], truncated = missing.truncated === true;
@@ -418,20 +438,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         if (t === undefined) continue;
         work -= t.length;
         if (work < 0) break;
-        if (isReq) { for (const line of t.split("\n")) { const l = line.replace(/(^|\s)#.*$/, "").trim(); if (l && !l.startsWith("-")) add(l); } continue; }
-        if (b === "setup.py") {
-          const re = /\b(?:install_requires|extras_require|requires)[ \t]*=[ \t]*(?=[[{])/g;
-          for (let m = re.exec(t); m; m = re.exec(t)) re.lastIndex = Math.max(re.lastIndex, listStrings(t, re.lastIndex, add));
-          continue;
-        }
-        if (b === "setup.cfg") {
-          const ir = /^[ \t]*install_requires[ \t]*=([^\n]*(?:\n[ \t]+[^\n]*)*)/m.exec(t)?.[1];
-          if (ir) for (const l of ir.split("\n")) add(l.replace(/#.*$/, ""));
-          const ex = /\[options\.extras_require\]([^[]*)/.exec(t)?.[1];
-          if (ex) for (const l of ex.split("\n")) { const v = l.includes("=") ? l.slice(l.indexOf("=") + 1) : l; add(v); }
-          continue;
-        }
-        tomlRequirements(t, add);
+        pyManifestSpecs(isReq ? "requirements.txt" : b, t, add);
       }
     }
     return pyDecl.has(pyNorm(top));

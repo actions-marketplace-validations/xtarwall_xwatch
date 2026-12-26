@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mapFiles, type MapResult } from "../src/mapper/map.ts";
 import type { SkippedFile } from "../src/mapper/files.ts";
-import { MAX_XWORK } from "../src/mapper/xfile.ts";
+import { MAX_XWORK, pyManifestSpecs } from "../src/mapper/xfile.ts";
 
 type F = { path: string; text: string };
 const at = (r: MapResult, path = "/x") => ({
@@ -48,10 +48,18 @@ test("XW39B-7: adversarial 1 MB pyproject / Pipfile / setup.py / setup.cfg manif
   ];
   pyRun(reqs("flask\n"), src); // warm-up (module compilation is not the scanner's time)
   for (const [path, text] of cases) {
-    const t0 = performance.now();
+    // the manifest scanner alone (the linker's whole read of this manifest)
+    let t0 = performance.now();
+    pyManifestSpecs(path, text, () => {});
+    const scan = performance.now() - t0;
+    assert.ok(scan < 200, `scanner ${path} ${JSON.stringify(text.slice(0, 24))}: ${scan.toFixed(0)} ms`);
+    t0 = performance.now();
     const r = pyRun([{ path, text }], src);
     const ms = performance.now() - t0;
-    assert.ok(ms < 200, `${path} ${JSON.stringify(text.slice(0, 24))}: ${ms.toFixed(0)} ms`);
+    // end to end too, except setup.py: it is also Python SOURCE, lexed and searched for routes by the Python pack (a 1 MB
+    // .py file's own cost, profiled 26 Dec: preparePy alone ~30 ms of ~58 ms locally, ~4x on a CI runner), not the
+    // manifest read this test is about
+    if (path !== "setup.py") assert.ok(ms < 200, `${path} ${JSON.stringify(text.slice(0, 24))}: ${ms.toFixed(0)} ms`);
     // mystery is not declared by any of them: the base is listed
     assert.deepEqual(r.skipped, ["calls_unread"], `${path} ${JSON.stringify(text.slice(0, 24))}`);
   }
