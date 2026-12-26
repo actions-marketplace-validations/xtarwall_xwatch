@@ -14,6 +14,7 @@ import { preparePy } from "./lang/python/source.ts";
 import { prepareJvm } from "./lang/jvm/source.ts";
 import { prepareCs } from "./lang/dotnet/source.ts";
 import { preparePhp } from "./lang/php/source.ts";
+import { definedNames, isSafeBuiltin } from "./builtins.ts";
 
 export type SinkKind = "cmd_injection" | "ssrf" | "path_traversal" | "sql_concat";
 /** weak = a guard-like check was found in the handler (at offset `guardAt` of the handler text): it may or may not cover
@@ -1173,6 +1174,8 @@ export interface HelperFile {
   libBase?: (name: string, ns?: string) => boolean;
   /** XW37C: the file was too large to prepare (code / masked are empty): its same-file helpers cannot be read */
   blind?: boolean;
+  /** XW39B (review XW39 1): a blind file's raw text, when it could be read (only to see which names the file defines) */
+  raw?: string;
   /** XW38 (0.2.10 item 7): the file could not be read again or prepared (the read or the lexer threw): nothing about its
    *  helpers or links is known, so any call in the handler (bare or qualified, input or not: a same-file helper may read
    *  the request itself) lists the route as calls_unread */
@@ -1201,7 +1204,7 @@ const DEFS: Record<SinkLang, RegExp> = {
   python: /^([ \t]*)(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)[ \t]*\(/gm,
   ruby: /^([ \t]*)def[ \t]+(?:self\.)?([A-Za-z_]\w*[!?]?)(?:[ \t]*\()?/gm,
   go: /\bfunc[ \t]+(?:\([^()\n]{0,200}\)[ \t]*)?([A-Za-z_]\w*)[ \t]*\(/g,
-  php: /\bfunction[ \t]+&?([A-Za-z_]\w*)[ \t]*\(/g,
+  php: /\bfunction[ \t]+&?([A-Za-z_]\w*)[ \t]*\(/gi, // XW39C (review PR42 M1): `FUNCTION` too (PHP keywords ignore case)
   rust: /\bfn[ \t]+([A-Za-z_]\w*)[ \t]*(?:<[^>{};\n]{0,200}>)?[ \t]*\(/g,
   // XW33C item 1: no two blank runs side by side (`function` + a long blank run was quadratic); `function *f(` too
   js: /\bfunction(?:[ \t]*\*[ \t]*|[ \t]+)([A-Za-z_$][\w$]*)[ \t]*\(/g,
@@ -1961,14 +1964,16 @@ interface ClassIx { values: Set<string>; classes: Map<string, { pos: number; aft
 const classIxCache = new WeakMap<HelperFile, ClassIx>();
 const CI_VALUE = /(?<![\w$.])(?:const|let|var|function)(?=[ \t]+([A-Za-z_$][\w$]*))|(?<![\w$.])exports\.([A-Za-z_$][\w$]*)[ \t]*=|^(?=[ \t]*([A-Za-z_$][\w$]*)[ \t]*=(?![=>]))/gm;
 const CI_CLASS = /(?<![\w$])class(?=([ \t]+)([A-Za-z_$][\w$]*))/g;
+/** XW39C (review PR42 M1): PHP keywords ignore case (`CLASS Pinger`) */
+const CI_CLASS_PHP = /(?<![\w$])class(?=([ \t]+)([A-Za-z_$][\w$]*))/gi;
 const CI_TYPE = /(?<![\w$])(?:interface|type|struct)(?=[ \t]+([A-Za-z_$][\w$]*))/g;
-function classIndex(f: HelperFile): ClassIx {
+function classIndex(f: HelperFile, lang?: SinkLang): ClassIx {
   let ci = classIxCache.get(f);
   if (ci) return ci;
   const m = f.masked;
   ci = { values: new Set(), classes: new Map(), types: new Set() };
   for (const v of m.matchAll(CI_VALUE)) ci.values.add(v[1] ?? v[2] ?? v[3]);
-  for (const c of m.matchAll(CI_CLASS)) if (!ci.classes.has(c[2])) ci.classes.set(c[2], { pos: c.index!, afterName: c.index! + 5 + c[1].length + c[2].length });
+  for (const c of m.matchAll(lang === "php" ? CI_CLASS_PHP : CI_CLASS)) if (!ci.classes.has(c[2])) ci.classes.set(c[2], { pos: c.index!, afterName: c.index! + 5 + c[1].length + c[2].length });
   for (const t of m.matchAll(CI_TYPE)) ci.types.add(t[1]);
   classIxCache.set(f, ci);
   return ci;
@@ -1976,8 +1981,16 @@ function classIndex(f: HelperFile): ClassIx {
 /** XW37 (item 18): the file a constructor found through a base class in ANOTHER file belongs to (the follower reads it
  *  there, with that file's own index and links) */
 const ctorHome = new WeakMap<HelperDef, { file: HelperFile; ix: HelperIndex; hops: number }>();
+/** XW39C (review PR42 M1): a PHP file's constructors whatever the case of the name (`__CONSTRUCT`: PHP method names ignore
+ *  case), gathered once per index */
+const phpCtorCache = new WeakMap<HelperIndex, HelperDef[]>();
+function phpCtors(ix: HelperIndex): HelperDef[] {
+  let l = phpCtorCache.get(ix);
+  if (!l) { l = []; for (const [k, ds] of ix.byName) if (k.toLowerCase() === "__construct") l.push(...ds); phpCtorCache.set(ix, l); }
+  return l;
+}
 function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: string, depth: number): HelperDef | "inert" | null {
-  const m = f.masked, ci = classIndex(f);
+  const m = f.masked, ci = classIndex(f, lang);
   // a value of the same name (TS allows `type F` beside `const F`): never suppressed by the type
   if (ci.values.has(name)) return null;
   const cls = ci.classes.get(name);
@@ -1985,6 +1998,9 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
   const pos = cls.pos;
   let ctor: HelperDef | undefined, base: string | null | undefined; // undefined: no base; null: a base that cannot be followed
   let baseNs: string | undefined;
+  /** XW39 (0.2.10 item 5): a PHP base written qualified (`\\Exception`, `\\Vendor\\Base`, `Sub\\Base`): resolved by the
+   *  file's link (libBase) as written, never taken for a class of this file */
+  let phpQ: string | undefined;
   const afterName = cls.afterName;
   if (lang === "python") {
     // XW33C item 2: `class F(Base):` with no __init__ of its own runs the base's: followed when the base is a class of
@@ -2009,19 +2025,21 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
     if (end < 0) return null; // a class body that cannot be lined up: not known to be inert
     // XW33C item 2: `extends X` with no constructor of its own runs X's: followed when X is a class of this file, else
     // listed (`implements` alone has no constructor to run); a PHP trait (`use T;` in the body) may bring one: listed
-    const ext = /(?:^|[^\w$])extends(?![\w$])/.exec(cb.heritage);
+    // XW39C (review PR42 M1): PHP keywords ignore case (`EXTENDS`, `IMPLEMENTS`, a trait `USE T;`); JS keeps its exact case
+    const ext = (lang === "php" ? /(?:^|[^\w$])extends(?![\w$])/i : /(?:^|[^\w$])extends(?![\w$])/).exec(cb.heritage);
     if (ext) {
       let b = cb.heritage.slice(ext.index + ext[0].length);
-      const im = /(?:^|[^\w$])implements(?![\w$])/.exec(b);
+      const im = (lang === "php" ? /(?:^|[^\w$])implements(?![\w$])/i : /(?:^|[^\w$])implements(?![\w$])/).exec(b);
       if (im) b = b.slice(0, im.index);
       if (b.includes("<")) b = b.slice(0, b.indexOf("<"));
       b = b.trim();
       const q = /^([A-Za-z_$][\w$]*)[ \t]*\.[ \t]*([A-Za-z_$][\w$]*)$/.exec(b); // XW37 (item 18): `extends ns.Base`
       if (q && lang === "js") { baseNs = q[1]; base = q[2]; }
+      else if (lang === "php" && /^\\?[A-Za-z_]\w*(?:\\[A-Za-z_]\w*)*$/.test(b) && b.includes("\\")) { phpQ = b; base = b.slice(b.lastIndexOf("\\") + 1); }
       else base = /^[A-Za-z_$][\w$]*$/.test(b) ? b : null;
     }
-    if (lang === "php" && /(?:^|[;{}])[ \t\r\n]*use[ \t]+[\\A-Za-z_]/.test(m.slice(brace, end))) base ??= null;
-    if (lang === "php") ctor = ix.byName.get("__construct")?.find((d) => d.at > brace && d.at < end);
+    if (lang === "php" && /(?:^|[;{}])[ \t\r\n]*use[ \t]+[\\A-Za-z_]/i.test(m.slice(brace, end))) base ??= null;
+    if (lang === "php") ctor = phpCtors(ix).find((d) => d.at > brace && d.at < end);
     else for (let i = brace + 1; i < end; i++) {
       const c = m[i];
       if ((c === "(" || c === "[" || c === "{") && ix.table[i] > i) { i = ix.table[i]; continue; }
@@ -2037,7 +2055,8 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
     // the base's constructor runs: a class of this file is read here; XW37 (item 18) a base from another file is read
     // there, through this file's own link (an import, a required / included file); a base the link names as a library
     // or built-in (`extends Error`) runs library code (not followed, like a library call); a base that cannot be read: null
-    const bci = classIndex(f);
+    if (phpQ !== undefined) return f.libBase?.(phpQ) ? "inert" : null;
+    const bci = classIndex(f, lang);
     if (baseNs === undefined && (bci.classes.has(base) || bci.types.has(base) || bci.values.has(base) || !f.link)) return classTarget(f, ix, lang, base, depth + 1);
     const ln = f.link?.(base, baseNs);
     // XW37B (review item 1): a base no project link names runs library code only when it is known to be library code
@@ -2061,16 +2080,49 @@ const QCALL = /(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*(?:\.|::)[ \t]*([A-Za-z_$][\
  *  XWATCH-0.2.10 item 3 (XW38): the receiver and method of a C# qualified call, before its `(` is lined up by
  *  csOpenAfter: the null-forgiving `!.` (`_svc!.Run(h)`), a receiver and `.` on separate lines (`_svc⏎    .Run(h)`, one
  *  line break on each side of the `.`) and generic arguments (`_svc.Run<string>(h)`, `_svc?.Run<T>(h)`) were silent. A
- *  receiver split over more lines (`_svc⏎⏎    .Run(h)`) is not a qualified call here; it was not one on 0.2.9 either. */
-const QNAME_CS = /(?<![\w$.>:])(?:this[ \t]*(?:\r?\n[ \t]*)?\.[ \t]*(?:\r?\n[ \t]*)?)?([A-Za-z_$][\w$]*)[ \t]*(?:\r?\n[ \t]*)?(?:!?\??\.|::)[ \t]*(?:\r?\n[ \t]*)?([A-Za-z_$][\w$]*)(?![\w$])/g;
-/** C# qualified calls in `m` as { index, recv, name, open }: one regex pass plus a bounded scan per name (linear). */
-function* csQualifiedCalls(m: string): Generator<{ index: number; recv: string; name: string; open: number }> {
+ *  XW39 (0.2.10 item 13): any blank run (several line breaks, a masked comment) between receiver, operator and name
+ *  (`_svc⏎⏎    .Run(h)` was silent). One `\s*` between each pair of non-blank tokens, never two blank runs side by side:
+ *  each run is read from the one token before it (linear). */
+const QNAME_CS = /(?<![\w$.>:])(?:this\s*\.\s*)?([A-Za-z_$][\w$]*)\s*(?:!?\??\.|::)\s*([A-Za-z_$][\w$]*)(?![\w$])/g;
+/** C# qualified calls in `m` as { index, recv, name, open }: one regex pass plus a bounded scan per name (linear).
+ *  XW39 (0.2.10 item 12, review XW38 1): generic arguments csAngleEnd cannot line up (over its bound, a `*`, a `=`) were
+ *  dropped (silent). When a `>` then blanks then `(` follows before the statement ends (`;` `{` `}`), or the scan reaches
+ *  its bound, the call is yielded with open -1 and `unlined` (the text from the `<` to the end of the call's arguments):
+ *  the follower lists it when that text carries input. A comparison (`_svc.Count < h.Length)`) has no `>(` and is not a
+ *  call. One forward scan per body: a `<` inside text an earlier scan read reuses that scan's answer (linear). */
+const UNLINED_SCAN = 4000;
+function* csQualifiedCalls(m: string): Generator<{ index: number; recv: string; name: string; open: number; unlined?: { from: number; paren: number } }> {
+  let scanned = -1, foundAt = -1;
   for (const q of m.matchAll(QNAME_CS)) {
     // blanks (a masked comment is blanks) before `<` / `(` and after `>` are skipped with no cap, as `\s*\(` did: linear,
     // as matches never overlap and each blank run is read from the one name or `>` before it
-    const open = csOpenAfter(m, q.index! + q[0].length, MAX_HANDLER_BYTES, true);
-    if (open >= 0) yield { index: q.index!, recv: q[1], name: q[2], open };
+    const after = q.index! + q[0].length;
+    const open = csOpenAfter(m, after, MAX_HANDLER_BYTES, true);
+    if (open >= 0) { yield { index: q.index!, recv: q[1], name: q[2], open }; continue; }
+    const lt = skipBlanks(m, after, true, m.length);
+    if (m[lt] !== "<") continue;
+    if (lt >= scanned) {
+      foundAt = -1;
+      let i = lt + 1;
+      const lim = Math.min(m.length, lt + 1 + UNLINED_SCAN);
+      for (; i < lim; i++) {
+        const c = m[i];
+        if (c === ";" || c === "{" || c === "}") break;
+        if (c === ">") { const p = skipBlanks(m, i + 1, true, lim); if (m[p] === "(") { foundAt = p; break; } }
+      }
+      if (foundAt < 0 && i >= lim && lim < m.length) foundAt = lim; // the bound: not lined up, listed when it carries input
+      scanned = foundAt >= 0 ? foundAt + 1 : i + 1;
+    }
+    if (foundAt >= lt) yield { index: q.index!, recv: q[1], name: q[2], open: -1, unlined: { from: lt, paren: foundAt } };
   }
+}
+
+/** XW39B (review XW39 1): the names a blind / unindexed file defines, read once per file */
+const BLIND_DEFS = new WeakMap<HelperFile, Set<string>>();
+function defsOf(file: HelperFile, src: string): Set<string> {
+  let d = BLIND_DEFS.get(file);
+  if (!d) BLIND_DEFS.set(file, (d = definedNames(src)));
+  return d;
 }
 
 function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, masked: string, lang: SinkLang, file: HelperFile): SinkResult {
@@ -2087,10 +2139,23 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
   }
   if (!ix0 || file.blind) {
     const t = own.ctx.table;
+    // XW39 (0.2.10 item 7): a language built-in (`String(h)`, `str(h)`, `len(h)`) is no hidden helper: not listed
+    // XW39B (review XW39 1): only an exact side-effect-free list (isSafeBuiltin), and only when the file's own text is
+    // known and defines no such name (a same-file `def str(h)` / `const String = ...` / `from x import len` is a helper);
+    // with no text, every such call keeps listing
+    const src = file.blind ? file.raw : file.code;
+    const skipName = (n: string) => NOT_NAME.has(n) || (isSafeBuiltin(lang, n) && src !== undefined && src !== "" && !defsOf(file, src).has(n));
     for (const m of masked.matchAll(/(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*\(/g)) {
-      if (NOT_NAME.has(m[1])) continue;
+      if (skipName(m[1])) continue;
       const o = m.index! + m[0].length - 1, e = t && t[o] > o ? t[o] : Math.min(masked.length, o + 4000);
       if (own.ctx.carries({ code: code.slice(o, e), masked: masked.slice(o, e) })) { blind = true; break; }
+    }
+    // XW39 (0.2.10 item 7): a Ruby call without brackets (`run_ping params[:h]`) may be a same-file helper too: listed
+    // when the rest of its line carries input (one pass, each line read from the one match before it)
+    if (!blind && lang === "ruby") for (const m of masked.matchAll(RUBY_BARE)) {
+      if (skipName(m[1])) continue;
+      const from = m.index! + m[0].length, nl = masked.indexOf("\n", from), e = Math.min(nl < 0 ? masked.length : nl, from + MULTI_CHARS);
+      if (own.ctx.carries({ code: code.slice(from, e), masked: masked.slice(from, e) })) { blind = true; break; }
     }
   }
   const blindRes = (r: SinkResult): SinkResult => (blind && !r.skipped ? { ...r, skipped: "over_budget" } : r);
@@ -2168,7 +2233,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       }
       let defs = ix.byName.get(m[1]);
       let groups: { defs: HelperDef[]; sc: Scope }[] | null = defs ? [{ defs, sc }] : null;
-      if (!defs && (lang === "js" || lang === "php") && classIndex(sc.file).classes.has(m[1]) && !/^(?:this\.|\$this->|self::|static::)/.test(m[0])) {
+      if (!defs && (lang === "js" || lang === "php") && classIndex(sc.file, lang).classes.has(m[1]) && !/^(?:this\.|\$this->|self::|static::)/.test(m[0])) {
         // XW37 (item 18): `new Pinger(h)` for a class of this file: its constructor (or its base's, here or in another
         // file through this file's link) is followed like a helper; a class that only stores values is inert; one whose
         // constructor cannot be told is listed when the call carries input
@@ -2242,12 +2307,22 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (ctx.carries({ code: bodyCode.slice(m.index!, e), masked: bodyMasked.slice(m.index!, e) })) { over = true; break; }
     }
     // XW33: a module-qualified call into another project file (`db.findUser(id)`, `from . import repo; repo.find(uid)`)
-    const qcalls: Iterable<{ recv: string; name: string; open: number }> = !(sc.file.link && sc.file.nsNames?.size) ? []
+    const qcalls: Iterable<{ recv: string; name: string; open: number; unlined?: { from: number; paren: number } }> = !(sc.file.link && sc.file.nsNames?.size) ? []
       : lang === "dotnet" ? csQualifiedCalls(bodyMasked)
       : (function* () { for (const m of bodyMasked.matchAll(QCALL)) yield { recv: m[1], name: m[2], open: m.index! + m[0].length - 1 }; })();
     for (const m of qcalls) {
       if (work < 0) return;
       if (!sc.file.nsNames!.has(m.recv)) continue;
+      // XW39 (0.2.10 item 12): generic arguments that cannot be lined up on a project receiver: the call is not followed;
+      // listed (over_budget) when the text from its `<` to the end of its arguments carries input
+      if (m.unlined) {
+        const { from, paren } = m.unlined;
+        const e = m.open < 0 && bodyMasked[paren] === "(" && table[paren] > paren ? table[paren] + 1 : Math.min(bodyMasked.length, paren + UNLINED_SCAN);
+        work -= 1 + (e - from);
+        if (work < 0) { over = true; return; }
+        if (ctx.carries({ code: bodyCode.slice(from, e), masked: bodyMasked.slice(from, e) })) over = true;
+        continue;
+      }
       const open = m.open, end = table[open];
       work -= 1 + (end > open ? end - open : Math.min(4000, bodyMasked.length - open));
       if (work < 0) { over = true; return; }

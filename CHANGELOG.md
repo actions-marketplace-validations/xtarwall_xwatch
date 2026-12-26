@@ -2,6 +2,65 @@
 
 ## Unreleased
 
+- XW39 review fix round (independent review of PR #42: 2 HIGH, 3 MEDIUM and 1 of 2 LOW fixed). requirements*.txt and setup.cfg
+  comments are cut by one forward scan, and `\r` ends a line: a 512 KiB line of `#` runs ending in `\r` or U+2028 took
+  about a minute (quadratic) and now takes milliseconds; the dependency-summary reader had the same shape and is fixed
+  the same way. A PHP `use` that cannot be parsed now keeps every base class that is not fully qualified from counting
+  as library code (`extends Illuminate\Routing\Controller` after an unparsable `use` could have aliased `Illuminate`
+  was quiet); `use` clauses have no length cap any more (a valid 8,000-character group was unparsable). PHP keywords are
+  read in any case: `USE`, `AS`, `NAMESPACE` (also in a project file's namespace and a braced `NAMESPACE X { }`),
+  `CLASS`, `EXTENDS`, `IMPLEMENTS`, `FUNCTION`, a trait `USE T;` and a `__CONSTRUCT` method (upper-case versions were
+  quiet where the lower-case ones were listed or hit). Python: a .py file the reader skipped (size, caps, links) makes
+  a declared requirement of the same name unresolved (listed), as for PHP and C#. composer.json and composer.lock text
+  is charged to the scan's work budget (a composer.json past it makes the namespace scan partial), and namespace
+  prefixes are looked up in a segment trie, so a forged lock with 100k keys and a file with thousands of `use` lines is
+  linear, no longer keys x use lines. In a handler file over 1 MiB, a safe built-in rebound by a loop target or a
+  parameter (`for str in (os.system,):`, `def f(str):`) is listed.
+- XW39 fix round (automatic review of the XW39 pushes, items 1-10). Each case was silent or quadratic on the XW39 code;
+  each now hits, is listed or stays linear, with a quiet twin. Python manifests (pyproject.toml, Pipfile, setup.py) are
+  read by a linear scanner: a 1 MB `dependencies = [` file with no `]` took seconds (quadratic) and now takes
+  milliseconds; manifest text is charged to the scan's work budget, and a requirement past it counts as undeclared
+  (listed). `from helpers import *` from a project module that is not found makes an unknown name unresolved (listed); a
+  name imported from an unknown module is never taken for a built-in class (`from x import Exception`); a standard or
+  declared module that shares a project file's name is library code unless that project file defines the imported name.
+  In a handler file over 1 MiB, only an exact list of side-effect-free built-ins stays quiet (`String`, `parseInt`,
+  `str`, `len`, `print`, Ruby `puts`, ...), and only when the file does not define that name itself (a same-file
+  `def str(h)` or `from x import len` is listed; other runtime globals such as `setTimeout(h)` are listed). Files the
+  reader skipped (caps, size, links) and a truncated git listing now make the PHP namespace scan and the C# type table
+  partial. While partial, a composer.lock prefix covers a class only when no unscanned project file is named
+  `<Class>.php`; `path` packages (in-repo code) in composer.lock are no library evidence. PHP `use` clauses are parsed
+  in full (comma lists, aliases, brace groups, `use function` / `use const`, statement level only: never a trait `use`
+  in a class body), and a clause that cannot be parsed keeps unqualified base classes from counting as library or
+  built-in. Consecutive `using` / `use` lines were read every other one (the second line's using was missed); all are
+  read now. C#: `Request` / `Ok` / ... count as inherited members only in a ControllerBase / Controller subclass with
+  `Microsoft.AspNetCore.Mvc` in view; implicit, csproj and `global using` namespaces come from the file's nearest
+  ancestor .csproj only (plus the nearest Directory.Build.props, now read), XML and C# comments masked; two projects in
+  one folder give no project usings (listed). The framework check is memoised per file and name.
+
+- Fail-open gaps (XW39, 0.2.10 list items 1, 2, 4, 5, 6, 12, 13 and the rest of 7; automatic review items XW37 11-16,
+  XW38 1). Each case was silent (no hit and no listing) or dropped a follow; each now hits or is listed, with a quiet twin.
+  C#: a variable typed by a known project type and by a type the partial type table (past 256 .cs files, the work budget
+  or an unreadable file) missed is followed into the known type AND listed (calls_unread); before, the known type was
+  dropped. While the table is partial, a framework-named type (`ILogger`, `IConfiguration`, `Console`, ...) counts as the
+  framework's only when the file can see its namespace (a `using`, a `global using` in a file that was read, a csproj
+  `<Using Include>`, or the SDK's implicit usings when `<ImplicitUsings>` is on) and no project file named `<Type>.cs`
+  went unread; otherwise it may be the project's own type and calls on it with input are listed. A qualified call on a
+  project receiver whose generic arguments cannot be lined up (over 200 characters, a `*` or `=` inside) is listed
+  (over_budget) when it carries input, while a comparison (`_svc.Count < h.Length`) stays quiet; a receiver split from
+  its `.` by several line breaks or a comment (`_svc⏎⏎    .Run(h)`) is a qualified call (any blank run, read linearly).
+  PHP: only the vendor half of a composer.json require is evidence of library code (`acme/widgets` no longer vouches for
+  a `Widgets\` namespace); when the namespace scan is partial (past 256 .php files, the budget, an unreadable file), only
+  exact composer.lock package prefixes are, and composer.lock is now read for that. A base class is resolved the way PHP
+  does: `\Exception` is the global class (quiet; it was listed), a `use`d name is that class (`use App\Support\Exception;`
+  is project code: listed), and a bare name in a namespaced file is that namespace's class, never a built-in (`namespace
+  App; ... extends Exception` is listed unless `use Exception;`). Python: a name imported from a module that is not in
+  the project counts as library code (a base class from it is not listed) only when the module is in the standard
+  library or a declared requirement (requirements*.txt, pyproject.toml, setup.cfg, setup.py, Pipfile; a small table maps
+  names like PyYAML to yaml); a module whose first segment names a project file or folder but whose file is not found is
+  unresolved, so `from helpers import run_ping` then `run_ping(h)` is listed. A handler in a source file over 1 MiB no
+  longer lists a call to a language built-in (`String(h)`, `str(h)`, `len(h)`), and a Ruby call without brackets that
+  carries input (`run_ping params[:h]`) is listed there.
+
 - C# silent gaps (XW38, 0.2.10 list items 10, 11, 3, 7; app shapes from the 26 Dec stranger test). A C# handler
   parameter is request input by its type, whatever its name: a minimal-API `(HttpRequest req) => Wrap(req.Query["host"])`
   (also `request`, `r`, `ctx`), a `[AsParameters] PingRequest request` DTO and an `IQueryCollection` are input (before,

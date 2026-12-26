@@ -108,7 +108,7 @@ function skippedToCoverage(s: SkippedFile): CoverageEntry {
 
 
 /** Pure core: map already-read files (tests call this directly with fixture files). */
-export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): MapResult {
+export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = [], listTruncated = false): MapResult {
   // the JS finders see only JS / TS and their manifests; a language pack reads its own files (a Next.js or Express app
   // next to a Python backend keeps exactly the facts it had alone)
   const files = allFiles.filter((f) => !PY_ONLY.test(f.path) && !JVM_ONLY.test(f.path) && !GO_ONLY.test(f.path) && !PHP_ONLY.test(f.path) && !RS_ONLY.test(f.path) && !NET_ONLY.test(f.path) && !RB_ONLY.test(f.path));
@@ -237,7 +237,9 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
   // XWATCH-0.2.10 item 7 (XW38): handler files whose text could not be read again or prepared (the read or the pack's
   // lexer threw): their same-file helpers and links are unknown, so the route is listed (see `unreadable` below)
   const unprepared = new Set<string>();
-  const linker = makeLinker(new Set(byPathFile.keys()), byPathText, (p, l) => helperFile(p, l));
+  // XW39B (review XW39 2): files the reader skipped (caps, size, links) and a truncated git listing make the linker's
+  // tables partial (a project namespace / type may sit in a file it never saw)
+  const linker = makeLinker(new Set(byPathFile.keys()), byPathText, (p, l) => helperFile(p, l), undefined, { paths: skipped.map((s) => s.path), truncated: listTruncated });
   const helperFile = (path: string, lang: SinkLang): HelperFile | undefined => {
     const key = `${lang}:${path}`;
     if (!helperFiles.has(key)) {
@@ -269,7 +271,7 @@ export function mapFiles(allFiles: RepoFile[], skipped: SkippedFile[] = []): Map
     const hp = x.r.sinkFile ?? x.r.file, hl = x.r.lang ?? "js";
     const hf = helperFile(hp, hl);
     const s = handlerSinks(code, masked, hl, hf ?? (unprepared.has(`${hl}:${hp}`) ? { code: "", masked: "", blind: true, unreadable: true }
-      : (byPathText(hp)?.length ?? 0) > 4 * 256 * 1024 ? { code: "", masked: "", blind: true } : undefined));
+      : (byPathText(hp)?.length ?? 0) > 4 * 256 * 1024 ? { code: "", masked: "", blind: true, raw: byPathText(hp) } : undefined));
     if (s.skipped) local.skipped.push({ ...at, reason: s.skipped });
     const kinds = new Map<SinkKind, { weak: boolean; guardAt?: number }>(s.hits.map((h) => [h.kind, { weak: h.weak === true, guardAt: h.guardAt }]));
     if (!x.r.lang && buildsSqlFromInput(code, masked)) kinds.set("sql_concat", { weak: false });
@@ -323,6 +325,6 @@ export function guardLocation(code: string, at: number, bodyFile: string, routeF
 /** Map a local repo. Same confinement as the MCP front door (resolveRepo + hardened git). */
 export async function mapRepo(repoPath: string, allowedRoots: string[] = []): Promise<MapResult> {
   const repo = await resolveRepo(repoPath, allowedRoots);
-  const { files, skipped } = await readRepoFiles(repo);
-  return mapFiles(files, skipped);
+  const { files, skipped, listTruncated } = await readRepoFiles(repo);
+  return mapFiles(files, skipped, listTruncated);
 }
