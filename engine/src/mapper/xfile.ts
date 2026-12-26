@@ -816,15 +816,29 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       const ITEM = /^\\?([A-Za-z_][\w\\]*?)(?:[ \t\r\n]+as[ \t\r\n]+([A-Za-z_]\w*))?$/;
       const stack: boolean[] = []; // per open brace: opened by `namespace X {`
       let at = 0;
-      for (const m of masked.matchAll(/(?<=^|[;{}])[ \t\r\n]*use(?![\w$])[ \t\r\n]*([^;{}]*(?:\{[^{}]*\}[^;{}]*)*);/g)) {
-        const kw = m.index! + m[0].search(/use(?![\w$])/);
+      // the regex only finds the keyword; the clause is read by hand up to its `;` (one level of `{ }`, at most 4000
+      // characters; past either, the use is unparsable) and the search resumes after it: each character is read at
+      // most twice (a pattern that read the clause too was quadratic on `use{}use{}...` with no `;`)
+      const USE = /(?<=^|[;{}])[ \t\r\n]*use(?![\w$])/g;
+      for (let m = USE.exec(masked); m; m = USE.exec(masked)) {
+        const kw = USE.lastIndex - 3;
         for (; at < kw; at++) {
           const c = masked[at];
           if (c === "{") stack.push(nsBrace(masked, at));
           else if (c === "}") stack.pop();
         }
         if (stack.length > 1 || (stack.length === 1 && !stack[0])) continue;
-        const clause = m[1].trim();
+        const from = USE.lastIndex, lim = Math.min(masked.length, from + 4000);
+        let e = from, depth = 0, ok = false;
+        for (; e < lim; e++) {
+          const c = masked[e];
+          if (c === "{") { if (++depth > 1) break; }
+          else if (c === "}") { if (--depth < 0) break; }
+          else if (c === ";" && depth === 0) { ok = true; break; }
+        }
+        USE.lastIndex = Math.max(from, ok ? e + 1 : e);
+        if (!ok) { L.phpUseBad = true; continue; }
+        const clause = masked.slice(from, e).trim();
         if (/^(?:function|const)(?![\w$])/i.test(clause)) continue;
         for (const raw of splitTop(clause)) {
           const s = raw.trim();

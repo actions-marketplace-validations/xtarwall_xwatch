@@ -210,6 +210,16 @@ test("XW39B-5: PHP `use` with commas, aliases and brace groups is parsed; an unp
   assert.deepEqual(pinger(`<?php\nnamespace {\nuse Exception;\nclass Pinger extends Exception {\n}\n}\n`), QUIET);
 });
 
+test("XW39B-5: PHP `use` reading stays linear on a file of `use{}` with no `;`", { timeout: 60_000 }, () => {
+  const route = phpRoute("(new Pinger($h))->x");
+  const big: F = { ...route, text: route.text + "\nuse{}".repeat(90_000) };
+  at(mapFiles([comp(PSR4), phpRoute("1"), { path: "app/Pinger.php", text: "<?php\nclass Pinger {}\n" }])); // warm-up
+  const t0 = performance.now();
+  at(mapFiles([comp(PSR4), big, { path: "app/Pinger.php", text: "<?php\nclass Pinger extends Exception {\n}\n" }]));
+  const ms = performance.now() - t0;
+  assert.ok(ms < 200, `took ${ms.toFixed(0)} ms`);
+});
+
 /* ---------------- C# helpers (as XW39-1/2) ---------------- */
 const csproj: F = { path: "App.csproj", text: `<Project Sdk="Microsoft.NET.Sdk.Web"></Project>` };
 const ctl = (usings: string, extra: string, call: string, path = "C.cs", base = " : ControllerBase"): F => ({
