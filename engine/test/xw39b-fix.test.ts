@@ -63,6 +63,13 @@ test("XW39B-7: adversarial 1 MB pyproject / Pipfile / setup.py / setup.cfg manif
     // mystery is not declared by any of them: the base is listed
     assert.deepEqual(r.skipped, ["calls_unread"], `${path} ${JSON.stringify(text.slice(0, 24))}`);
   }
+  // setup.py end to end: linear, checked by doubling (26 Dec, local best of 3: 23 / 44 / 89 ms at 0.5 / 1 / 2 MB) and
+  // independent of the runner's speed: 2 MB within 3x of 1 MB
+  const best = (text: string) => { let b = Infinity; for (let k = 0; k < 3; k++) { const t0 = performance.now(); pyRun([{ path: "setup.py", text }], src); b = Math.min(b, performance.now() - t0); } return b; };
+  for (const unit of ["requires = [", "install_requires={'a\n"]) {
+    const one = best(unit.repeat(Math.ceil(MB / unit.length)).slice(0, MB)), two = best(unit.repeat(Math.ceil((2 * MB) / unit.length)).slice(0, 2 * MB));
+    assert.ok(two / one < 3, `setup.py ${JSON.stringify(unit)}: ${one.toFixed(0)} ms at 1 MB, ${two.toFixed(0)} ms at 2 MB`);
+  }
 });
 
 test("XW39B-7: the hand scanner still reads PEP 621 / Poetry / PDM / Pipfile / setup.py arrays and tables", () => {
