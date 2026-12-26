@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.10 (26 December 2026)
 
 - XW39 review fix round (independent review of PR #42: 2 HIGH, 3 MEDIUM and 1 of 2 LOW fixed). requirements*.txt and setup.cfg
   comments are cut by one forward scan, and `\r` ends a line: a 512 KiB line of `#` runs ending in `\r` or U+2028 took
