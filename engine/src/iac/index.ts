@@ -421,7 +421,8 @@ function readPulumiProject(
       catch (e) { fail(mainFile.path, e, mainFile.path.endsWith(".json") ? "json_unparsed" : "yaml_unparsed"); }
     }
     if (++m.uses > MAX_PROJECTS_PER_MAIN) { ctx.note(mainV?.line ?? 0, "pulumi_main_shared_cap"); dir.hasModules = true; noted = true; }
-    else if (m.doc === null) { dir.hasModules = true; noted = true; }
+    // XW37 (item 21): a Main file that could not be parsed is also a project-level line (the program was not read)
+    else if (m.doc === null) { ctx.note(mainV?.line ?? 0, "pulumi_yaml_no_resources"); dir.hasModules = true; noted = true; }
     else {
       if (m.doc.k !== "null") parts.push({ doc: m.doc, ctx: m.ctx });
       dir.ctxs.push(m.ctx);

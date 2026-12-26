@@ -416,8 +416,8 @@ export function planXdefend(files: RepoFile[], map: MapResult): XdefendPlan {
 /** Map a local repo (same confinement as the app check) and plan XDefend for it. No network. */
 export async function addXdefend(repoPath: unknown, allowedRoots: string[] = []): Promise<XdefendPlan> {
   const repo = await resolveRepo(repoPath, allowedRoots);
-  const { files, skipped } = await readRepoFiles(repo);
-  return planXdefend(files, mapFiles(files, skipped));
+  const { files, skipped, listTruncated } = await readRepoFiles(repo);
+  return planXdefend(files, mapFiles(files, skipped, listTruncated));
 }
 
 // ---------- rendering ----------

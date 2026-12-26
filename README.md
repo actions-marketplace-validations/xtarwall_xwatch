@@ -327,7 +327,11 @@ the helper is reached through:
 - **Go:** functions in the other files of the same package, and packages of the same module (`go.mod`), named by
   their `package` clause, and `.` dot imports;
 - **PHP:** functions in a file pulled in with `require` / `include` (`_once` too) of a literal path;
-- **Ruby:** methods in a file pulled in with `require_relative`, with or without brackets (`run_ping h`).
+- **Ruby:** methods in a file pulled in with `require_relative`, with or without brackets (`run_ping h`);
+- **C#:** a static helper in another project file named by its type (`Svc.Wrap(h)`, `App.Svc.Wrap(h)`) or brought in
+  with `using static`, from controllers and minimal-API lambdas, a method on an injected field, property or constructor
+  parameter typed by a project class or interface (`_svc.Run(h)`, `this._svc?.Run(h)`, `_svc!.Run(h)`,
+  `_svc.Run<T>(h)`), and the other parts of a partial class; a method the type's files do not define is listed.
 
 A project import that cannot be read (a missing file, a value or lambda the reader cannot line up, a `@/` alias no
 config resolves, a non-dependency package name when the tsconfig itself cannot be read) is listed under "Not assessed"
@@ -337,7 +341,7 @@ Composer autoloader, are not listed). A chain past 2 file hops, or past the scan
 16 MB), is listed as over_budget. A class from another file whose constructor (`constructor`, `__init__`,
 `__construct`) only stores values is inert; one whose constructor makes calls is followed like a helper. A type of the
 same name never hides a value. Library imports are not followed. Not followed across files yet: Java / Kotlin
-same-package classes, C# same-namespace classes, PHP classes autoloaded through composer.json PSR-4, Rust modules, and
+same-package classes, PHP classes autoloaded through composer.json PSR-4, Rust modules, and
 method calls on an instance created in the handler (`repo = new Repo(); repo.find(id)`).
 
 ## Add it to your coding agent

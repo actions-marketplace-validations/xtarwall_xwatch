@@ -32,13 +32,15 @@ export const MAX_NET_FILES_READ = 4_000;
 /** the Ruby pack's own budget (manifests first), for the same reason. */
 export const MAX_RB_FILES_READ = 4_000;
 export const MAX_FILE_BYTES = 512 * 1024;
+/** XW39: composer.lock's own size cap (its package autoload prefixes are the PHP linker's exact library evidence) */
+export const MAX_LOCK_BYTES = 4 * 1024 * 1024;
 
 /** source files of the language packs: JavaScript / TypeScript, Python (engine/src/mapper/lang/python), Java / Kotlin
  *  (engine/src/mapper/lang/jvm), Go (engine/src/mapper/lang/go), PHP (engine/src/mapper/lang/php), Rust (engine/src/mapper/lang/rust)
  *  C# (engine/src/mapper/lang/dotnet) and Ruby (engine/src/mapper/lang/ruby). */
 export const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|py|java|kt|kts|go|php|rs|cs|rb)$/;
 /** XW33 item 1: tsconfig / jsconfig (and the `tsconfig.base.json` they extend) are read so `paths` aliases resolve. */
-const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?|go\.mod|Cargo\.toml|[^/]+\.csproj|Gemfile(\.lock)?|config\.ru|[tj]sconfig[^/]*\.json)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$|(^|\/)composer\.json$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
+const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?|go\.mod|Cargo\.toml|[^/]+\.csproj|Directory\.Build\.props|Gemfile(\.lock)?|config\.ru|[tj]sconfig[^/]*\.json)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$|(^|\/)composer\.(json|lock)$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
 /** denied at any depth: dependencies, virtual environments, tool caches and database migrations. */
 const DENY_ANY = /(^|\/)(node_modules|\.next|\.git|\.turbo|\.output|\.wrangler|\.vercel|\.venv|venv|__pycache__|site-packages|\.tox|\.nox|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.eggs|[^/]+\.egg-info)(\/|$)|(^|\/)migrations\/[^/]+\.py$/;
 /** .NET build output and generated code: denied at any depth, for .NET files only (a JS `bin/cli.js` is still read). */
@@ -65,8 +67,9 @@ export function jvmDenied(p: string): boolean {
 export const GO_ONLY = /\.go$|(^|\/)go\.mod$/;
 /** Go only: vendored modules and testdata/ (never compiled into the app) at any depth. JS paths are not affected. */
 const DENY_GO = /(^|\/)(vendor|testdata)\/.*\.go$|(^|\/)testdata\/.*(^|\/)go\.mod$|(^|\/)vendor\/.*(^|\/)go\.mod$/;
-/** PHP sources, composer.json and the Symfony route / security YAML: read by the PHP pack only (engine/src/mapper/lang/php). */
-export const PHP_ONLY = /\.php$|(^|\/)composer\.json$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
+/** PHP sources, composer.json and the Symfony route / security YAML: read by the PHP pack only (engine/src/mapper/lang/php).
+ *  XW39: composer.lock too (its package autoload prefixes are the cross-file linker's exact library evidence). */
+export const PHP_ONLY = /\.php$|(^|\/)composer\.(json|lock)$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
 /** denied for PHP paths only (a JS app's `app/api/storage/route.ts` is still read): dependencies, caches, compiled
  *  templates, migrations and tests. */
 /** PHP files never read: dependencies, runtime storage, caches, migrations, compiled templates, and test suites (a lower-case
@@ -78,7 +81,7 @@ export const RS_ONLY = /\.rs$|(^|\/)Cargo\.toml$/;
 /** Rust only: build output (target/), integration tests (tests/) and benchmarks (benches/) at any depth. JS paths are not affected. */
 const DENY_RS = /(^|\/)(target|tests|benches)\/(.*\/)?([^/]+\.rs|Cargo\.toml)$/;
 /** .NET sources and manifests: read by the .NET pack only (engine/src/mapper/lang/dotnet). */
-export const NET_ONLY = /\.cs$|(^|\/)[^/]+\.csproj$/;
+export const NET_ONLY = /\.cs$|(^|\/)[^/]+\.csproj$|(^|\/)Directory\.Build\.props$/;
 /** Ruby sources and their manifests (config.ru is Ruby too): read by the Ruby pack only (engine/src/mapper/lang/ruby). */
 export const RB_ONLY = /\.rb$|(^|\/)(Gemfile(\.lock)?|config\.ru)$/;
 /** bundled gems and migrations are denied at any depth for Ruby files; specs, tests, logs and temp files only OUTSIDE an app's `app/`, `config/` or `lib/` folder, so `app/controllers/test/` (a
@@ -142,7 +145,8 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
       // a symlinked parent directory: the final component is a file, but the path resolves elsewhere
       const real = await realpath(abs);
       if (real !== abs || !within(repo.root, real)) { skipped.push({ path: p, reason: "symlink" }); continue; }
-      const text = await readContained(real);
+      // XW39: a large app's composer.lock often passes 512 KiB; it is read up to its own cap (library evidence only)
+      const text = await readContained(real, /(^|\/)composer\.lock$/.test(p) ? MAX_LOCK_BYTES : MAX_FILE_BYTES);
       if (text === null) { skipped.push({ path: p, reason: "file_too_large" }); continue; }
       if (text === undefined) { skipped.push({ path: p, reason: "symlink" }); continue; }
       files.push({ path: p, text });
@@ -168,7 +172,7 @@ export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY
   // Rust: Cargo.toml first, then sources, under the Rust pack's own cap
   const rsAll = [...all.filter((p) => RS_ONLY.test(p) && !p.endsWith(".rs")).sort(), ...all.filter((p) => p.endsWith(".rs")).sort()];
   // .NET: .csproj first, then sources, under the .NET pack's own cap
-  const netAll = [...all.filter((p) => p.endsWith(".csproj")).sort(), ...all.filter((p) => p.endsWith(".cs")).sort()];
+  const netAll = [...all.filter((p) => p.endsWith(".csproj") || p.endsWith("/Directory.Build.props") || p === "Directory.Build.props").sort(), ...all.filter((p) => p.endsWith(".cs")).sort()];
   // Ruby: Gemfile(.lock) / config.ru first, then sources, under the Ruby pack's own cap
   const rbAll = [...all.filter((p) => RB_ONLY.test(p) && !p.endsWith(".rb")).sort(), ...all.filter((p) => p.endsWith(".rb")).sort()];
   const uniq = all.filter((p) => !GO_ONLY.test(p) && !PHP_ONLY.test(p) && !RS_ONLY.test(p) && !NET_ONLY.test(p) && !RB_ONLY.test(p));
@@ -182,12 +186,12 @@ export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY
 
 /** read a resolved, contained path without following a link swapped in after the check; null = over the size cap,
  * undefined = not a regular file any more. */
-async function readContained(real: string): Promise<string | null | undefined> {
+async function readContained(real: string, max = MAX_FILE_BYTES): Promise<string | null | undefined> {
   const fh = await open(real, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const st = await fh.stat();
     if (!st.isFile()) return undefined;
-    if (st.size > MAX_FILE_BYTES) return null;
+    if (st.size > max) return null;
     return await fh.readFile("utf8");
   } finally {
     await fh.close();

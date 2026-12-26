@@ -6,6 +6,7 @@
  */
 import type { RepoFile } from "../../files.ts";
 import type { AppFacts, AuthProvider, DataStore, DeployHint } from "../../summary-v1.ts";
+import { cutComment, manifestLines } from "../../builtins.ts";
 
 /** PEP 503 normalised name: lower case, runs of - _ . become "-". */
 export function normName(s: string): string {
@@ -16,7 +17,8 @@ const REQ_FILE = /(^|\/)(requirements[^/]*\.txt|requirements\/[^/]+\.txt)$/;
 const NAME_AT_START = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)/;
 
 function addReqLine(out: Set<string>, raw: string): void {
-  const l = raw.replace(/\s+#.*$/, "").trim();
+  // XW39C (review PR42 H1): one forward scan, never `\s+#.*$` (quadratic on `#` runs or blank runs before a `\r`)
+  const l = cutComment(raw).trim();
   if (!l || l.startsWith("#") || l.startsWith("-")) return; // options (-r, -e, --index-url) are never followed
   if (/^(git\+|https?:|file:|\.|\/)/.test(l)) return;
   const m = NAME_AT_START.exec(l);
@@ -31,11 +33,11 @@ function addQuoted(out: Set<string>, text: string): void {
 export function readPyManifests(files: RepoFile[]): Set<string> {
   const out = new Set<string>();
   for (const f of files) {
-    if (REQ_FILE.test(f.path)) { for (const l of f.text.split("\n").slice(0, 5000)) addReqLine(out, l); continue; }
+    if (REQ_FILE.test(f.path)) { for (const l of manifestLines(f.text).slice(0, 5000)) addReqLine(out, l); continue; }
     if (/(^|\/)pyproject\.toml$/.test(f.path)) {
       let table = "";
       let inArray = false;
-      for (const l of f.text.split("\n").slice(0, 5000)) {
+      for (const l of manifestLines(f.text).slice(0, 5000)) {
         const t = /^\s*\[([^\]]+)\]\s*$/.exec(l);
         if (t) { table = t[1].trim(); inArray = false; continue; }
         if (inArray) { addQuoted(out, l); if (/\]/.test(l)) inArray = false; continue; }
@@ -55,7 +57,7 @@ export function readPyManifests(files: RepoFile[]): Set<string> {
     }
     if (/(^|\/)Pipfile$/.test(f.path)) {
       let table = "";
-      for (const l of f.text.split("\n").slice(0, 5000)) {
+      for (const l of manifestLines(f.text).slice(0, 5000)) {
         const t = /^\s*\[([^\]]+)\]\s*$/.exec(l);
         if (t) { table = t[1].trim(); continue; }
         if (table !== "packages" && table !== "dev-packages") continue;
@@ -66,7 +68,7 @@ export function readPyManifests(files: RepoFile[]): Set<string> {
     }
     if (/(^|\/)setup\.cfg$/.test(f.path)) {
       let inReq = false;
-      for (const l of f.text.split("\n").slice(0, 5000)) {
+      for (const l of manifestLines(f.text).slice(0, 5000)) {
         if (/^\s*install_requires\s*=/.test(l)) { inReq = true; addReqLine(out, l.slice(l.indexOf("=") + 1)); continue; }
         if (inReq && /^\s+\S/.test(l)) { addReqLine(out, l); continue; }
         inReq = false;
