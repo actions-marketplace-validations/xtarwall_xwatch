@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- XW39 fix round (automatic review of the XW39 pushes, items 1-10). Each case was silent or quadratic on the XW39 code;
+  each now hits, is listed or stays linear, with a quiet twin. Python manifests (pyproject.toml, Pipfile, setup.py) are
+  read by a linear scanner: a 1 MB `dependencies = [` file with no `]` took seconds (quadratic) and now takes
+  milliseconds; manifest text is charged to the scan's work budget, and a requirement past it counts as undeclared
+  (listed). `from helpers import *` from a project module that is not found makes an unknown name unresolved (listed); a
+  name imported from an unknown module is never taken for a built-in class (`from x import Exception`); a standard or
+  declared module that shares a project file's name is library code unless that project file defines the imported name.
+  In a handler file over 1 MiB, only an exact list of side-effect-free built-ins stays quiet (`String`, `parseInt`,
+  `str`, `len`, `print`, Ruby `puts`, ...), and only when the file does not define that name itself (a same-file
+  `def str(h)` or `from x import len` is listed; other runtime globals such as `setTimeout(h)` are listed). Files the
+  reader skipped (caps, size, links) and a truncated git listing now make the PHP namespace scan and the C# type table
+  partial. While partial, a composer.lock prefix covers a class only when no unscanned project file is named
+  `<Class>.php`; `path` packages (in-repo code) in composer.lock are no library evidence. PHP `use` clauses are parsed
+  in full (comma lists, aliases, brace groups, `use function` / `use const`, statement level only: never a trait `use`
+  in a class body), and a clause that cannot be parsed keeps unqualified base classes from counting as library or
+  built-in. Consecutive `using` / `use` lines were read every other one (the second line's using was missed); all are
+  read now. C#: `Request` / `Ok` / ... count as inherited members only in a ControllerBase / Controller subclass with
+  `Microsoft.AspNetCore.Mvc` in view; implicit, csproj and `global using` namespaces come from the file's nearest
+  ancestor .csproj only (plus the nearest Directory.Build.props, now read), XML and C# comments masked; two projects in
+  one folder give no project usings (listed). The framework check is memoised per file and name.
+
 - Fail-open gaps (XW39, 0.2.10 list items 1, 2, 4, 5, 6, 12, 13 and the rest of 7; automatic review items XW37 11-16,
   XW38 1). Each case was silent (no hit and no listing) or dropped a follow; each now hits or is listed, with a quiet twin.
   C#: a variable typed by a known project type and by a type the partial type table (past 256 .cs files, the work budget
