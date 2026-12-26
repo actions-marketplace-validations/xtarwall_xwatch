@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- Fail-open gaps (XW39, 0.2.10 list items 1, 2, 4, 5, 6, 12, 13 and the rest of 7; automatic review items XW37 11-16,
+  XW38 1). Each case was silent (no hit and no listing) or dropped a follow; each now hits or is listed, with a quiet twin.
+  C#: a variable typed by a known project type and by a type the partial type table (past 256 .cs files, the work budget
+  or an unreadable file) missed is followed into the known type AND listed (calls_unread); before, the known type was
+  dropped. While the table is partial, a framework-named type (`ILogger`, `IConfiguration`, `Console`, ...) counts as the
+  framework's only when the file can see its namespace (a `using`, a `global using` in a file that was read, a csproj
+  `<Using Include>`, or the SDK's implicit usings when `<ImplicitUsings>` is on) and no project file named `<Type>.cs`
+  went unread; otherwise it may be the project's own type and calls on it with input are listed. A qualified call on a
+  project receiver whose generic arguments cannot be lined up (over 200 characters, a `*` or `=` inside) is listed
+  (over_budget) when it carries input, while a comparison (`_svc.Count < h.Length`) stays quiet; a receiver split from
+  its `.` by several line breaks or a comment (`_svc⏎⏎    .Run(h)`) is a qualified call (any blank run, read linearly).
+  PHP: only the vendor half of a composer.json require is evidence of library code (`acme/widgets` no longer vouches for
+  a `Widgets\` namespace); when the namespace scan is partial (past 256 .php files, the budget, an unreadable file), only
+  exact composer.lock package prefixes are, and composer.lock is now read for that. A base class is resolved the way PHP
+  does: `\Exception` is the global class (quiet; it was listed), a `use`d name is that class (`use App\Support\Exception;`
+  is project code: listed), and a bare name in a namespaced file is that namespace's class, never a built-in (`namespace
+  App; ... extends Exception` is listed unless `use Exception;`). Python: a name imported from a module that is not in
+  the project counts as library code (a base class from it is not listed) only when the module is in the standard
+  library or a declared requirement (requirements*.txt, pyproject.toml, setup.cfg, setup.py, Pipfile; a small table maps
+  names like PyYAML to yaml); a module whose first segment names a project file or folder but whose file is not found is
+  unresolved, so `from helpers import run_ping` then `run_ping(h)` is listed. A handler in a source file over 1 MiB no
+  longer lists a call to a language built-in (`String(h)`, `str(h)`, `len(h)`), and a Ruby call without brackets that
+  carries input (`run_ping params[:h]`) is listed there.
+
 - C# silent gaps (XW38, 0.2.10 list items 10, 11, 3, 7; app shapes from the 26 Dec stranger test). A C# handler
   parameter is request input by its type, whatever its name: a minimal-API `(HttpRequest req) => Wrap(req.Query["host"])`
   (also `request`, `r`, `ctx`), a `[AsParameters] PingRequest request` DTO and an `IQueryCollection` are input (before,
