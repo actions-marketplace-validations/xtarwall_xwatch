@@ -24,7 +24,7 @@
 import { builtinModules } from "node:module";
 import { definesName, type HelperFile, type SinkLang, type XLink } from "./sinks.ts";
 import { PHP_BUILTIN_CLASSES } from "./php-builtins.gen.ts";
-import { isBuiltin, PY_STDLIB } from "./builtins.ts";
+import { cutComment, isBuiltin, manifestLines, PY_STDLIB } from "./builtins.ts";
 import { prepareCs } from "./lang/dotnet/source.ts";
 
 /** foreign files one scan may prepare for cross-file following, and their total size: past either, listed. */
@@ -37,9 +37,11 @@ export const MAX_XWORK = MAX_XBYTES + 4 * 1024 * 1024;
  *  struct, const / let / var, Python def, `exports.x =`, a top-level `x =`), in ONE pass over the file. A Ruby `def x!`
  *  also declares `x` (the old per-name check matched it). */
 const DECL = /(?<![\w$.])(?:class|interface|type|struct|const|let|var|def)[ \t]+([A-Za-z_$][\w$]*)([!?])?|(?<![\w$.])exports\.([A-Za-z_$][\w$]*)[ \t]*=|^([A-Za-z_$][\w$]*)[ \t]*=(?!=)/gm;
-export function declaredNames(masked: string): Set<string> {
+/** XW39C (review PR42 M1): PHP keywords ignore case (`CLASS Pinger`, `INTERFACE I`, `CONST X`) */
+const DECL_PHP = new RegExp(DECL.source, "gmi");
+export function declaredNames(masked: string, lang?: SinkLang): Set<string> {
   const out = new Set<string>();
-  for (const m of masked.matchAll(DECL)) {
+  for (const m of masked.matchAll(lang === "php" ? DECL_PHP : DECL)) {
     const n = m[1] ?? m[3] ?? m[4];
     out.add(n);
     if (m[2]) out.add(n + m[2]);
@@ -228,17 +230,47 @@ function tomlRequirements(t: string, add: (s: string) => void): void {
  *  character is read by the next brace only, so a whole file stays linear) */
 function nsBrace(t: string, i: number): boolean {
   const blank = (c: string | undefined) => c === " " || c === "\t" || c === "\r" || c === "\n";
-  const kwEndsAt = (e: number) => e >= 8 && t.slice(e - 8, e + 1) === "namespace" && !/[\w$\\]/.test(t[e - 9] ?? "");
+  const kwEndsAt = (e: number) => e >= 8 && t.slice(e - 8, e + 1).toLowerCase() === "namespace" && !/[\w$\\]/.test(t[e - 9] ?? ""); // XW39C M1: any case
   let j = i - 1;
   while (j >= 0 && blank(t[j])) j--;
   let k = j;
   while (k >= 0 && /[\w\\]/.test(t[k])) k--;
   const tok = t.slice(k + 1, j + 1);
   if (!tok) return false;
-  if (tok === "namespace") return kwEndsAt(j); // `namespace { }`: the global namespace block
+  if (tok.toLowerCase() === "namespace") return kwEndsAt(j); // `namespace { }`: the global namespace block
   if (!blank(t[k])) return false;
   while (k >= 0 && blank(t[k])) k--;
   return kwEndsAt(k);
+}
+
+/** XW39C (review PR42 M3): lower-case PHP namespace prefixes (each ending in a backslash) as a segment trie: `has` walks
+ *  the name's segments once, so a lookup costs the name's length, never the number of prefixes (a forged composer.lock
+ *  or composer.json with 100k keys times a file of 40k `use` items was bilinear) */
+class PfxTrie {
+  private root = new Map<string, { end: boolean; kids: Map<string, unknown> }>();
+  add(prefix: string): void {
+    const segs = prefix.split("\\");
+    segs.pop(); // the trailing "" after the final backslash
+    let kids = this.root, node: { end: boolean; kids: Map<string, unknown> } | undefined;
+    for (const g of segs) {
+      node = kids.get(g);
+      if (!node) kids.set(g, (node = { end: false, kids: new Map() }));
+      kids = node.kids as typeof kids;
+    }
+    if (node) node.end = true;
+  }
+  /** some prefix starts `lower` (as `lower.startsWith(prefix)` for any prefix added) */
+  has(lower: string): boolean {
+    const segs = lower.split("\\");
+    let kids = this.root;
+    for (let i = 0; i < segs.length - 1; i++) {
+      const node = kids.get(segs[i]);
+      if (!node) return false;
+      if (node.end) return true;
+      kids = node.kids as typeof kids;
+    }
+    return false;
+  }
 }
 
 /** XW39B (review XW39 5): `s` split at its commas outside `{ }` (one pass) */
@@ -272,7 +304,9 @@ function xmlNoComments(t: string): string {
  *  pyproject.toml or Pipfile), each passed to `add`. Linear in the text: line-anchored patterns, listStrings and
  *  tomlRequirements (exported so the scanner's own time is tested apart from the packs that also read the file). */
 export function pyManifestSpecs(kind: string, t: string, add: (s: string) => void): void {
-  if (kind === "requirements.txt") { for (const line of t.split("\n")) { const l = line.replace(/(^|\s)#.*$/, "").trim(); if (l && !l.startsWith("-")) add(l); } return; }
+  // XW39C (review PR42 H1): `\r` ends a line too; comments are cut by one forward scan (cutComment), never `#.*$`
+  if (t.includes("\r")) t = manifestLines(t).join("\n");
+  if (kind === "requirements.txt") { for (const line of t.split("\n")) { const l = cutComment(line).trim(); if (l && !l.startsWith("-")) add(l); } return; }
   if (kind === "setup.py") {
     const re = /\b(?:install_requires|extras_require|requires)[ \t]*=[ \t]*(?=[[{])/g;
     for (let m = re.exec(t); m; m = re.exec(t)) re.lastIndex = Math.max(re.lastIndex, listStrings(t, re.lastIndex, add));
@@ -280,7 +314,7 @@ export function pyManifestSpecs(kind: string, t: string, add: (s: string) => voi
   }
   if (kind === "setup.cfg") {
     const ir = /^[ \t]*install_requires[ \t]*=([^\n]*(?:\n[ \t]+[^\n]*)*)/m.exec(t)?.[1];
-    if (ir) for (const l of ir.split("\n")) add(l.replace(/#.*$/, ""));
+    if (ir) for (const l of ir.split("\n")) add(cutComment(l, true));
     const ex = /\[options\.extras_require\]([^[]*)/.exec(t)?.[1];
     if (ex) for (const l of ex.split("\n")) { const v = l.includes("=") ? l.slice(l.indexOf("=") + 1) : l; add(v); }
     return;
@@ -408,7 +442,10 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
     return paths.has(`${s}.py`) ? `${s}.py` : paths.has(`${s}/__init__.py`) ? `${s}/__init__.py` : null;
   };
   const firstSegs = new Set<string>();
-  for (const p of paths) if (p.endsWith(".py")) for (const seg of p.split("/")) firstSegs.add(seg.replace(/\.py$/, ""));
+  // XW39C (review PR42 M2): the .py files the reader skipped (size, caps, links) are project names too: the table is
+  // partial, so a declared requirement of the same name may be the project's own module (pyOwnModule lists them too)
+  const pySkipped = skippedPaths.filter((p) => p.endsWith(".py"));
+  for (const p of [...paths, ...pySkipped]) if (p.endsWith(".py")) for (const seg of p.split("/")) firstSegs.add(seg.replace(/\.py$/, ""));
   /** XW39 (0.2.10 item 6): the import names of the project's declared Python requirements (PEP 503-normalised to
    *  `a_b`), read once from requirements*.txt, pyproject.toml (PEP 621 / Poetry / PDM), setup.cfg, setup.py and Pipfile;
    *  a distribution whose import name differs (PyYAML -> yaml) through a small table. An unknown mismatch is not
@@ -450,7 +487,9 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
     let l = pyOwnMods.get(mod);
     if (l) return l;
     const s = mod.split(".").join("/"), tails = [`${s}.py`, `${s}/__init__.py`];
-    pyOwnMods.set(mod, (l = [...paths].filter((p) => tails.some((x) => p === x || p.endsWith(`/${x}`)))));
+    // XW39C (review PR42 M2): a skipped file is a candidate too; it cannot be read, so pyDefines takes it as defining
+    // every name (the name is "unresolved": listed)
+    pyOwnMods.set(mod, (l = [...paths, ...pySkipped].filter((p) => tails.some((x) => p === x || p.endsWith(`/${x}`)))));
     return l;
   };
   const pyDefines = (p: string, name: string): boolean => {
@@ -620,21 +659,26 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
    *  namespace). `partial`: a .php file past the cap or the work budget, or one that could not be read, was not scanned
    *  for its `namespace` line, so the project list may miss a namespace: phpLib then trusts only exact composer.lock
    *  package prefixes (no vendor heuristics). */
-  let phpNsInfo: { project: string[]; lib: string[]; vendors: Set<string>; partial: boolean; unscanned: Set<string> } | null = null;
+  let phpNsInfo: { project: PfxTrie; lib: PfxTrie; vendors: Set<string>; partial: boolean; unscanned: Set<string> } | null = null;
   const pfx = (k: string) => { const t = k.replace(/^\\+/, "").toLowerCase(); return t && !t.endsWith("\\") ? `${t}\\` : t; };
   const phpNs = () => {
     if (phpNsInfo) return phpNsInfo;
     // XW39B (review XW39 2, 3): `unscanned` holds the lower-case basenames of project .php files whose `namespace` line was
     // never read (skipped by the reader, past the cap or the budget, unreadable)
-    const info = (phpNsInfo = { project: [] as string[], lib: [] as string[], vendors: new Set<string>(), partial: truncated, unscanned: new Set<string>() });
+    const info = (phpNsInfo = { project: new PfxTrie(), lib: new PfxTrie(), vendors: new Set<string>(), partial: truncated, unscanned: new Set<string>() });
     for (const p of skippedPaths) if (p.endsWith(".php")) { info.partial = true; info.unscanned.add(baseOf(p).toLowerCase()); }
-    const keys = (sec: unknown, out: string[]) => { for (const kind of ["psr-4", "psr-0"]) { const o = (sec as Record<string, unknown> | null | undefined)?.[kind]; if (o && typeof o === "object") for (const k of Object.keys(o)) { const t = pfx(k); if (t) out.push(t); } } };
+    const keys = (sec: unknown, out: PfxTrie) => { for (const kind of ["psr-4", "psr-0"]) { const o = (sec as Record<string, unknown> | null | undefined)?.[kind]; if (o && typeof o === "object") for (const k of Object.keys(o)) { const t = pfx(k); if (t) out.add(t); } } };
     let n = 0;
     for (const p of paths) {
       if (/(^|\/)vendor\//.test(p)) continue;
       if (p === "composer.json" || p.endsWith("/composer.json")) {
+        // XW39C (review PR42 M3): each composer file's text is charged to the work budget; a composer.json past it may
+        // hold project namespaces: the project list is then partial (no vendor heuristics)
+        const ct = textOf(p) ?? "";
+        work -= ct.length;
+        if (work < 0) { info.partial = true; continue; }
         try {
-          const j = JSON.parse(textOf(p) ?? "");
+          const j = JSON.parse(ct);
           keys(j?.autoload, info.project); keys(j?.["autoload-dev"], info.project);
           for (const sec of [j?.require, j?.["require-dev"]]) for (const pkg of Object.keys(sec ?? {})) {
             const [v, nm] = pkg.toLowerCase().split("/");
@@ -643,8 +687,12 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           }
         } catch { /* unparsable: no evidence */ }
       } else if (p === "composer.lock" || p.endsWith("/composer.lock")) {
+        // XW39C (review PR42 M3): a lock past the work budget is not read (less library evidence: listed, never quiet)
+        const lt = textOf(p) ?? "";
+        work -= lt.length;
+        if (work < 0) continue;
         try {
-          const j = JSON.parse(textOf(p) ?? "");
+          const j = JSON.parse(lt);
           // XW39B (review XW39 3): a `path` package is in-repo code: its prefixes are no library evidence
           for (const list of [j?.packages, j?.["packages-dev"]]) if (Array.isArray(list)) for (const pk of list) if (pk?.dist?.type !== "path") keys(pk?.autoload, info.lib);
         } catch { /* unparsable: no evidence */ }
@@ -653,7 +701,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         const t = textOf(p);
         if (t === undefined) { info.partial = true; info.unscanned.add(baseOf(p).toLowerCase()); continue; }
         work -= t.length;
-        for (const m of t.matchAll(/(?:^[ \t]*|[;{}][ \t\r\n]*)namespace[ \t]+\\?([A-Za-z_][\w\\]*)[ \t\r\n]*[;{]/gm)) info.project.push(pfx(m[1]));
+        for (const m of t.matchAll(/(?:^[ \t]*|[;{}][ \t\r\n]*)namespace[ \t]+\\?([A-Za-z_][\w\\]*)[ \t\r\n]*[;{]/gim)) info.project.add(pfx(m[1])); // XW39C M1: `NAMESPACE X;` too
       }
     }
     return info;
@@ -663,10 +711,10 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   /** a `use`d class name is library code only on positive evidence; a namespace the project declares is project code */
   const phpLib = (fq: string): boolean => {
     const lower = fq.replace(/^\\+/, "").toLowerCase(), info = phpNs();
-    if (info.project.some((k) => lower.startsWith(k))) return false;
+    if (info.project.has(lower)) return false;
     // XW39B (review XW39 3): while partial, a composer.lock prefix covers the class only when no unscanned project file is
     // named after it (PSR-4 may map any folder: `<Class>.php` anywhere may be the project's own class)
-    if (info.lib.some((k) => lower.startsWith(k))) return !(info.partial && info.unscanned.has(`${lower.slice(lower.lastIndexOf("\\") + 1)}.php`));
+    if (info.lib.has(lower)) return !(info.partial && info.unscanned.has(`${lower.slice(lower.lastIndexOf("\\") + 1)}.php`));
     if (info.partial) return false;
     const seg = lower.split("\\")[0];
     return lower.includes("\\") && (PHP_VENDORS.has(seg) || info.vendors.has(seg.replace(/[-_.]/g, "")));
@@ -820,13 +868,14 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         if (!phpLib(fq)) return; // XW37C (review item 5): positive evidence only
         if (local) L.libNames.add(local);
       };
-      const ITEM = /^\\?([A-Za-z_][\w\\]*?)(?:[ \t\r\n]+as[ \t\r\n]+([A-Za-z_]\w*))?$/;
+      const ITEM = /^\\?([A-Za-z_][\w\\]*?)(?:[ \t\r\n]+as[ \t\r\n]+([A-Za-z_]\w*))?$/i; // XW39C (review PR42 M1): PHP keywords ignore case (`AS`)
       const stack: boolean[] = []; // per open brace: opened by `namespace X {`
       let at = 0;
-      // the regex only finds the keyword; the clause is read by hand up to its `;` (one level of `{ }`, at most 4000
-      // characters; past either, the use is unparsable) and the search resumes after it: each character is read at
-      // most twice (a pattern that read the clause too was quadratic on `use{}use{}...` with no `;`)
-      const USE = /(?<=^|[;{}])[ \t\r\n]*use(?![\w$])/g;
+      // the regex only finds the keyword; the clause is read by hand up to its `;` (one level of `{ }`; past it, or with
+      // no `;`, the use is unparsable) and the search resumes after it: each character is read at most twice (a pattern
+      // that read the clause too was quadratic on `use{}use{}...` with no `;`). XW39C (review PR42 H2): no length cap (a
+      // valid 8k-character group was unparsable, and the scan is linear)
+      const USE = /(?<=^|[;{}])[ \t\r\n]*use(?![\w$])/gi; // XW39C (review PR42 M1): `USE`, `Use` too
       for (let m = USE.exec(masked); m; m = USE.exec(masked)) {
         const kw = USE.lastIndex - 3;
         for (; at < kw; at++) {
@@ -835,7 +884,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           else if (c === "}") stack.pop();
         }
         if (stack.length > 1 || (stack.length === 1 && !stack[0])) continue;
-        const from = USE.lastIndex, lim = Math.min(masked.length, from + 4000);
+        const from = USE.lastIndex, lim = masked.length;
         let e = from, depth = 0, ok = false;
         for (; e < lim; e++) {
           const c = masked[e];
@@ -863,7 +912,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           if (q) one(q[1], q[2]); else L.phpUseBad = true;
         }
       }
-      L.phpNamespaced = /(?:^|[;{}])[ \t\r\n]*namespace[ \t]+\\?[A-Za-z_]/.test(masked);
+      L.phpNamespaced = /(?:^|[;{}])[ \t\r\n]*namespace[ \t]+\\?[A-Za-z_]/i.test(masked); // XW39C M1: any case
     } else if (lang === "dotnet") {
       // XW37 (item 27): `using static App.Net;` puts Net's members in scope like a wildcard; a project type named before
       // a call (`Net.RunPing(h)`) is a namespace to its files. A type this file declares itself is left to the same-file
@@ -955,9 +1004,9 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   /** a name declared in a file other than as a function the index reads (a class, a type, a value binding): the
    *  follower decides (a type is inert, a value is listed) */
   const declCache = new WeakMap<HelperFile, Set<string>>();
-  const declares = (f: HelperFile, name: string): boolean => {
+  const declares = (f: HelperFile, name: string, lang?: SinkLang): boolean => {
     let set = declCache.get(f);
-    if (!set) { work -= f.masked.length; declCache.set(f, (set = declaredNames(f.masked))); }
+    if (!set) { work -= f.masked.length; declCache.set(f, (set = declaredNames(f.masked, lang))); }
     return set.has(name);
   };
   /** XW33 item 2: the files reachable through wildcards / same-package / required files that hold `name`, following
@@ -969,7 +1018,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       if (--work < 0) return "over_budget";
       const f = open(p, lang);
       if (typeof f === "string") return f;
-      if (definesName(f, lang, name) || declares(f, name)) { acc.found.push({ file: f, name }); continue; }
+      if (definesName(f, lang, name) || declares(f, name, lang)) { acc.found.push({ file: f, name }); continue; }
       if (work < 0) return "over_budget";
       const sub = linksOf.get(f)?.();
       if (!sub) continue;
@@ -1010,7 +1059,10 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       const phpLibBase = (name: string): boolean => {
         const l = get();
         if (name.startsWith("\\")) { const g = name.replace(/^\\+/, ""); return g.includes("\\") ? phpLib(g) : isBuiltinClass("php", g); }
-        if (l.phpUseBad && !name.includes("\\")) return false; // XW39B (review XW39 5): a `use` that could not be parsed
+        // XW39B (review XW39 5) + XW39C (review PR42 H2): a `use` that could not be parsed may alias ANY first segment
+        // (`use App\Helpers as Illuminate;` then `extends Illuminate\Routing\Controller`): only a fully qualified name
+        // (above) is known
+        if (l.phpUseBad) return false;
         const [head, ...rest] = name.split("\\");
         const u = l.phpUses.get(head.toLowerCase());
         if (u !== undefined) { const fq = [u, ...rest].join("\\"); return fq.includes("\\") ? phpLib(fq) : isBuiltinClass("php", fq); }

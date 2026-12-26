@@ -1204,7 +1204,7 @@ const DEFS: Record<SinkLang, RegExp> = {
   python: /^([ \t]*)(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)[ \t]*\(/gm,
   ruby: /^([ \t]*)def[ \t]+(?:self\.)?([A-Za-z_]\w*[!?]?)(?:[ \t]*\()?/gm,
   go: /\bfunc[ \t]+(?:\([^()\n]{0,200}\)[ \t]*)?([A-Za-z_]\w*)[ \t]*\(/g,
-  php: /\bfunction[ \t]+&?([A-Za-z_]\w*)[ \t]*\(/g,
+  php: /\bfunction[ \t]+&?([A-Za-z_]\w*)[ \t]*\(/gi, // XW39C (review PR42 M1): `FUNCTION` too (PHP keywords ignore case)
   rust: /\bfn[ \t]+([A-Za-z_]\w*)[ \t]*(?:<[^>{};\n]{0,200}>)?[ \t]*\(/g,
   // XW33C item 1: no two blank runs side by side (`function` + a long blank run was quadratic); `function *f(` too
   js: /\bfunction(?:[ \t]*\*[ \t]*|[ \t]+)([A-Za-z_$][\w$]*)[ \t]*\(/g,
@@ -1964,14 +1964,16 @@ interface ClassIx { values: Set<string>; classes: Map<string, { pos: number; aft
 const classIxCache = new WeakMap<HelperFile, ClassIx>();
 const CI_VALUE = /(?<![\w$.])(?:const|let|var|function)(?=[ \t]+([A-Za-z_$][\w$]*))|(?<![\w$.])exports\.([A-Za-z_$][\w$]*)[ \t]*=|^(?=[ \t]*([A-Za-z_$][\w$]*)[ \t]*=(?![=>]))/gm;
 const CI_CLASS = /(?<![\w$])class(?=([ \t]+)([A-Za-z_$][\w$]*))/g;
+/** XW39C (review PR42 M1): PHP keywords ignore case (`CLASS Pinger`) */
+const CI_CLASS_PHP = /(?<![\w$])class(?=([ \t]+)([A-Za-z_$][\w$]*))/gi;
 const CI_TYPE = /(?<![\w$])(?:interface|type|struct)(?=[ \t]+([A-Za-z_$][\w$]*))/g;
-function classIndex(f: HelperFile): ClassIx {
+function classIndex(f: HelperFile, lang?: SinkLang): ClassIx {
   let ci = classIxCache.get(f);
   if (ci) return ci;
   const m = f.masked;
   ci = { values: new Set(), classes: new Map(), types: new Set() };
   for (const v of m.matchAll(CI_VALUE)) ci.values.add(v[1] ?? v[2] ?? v[3]);
-  for (const c of m.matchAll(CI_CLASS)) if (!ci.classes.has(c[2])) ci.classes.set(c[2], { pos: c.index!, afterName: c.index! + 5 + c[1].length + c[2].length });
+  for (const c of m.matchAll(lang === "php" ? CI_CLASS_PHP : CI_CLASS)) if (!ci.classes.has(c[2])) ci.classes.set(c[2], { pos: c.index!, afterName: c.index! + 5 + c[1].length + c[2].length });
   for (const t of m.matchAll(CI_TYPE)) ci.types.add(t[1]);
   classIxCache.set(f, ci);
   return ci;
@@ -1979,8 +1981,16 @@ function classIndex(f: HelperFile): ClassIx {
 /** XW37 (item 18): the file a constructor found through a base class in ANOTHER file belongs to (the follower reads it
  *  there, with that file's own index and links) */
 const ctorHome = new WeakMap<HelperDef, { file: HelperFile; ix: HelperIndex; hops: number }>();
+/** XW39C (review PR42 M1): a PHP file's constructors whatever the case of the name (`__CONSTRUCT`: PHP method names ignore
+ *  case), gathered once per index */
+const phpCtorCache = new WeakMap<HelperIndex, HelperDef[]>();
+function phpCtors(ix: HelperIndex): HelperDef[] {
+  let l = phpCtorCache.get(ix);
+  if (!l) { l = []; for (const [k, ds] of ix.byName) if (k.toLowerCase() === "__construct") l.push(...ds); phpCtorCache.set(ix, l); }
+  return l;
+}
 function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: string, depth: number): HelperDef | "inert" | null {
-  const m = f.masked, ci = classIndex(f);
+  const m = f.masked, ci = classIndex(f, lang);
   // a value of the same name (TS allows `type F` beside `const F`): never suppressed by the type
   if (ci.values.has(name)) return null;
   const cls = ci.classes.get(name);
@@ -2015,10 +2025,11 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
     if (end < 0) return null; // a class body that cannot be lined up: not known to be inert
     // XW33C item 2: `extends X` with no constructor of its own runs X's: followed when X is a class of this file, else
     // listed (`implements` alone has no constructor to run); a PHP trait (`use T;` in the body) may bring one: listed
-    const ext = /(?:^|[^\w$])extends(?![\w$])/.exec(cb.heritage);
+    // XW39C (review PR42 M1): PHP keywords ignore case (`EXTENDS`, `IMPLEMENTS`, a trait `USE T;`); JS keeps its exact case
+    const ext = (lang === "php" ? /(?:^|[^\w$])extends(?![\w$])/i : /(?:^|[^\w$])extends(?![\w$])/).exec(cb.heritage);
     if (ext) {
       let b = cb.heritage.slice(ext.index + ext[0].length);
-      const im = /(?:^|[^\w$])implements(?![\w$])/.exec(b);
+      const im = (lang === "php" ? /(?:^|[^\w$])implements(?![\w$])/i : /(?:^|[^\w$])implements(?![\w$])/).exec(b);
       if (im) b = b.slice(0, im.index);
       if (b.includes("<")) b = b.slice(0, b.indexOf("<"));
       b = b.trim();
@@ -2027,8 +2038,8 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
       else if (lang === "php" && /^\\?[A-Za-z_]\w*(?:\\[A-Za-z_]\w*)*$/.test(b) && b.includes("\\")) { phpQ = b; base = b.slice(b.lastIndexOf("\\") + 1); }
       else base = /^[A-Za-z_$][\w$]*$/.test(b) ? b : null;
     }
-    if (lang === "php" && /(?:^|[;{}])[ \t\r\n]*use[ \t]+[\\A-Za-z_]/.test(m.slice(brace, end))) base ??= null;
-    if (lang === "php") ctor = ix.byName.get("__construct")?.find((d) => d.at > brace && d.at < end);
+    if (lang === "php" && /(?:^|[;{}])[ \t\r\n]*use[ \t]+[\\A-Za-z_]/i.test(m.slice(brace, end))) base ??= null;
+    if (lang === "php") ctor = phpCtors(ix).find((d) => d.at > brace && d.at < end);
     else for (let i = brace + 1; i < end; i++) {
       const c = m[i];
       if ((c === "(" || c === "[" || c === "{") && ix.table[i] > i) { i = ix.table[i]; continue; }
@@ -2045,7 +2056,7 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
     // there, through this file's own link (an import, a required / included file); a base the link names as a library
     // or built-in (`extends Error`) runs library code (not followed, like a library call); a base that cannot be read: null
     if (phpQ !== undefined) return f.libBase?.(phpQ) ? "inert" : null;
-    const bci = classIndex(f);
+    const bci = classIndex(f, lang);
     if (baseNs === undefined && (bci.classes.has(base) || bci.types.has(base) || bci.values.has(base) || !f.link)) return classTarget(f, ix, lang, base, depth + 1);
     const ln = f.link?.(base, baseNs);
     // XW37B (review item 1): a base no project link names runs library code only when it is known to be library code
@@ -2222,7 +2233,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       }
       let defs = ix.byName.get(m[1]);
       let groups: { defs: HelperDef[]; sc: Scope }[] | null = defs ? [{ defs, sc }] : null;
-      if (!defs && (lang === "js" || lang === "php") && classIndex(sc.file).classes.has(m[1]) && !/^(?:this\.|\$this->|self::|static::)/.test(m[0])) {
+      if (!defs && (lang === "js" || lang === "php") && classIndex(sc.file, lang).classes.has(m[1]) && !/^(?:this\.|\$this->|self::|static::)/.test(m[0])) {
         // XW37 (item 18): `new Pinger(h)` for a class of this file: its constructor (or its base's, here or in another
         // file through this file's link) is followed like a helper; a class that only stores values is inert; one whose
         // constructor cannot be told is listed when the call carries input

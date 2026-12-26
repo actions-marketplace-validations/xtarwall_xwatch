@@ -51,11 +51,25 @@ export function isSafeBuiltin(lang: SinkLang, name: string): boolean {
  *  each bounded capture is read once. */
 export function definedNames(text: string): Set<string> {
   const out = new Set<string>();
-  const RE = /(?<![\w$.])(?:def|class|function\*?|func|fn|const|let|var|alias|as)[ \t]+(?:self\.)?&?\$?([A-Za-z_$][\w$]*[!?]?)|(?<![\w$.])\$?([A-Za-z_$][\w$]*)[ \t]*(?:=(?![=>~])|:=)|(?:^|[;{}])[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?(?:import|use)\b([^\n;]{0,2000})|(?<![\w$.])(?:const|let|var)[ \t]*[{[]([^\n=]{0,2000})/gm;
+  // XW39C (review PR42 LOW): also every identifier after `for` up to its line end (loop / comprehension targets:
+  // `for str in (os.system,):`, over-including the iterable, which only keeps more calls listed) and inside a def /
+  // function's parameter list (`def f(str):`); each capture bounded, so the pass stays linear
+  const RE = /(?<![\w$.])(?:def|class|function\*?|func|fn|const|let|var|alias|as)[ \t]+(?:self\.)?&?\$?([A-Za-z_$][\w$]*[!?]?)(?:[ \t]*\(([^)\n]{0,2000}))?|(?<![\w$.])\$?([A-Za-z_$][\w$]*)[ \t]*(?:=(?![=>~])|:=)|(?:^|[;{}])[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?(?:import|use)\b([^\n;]{0,2000})|(?<![\w$.])(?:const|let|var)[ \t]*[{[]([^\n=]{0,2000})|(?<![\w$.])for\b([^\n]{0,2000})/gm;
   for (const m of text.matchAll(RE)) {
-    if (m[1]) out.add(m[1]);
-    else if (m[2]) out.add(m[2]);
-    else for (const id of (m[3] ?? m[4] ?? "").matchAll(/[A-Za-z_$][\w$]*/g)) out.add(id[0]);
+    if (m[1]) { out.add(m[1]); if (m[2]) for (const id of m[2].matchAll(/[A-Za-z_$][\w$]*/g)) out.add(id[0]); }
+    else if (m[3]) out.add(m[3]);
+    else for (const id of (m[4] ?? m[5] ?? m[6] ?? "").matchAll(/[A-Za-z_$][\w$]*/g)) out.add(id[0]);
   }
   return out;
+}
+
+/** XW39C (review PR42 H1): a manifest's lines, split at `\r\n`, `\r` or `\n` (pip and setuptools read universal newlines) */
+export const manifestLines = (t: string): string[] => t.split(/\r\n|\r|\n/);
+
+/** XW39C (review PR42 H1): `line` up to its comment: the first `#` at the start or after white space (pip's rule), or with
+ *  `anyHash` the first `#` at all (setup.cfg). One forward indexOf scan: a regex `#.*$` backtracks at every `#` when a
+ *  character `.` does not match (`\r`, U+2028) comes before the end, which was quadratic on a line of `#` runs. */
+export function cutComment(line: string, anyHash = false): string {
+  for (let i = line.indexOf("#"); i >= 0; i = line.indexOf("#", i + 1)) if (anyHash || i === 0 || /\s/.test(line[i - 1])) return line.slice(0, i);
+  return line;
 }
