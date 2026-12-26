@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- XW39 review fix round (independent review of PR #42: 2 HIGH, 4 MEDIUM, 1 LOW fixed). requirements*.txt and setup.cfg
+  comments are cut by one forward scan, and `\r` ends a line: a 512 KiB line of `#` runs ending in `\r` or U+2028 took
+  about a minute (quadratic) and now takes milliseconds; the dependency-summary reader had the same shape and is fixed
+  the same way. A PHP `use` that cannot be parsed now keeps every base class that is not fully qualified from counting
+  as library code (`extends Illuminate\Routing\Controller` after an unparsable `use` could have aliased `Illuminate`
+  was quiet); `use` clauses have no length cap any more (a valid 8,000-character group was unparsable). PHP keywords are
+  read in any case: `USE`, `AS`, `NAMESPACE` (also in a project file's namespace and a braced `NAMESPACE X { }`),
+  `CLASS`, `EXTENDS`, `IMPLEMENTS`, `FUNCTION`, a trait `USE T;` and a `__CONSTRUCT` method (upper-case versions were
+  quiet where the lower-case ones were listed or hit). Python: a .py file the reader skipped (size, caps, links) makes
+  a declared requirement of the same name unresolved (listed), as for PHP and C#. composer.json and composer.lock text
+  is charged to the scan's work budget (a composer.json past it makes the namespace scan partial), and namespace
+  prefixes are looked up in a segment trie, so a forged lock with 100k keys and a file with thousands of `use` lines is
+  linear, no longer keys x use lines. In a handler file over 1 MiB, a safe built-in rebound by a loop target or a
+  parameter (`for str in (os.system,):`, `def f(str):`) is listed.
 - XW39 fix round (automatic review of the XW39 pushes, items 1-10). Each case was silent or quadratic on the XW39 code;
   each now hits, is listed or stays linear, with a quiet twin. Python manifests (pyproject.toml, Pipfile, setup.py) are
   read by a linear scanner: a 1 MB `dependencies = [` file with no `]` took seconds (quadratic) and now takes
