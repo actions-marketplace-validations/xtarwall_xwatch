@@ -40,7 +40,7 @@ export const MAX_LOCK_BYTES = 4 * 1024 * 1024;
  *  C# (engine/src/mapper/lang/dotnet) and Ruby (engine/src/mapper/lang/ruby). */
 export const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|py|java|kt|kts|go|php|rs|cs|rb)$/;
 /** XW33 item 1: tsconfig / jsconfig (and the `tsconfig.base.json` they extend) are read so `paths` aliases resolve. */
-const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?|go\.mod|Cargo\.toml|[^/]+\.csproj|Gemfile(\.lock)?|config\.ru|[tj]sconfig[^/]*\.json)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$|(^|\/)composer\.(json|lock)$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
+const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?|go\.mod|Cargo\.toml|[^/]+\.csproj|Directory\.Build\.props|Gemfile(\.lock)?|config\.ru|[tj]sconfig[^/]*\.json)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$|(^|\/)composer\.(json|lock)$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
 /** denied at any depth: dependencies, virtual environments, tool caches and database migrations. */
 const DENY_ANY = /(^|\/)(node_modules|\.next|\.git|\.turbo|\.output|\.wrangler|\.vercel|\.venv|venv|__pycache__|site-packages|\.tox|\.nox|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.eggs|[^/]+\.egg-info)(\/|$)|(^|\/)migrations\/[^/]+\.py$/;
 /** .NET build output and generated code: denied at any depth, for .NET files only (a JS `bin/cli.js` is still read). */
@@ -81,7 +81,7 @@ export const RS_ONLY = /\.rs$|(^|\/)Cargo\.toml$/;
 /** Rust only: build output (target/), integration tests (tests/) and benchmarks (benches/) at any depth. JS paths are not affected. */
 const DENY_RS = /(^|\/)(target|tests|benches)\/(.*\/)?([^/]+\.rs|Cargo\.toml)$/;
 /** .NET sources and manifests: read by the .NET pack only (engine/src/mapper/lang/dotnet). */
-export const NET_ONLY = /\.cs$|(^|\/)[^/]+\.csproj$/;
+export const NET_ONLY = /\.cs$|(^|\/)[^/]+\.csproj$|(^|\/)Directory\.Build\.props$/;
 /** Ruby sources and their manifests (config.ru is Ruby too): read by the Ruby pack only (engine/src/mapper/lang/ruby). */
 export const RB_ONLY = /\.rb$|(^|\/)(Gemfile(\.lock)?|config\.ru)$/;
 /** bundled gems and migrations are denied at any depth for Ruby files; specs, tests, logs and temp files only OUTSIDE an app's `app/`, `config/` or `lib/` folder, so `app/controllers/test/` (a
@@ -172,7 +172,7 @@ export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY
   // Rust: Cargo.toml first, then sources, under the Rust pack's own cap
   const rsAll = [...all.filter((p) => RS_ONLY.test(p) && !p.endsWith(".rs")).sort(), ...all.filter((p) => p.endsWith(".rs")).sort()];
   // .NET: .csproj first, then sources, under the .NET pack's own cap
-  const netAll = [...all.filter((p) => p.endsWith(".csproj")).sort(), ...all.filter((p) => p.endsWith(".cs")).sort()];
+  const netAll = [...all.filter((p) => p.endsWith(".csproj") || p.endsWith("/Directory.Build.props") || p === "Directory.Build.props").sort(), ...all.filter((p) => p.endsWith(".cs")).sort()];
   // Ruby: Gemfile(.lock) / config.ru first, then sources, under the Ruby pack's own cap
   const rbAll = [...all.filter((p) => RB_ONLY.test(p) && !p.endsWith(".rb")).sort(), ...all.filter((p) => p.endsWith(".rb")).sort()];
   const uniq = all.filter((p) => !GO_ONLY.test(p) && !PHP_ONLY.test(p) && !RS_ONLY.test(p) && !NET_ONLY.test(p) && !RB_ONLY.test(p));

@@ -25,6 +25,7 @@ import { builtinModules } from "node:module";
 import { definesName, type HelperFile, type SinkLang, type XLink } from "./sinks.ts";
 import { PHP_BUILTIN_CLASSES } from "./php-builtins.gen.ts";
 import { isBuiltin, PY_STDLIB } from "./builtins.ts";
+import { prepareCs } from "./lang/dotnet/source.ts";
 
 /** foreign files one scan may prepare for cross-file following, and their total size: past either, listed. */
 export const MAX_XFILES = 256, MAX_XBYTES = 16 * 1024 * 1024;
@@ -254,6 +255,19 @@ function splitTop(s: string): string[] {
   return out;
 }
 
+/** XW39B (review XW39 10): XML text with its `<!-- -->` comments removed (one forward pass) */
+function xmlNoComments(t: string): string {
+  let out = "", i = 0;
+  for (;;) {
+    const a = t.indexOf("<!--", i);
+    if (a < 0) return out + t.slice(i);
+    out += t.slice(i, a);
+    const b = t.indexOf("-->", a + 4);
+    if (b < 0) return out;
+    i = b + 3;
+  }
+}
+
 export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => string | undefined, prepared: (p: string, lang: SinkLang) => HelperFile | undefined, budget = MAX_XWORK, missing: { paths?: readonly string[]; truncated?: boolean } = {}): Linker {
   /** XW39B (review XW39 2): project files never read (the reader's caps / size limit / links) and a truncated listing */
   const skippedPaths = missing.paths ?? [], truncated = missing.truncated === true;
@@ -465,7 +479,26 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
    *  be read): a type missing from it may still be a project type */
   let csPartial = truncated || skippedPaths.some((p) => p.endsWith(".cs"));
   /** XW39 (0.2.10 item 2): the .cs files the table read, and the `global using` namespaces they declare */
-  const csRead = new Set<string>(), csGlobalUsings = new Set<string>();
+  const csRead = new Set<string>();
+  /** XW39B (review XW39 10): `global using` namespaces per project (the nearest .csproj's path; "" = no project), read
+   *  from the comment- and string-masked text of each .cs file the table read */
+  const csGlobalUsings = new Map<string, Set<string>>();
+  /** XW39B (review XW39 10): the nearest ancestor .csproj of a folder: its path, "" when there is none, null when the
+   *  nearest folder holding one holds two or more (ambiguous: no project usings at all) */
+  const csProjOfDir = new Map<string, string | null>();
+  const csProjectOf = (file: string): string | null => {
+    const chain: string[] = [];
+    let res: string | null = "";
+    for (let d: string | null = dirOf(file); d !== null; d = d === "" ? null : dirOf(d)) {
+      const hit = csProjOfDir.get(d);
+      if (hit !== undefined) { res = hit; break; }
+      chain.push(d);
+      const ps = (dirFiles.get(d) ?? []).filter((p) => p.endsWith(".csproj"));
+      if (ps.length) { res = ps.length === 1 ? ps[0] : null; break; }
+    }
+    for (const d of chain) csProjOfDir.set(d, res);
+    return res;
+  };
   const CS_TYPE = /(?<![\w$.])(?:class|struct|record|interface|enum)(?=[ \t]+([A-Za-z_]\w*))/g;
   const push = (map: Map<string, string[]>, k: string, p: string) => { let l = map.get(k); if (!l) map.set(k, (l = [])); if (l[l.length - 1] !== p) l.push(p); };
   const csTypeFiles = (name: string): string[] | undefined => {
@@ -479,7 +512,14 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         if (t === undefined) { csPartial = true; continue; }
         work -= t.length;
         csRead.add(p);
-        for (const m of t.matchAll(/(?:^|[;{}])[ \t\r\n]*global[ \t]+using[ \t]+(?!static\b)(?:global::)?([A-Za-z_][\w.]*)[ \t]*;/g)) csGlobalUsings.add(m[1]);
+        if (/global[ \t]+using/.test(t)) {
+          const proj = csProjectOf(p);
+          if (proj !== null) {
+            let g = csGlobalUsings.get(proj);
+            if (!g) csGlobalUsings.set(proj, (g = new Set()));
+            for (const m of prepareCs(t).masked.matchAll(/(?<=^|[;{}])[ \t\r\n]*global[ \t]+using[ \t]+(?!static\b)(?:global::)?([A-Za-z_][\w.]*)[ \t]*;/g)) g.add(m[1]);
+          }
+        }
         for (const m of t.matchAll(CS_TYPE)) push(csTypes, m[1], p);
         for (const h of csHeritages(t)) for (const b of h.replace(/<[^<>]*>/g, "").split(",")) { const bn = /([A-Za-z_]\w*)\s*$/.exec(b.replace(/\bwhere\b[\s\S]*$/, ""))?.[1]; if (bn) push(csImpl, bn, p); }
       }
@@ -513,33 +553,56 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   const CS_MEMBERS = new Set("Request Response User Url ModelState HttpContext Ok BadRequest NotFound Content Json View Redirect Services Configuration Ensure Assert Logger Options".split(" "));
   const CS_IMPLICIT = "System System.Collections.Generic System.IO System.Linq System.Net.Http System.Threading System.Threading.Tasks".split(" ");
   const CS_IMPLICIT_WEB = "System.Net.Http.Json Microsoft.AspNetCore.Builder Microsoft.AspNetCore.Hosting Microsoft.AspNetCore.Http Microsoft.AspNetCore.Routing Microsoft.Extensions.Configuration Microsoft.Extensions.DependencyInjection Microsoft.Extensions.Hosting Microsoft.Extensions.Logging".split(" ");
-  let csProjUsings: Set<string> | null = null;
-  const projUsings = (): Set<string> => {
-    if (csProjUsings) return csProjUsings;
-    const u = (csProjUsings = new Set<string>());
-    for (const p of paths) {
-      if (!p.endsWith(".csproj")) continue;
-      const t = textOf(p) ?? "";
-      if (/<ImplicitUsings>\s*(?:enable|true)\s*</i.test(t)) {
-        for (const n of CS_IMPLICIT) u.add(n);
-        if (/Sdk="Microsoft\.NET\.Sdk\.(?:Web|Razor|BlazorWebAssembly)"/.test(t)) for (const n of CS_IMPLICIT_WEB) u.add(n);
-        if (/Sdk="Microsoft\.NET\.Sdk\.Worker"/.test(t)) for (const n of CS_IMPLICIT_WEB.slice(5)) u.add(n);
-      }
-      for (const m of t.matchAll(/<Using[ \t\r\n]+Include="([A-Za-z_][\w.]*)"/g)) u.add(m[1]);
+  /** XW39B (review XW39 10): the usings a project gives each of its files: the SDK's implicit usings when
+   *  `<ImplicitUsings>` is on (the .csproj's own setting, else the nearest Directory.Build.props above it), and every
+   *  `<Using Include>` (less `<Using Remove>`) of both; XML comments masked. Once per project. */
+  const csProjUsings = new Map<string, Set<string>>();
+  const projUsings = (proj: string): Set<string> => {
+    let u = csProjUsings.get(proj);
+    if (u) return u;
+    csProjUsings.set(proj, (u = new Set<string>()));
+    const t = xmlNoComments(textOf(proj) ?? "");
+    let props = "";
+    for (let d: string | null = dirOf(proj); d !== null; d = d === "" ? null : dirOf(d)) {
+      const pp = d ? `${d}/Directory.Build.props` : "Directory.Build.props";
+      if (paths.has(pp)) { props = xmlNoComments(textOf(pp) ?? ""); break; }
     }
+    const iu = (x: string) => /<ImplicitUsings>\s*(enable|true|disable|false)\s*</i.exec(x)?.[1]?.toLowerCase();
+    if (/^(?:enable|true)$/.test(iu(t) ?? iu(props) ?? "")) {
+      for (const n of CS_IMPLICIT) u.add(n);
+      if (/Sdk="Microsoft\.NET\.Sdk\.(?:Web|Razor|BlazorWebAssembly)"/.test(t)) for (const n of CS_IMPLICIT_WEB) u.add(n);
+      if (/Sdk="Microsoft\.NET\.Sdk\.Worker"/.test(t)) for (const n of CS_IMPLICIT_WEB.slice(5)) u.add(n);
+    }
+    for (const x of [props, t]) for (const m of x.matchAll(/<Using[ \t\r\n]+(Include|Remove)="([A-Za-z_][\w.]*)"/g)) { if (m[1] === "Include") u.add(m[2]); else u.delete(m[2]); }
     return u;
   };
   let csUnread: Set<string> | null = null;
+  /** XW39B (review XW39 8, 9, 10): what one C# file can see, built once per file: every namespace in view (its own
+   *  usings, its project's usings and `global using`s; nothing more when its project is ambiguous), whether it derives
+   *  from ControllerBase / Controller with the Mvc namespace in view (the only evidence for CS_MEMBERS), and a memo */
+  type CsView = { usings: Set<string>; ctl: boolean; memo: Map<string, boolean> };
+  const csView = (path: string, masked: string, fileUsings: Set<string>): CsView => {
+    const usings = new Set(fileUsings), proj = csProjectOf(path);
+    if (proj !== null) {
+      if (proj) for (const n of projUsings(proj)) usings.add(n);
+      for (const n of csGlobalUsings.get(proj) ?? []) usings.add(n);
+    }
+    const ctl = usings.has("Microsoft.AspNetCore.Mvc") && csHeritages(masked).some((h) => h.replace(/<[^<>]*>/g, "").split(",").some((b) => /(?:^|[\s.])(?:ControllerBase|Controller)\s*$/.test(b)));
+    return { usings, ctl, memo: new Map() };
+  };
   /** a CS_FRAMEWORK name `t` is the framework's in this file (see CS_FW_NS); `qualifier`: it stands before `.Method(` */
-  const csFramework = (t: string, fileUsings: Set<string>, qualifier: boolean): boolean => {
+  const csFramework = (t: string, view: CsView, qualifier: boolean): boolean => {
     if (!CS_FRAMEWORK.has(t)) return false;
     if (!csPartial) return true;
-    // the basenames of the .cs files the table did not read, built once (linear; never a scan of every path per call)
+    const key = qualifier ? `q:${t}` : t, hit = view.memo.get(key);
+    if (hit !== undefined) return hit;
+    // the basenames of the .cs files the table did not read (and the reader skipped), built once
     if (!csUnread) { csUnread = new Set(); for (const p of [...paths, ...skippedPaths]) if (p.endsWith(".cs") && !csRead.has(p)) csUnread.add(baseOf(p)); }
-    if (csUnread.has(`${t}.cs`)) return false;
-    if (qualifier && CS_MEMBERS.has(t)) return true;
-    // a `using static NS.T;` of this very type names its namespace too (recorded in fileUsings as `NS.T`)
-    return (CS_FW_NS.get(t) ?? []).some((ns) => fileUsings.has(ns) || fileUsings.has(`${ns}.${t}`) || csGlobalUsings.has(ns) || projUsings().has(ns));
+    const v = !csUnread.has(`${t}.cs`) && ((qualifier && CS_MEMBERS.has(t) && view.ctl)
+      // a `using static NS.T;` of this very type names its namespace too (recorded as `NS.T`)
+      || (CS_FW_NS.get(t) ?? []).some((ns) => view.usings.has(ns) || view.usings.has(`${ns}.${t}`)));
+    view.memo.set(key, v);
+    return v;
   };
   /** XW37C (review item 5): what is known about PHP namespaces, read once. `project`: namespaces the project declares
    *  (its composer.json PSR-4 / PSR-0 keys and every `namespace X;` line of its own .php files, within the .php file cap
@@ -753,7 +816,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       const ITEM = /^\\?([A-Za-z_][\w\\]*?)(?:[ \t\r\n]+as[ \t\r\n]+([A-Za-z_]\w*))?$/;
       const stack: boolean[] = []; // per open brace: opened by `namespace X {`
       let at = 0;
-      for (const m of masked.matchAll(/(?:^|[;{}])[ \t\r\n]*use(?![\w$])[ \t\r\n]*([^;{}]*(?:\{[^{}]*\}[^;{}]*)*);/g)) {
+      for (const m of masked.matchAll(/(?<=^|[;{}])[ \t\r\n]*use(?![\w$])[ \t\r\n]*([^;{}]*(?:\{[^{}]*\}[^;{}]*)*);/g)) {
         const kw = m.index! + m[0].search(/use(?![\w$])/);
         for (; at < kw; at++) {
           const c = masked[at];
@@ -787,7 +850,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       const own = new Set<string>();
       for (const m of masked.matchAll(CS_TYPE)) own.add(m[1]);
       const fileUsings = new Set<string>();
-      for (const m of masked.matchAll(/(?:^|[;{}])[ \t\r\n]*(?:global[ \t]+)?using[ \t]+(?:static[ \t]+)?(?:global::)?([A-Za-z_][\w.]*)[ \t]*;/g)) fileUsings.add(m[1]);
+      for (const m of masked.matchAll(/(?<=^|[;{}])[ \t\r\n]*(?:global[ \t]+)?using[ \t]+(?:static[ \t]+)?(?:global::)?([A-Za-z_][\w.]*)[ \t]*;/g)) fileUsings.add(m[1]);
       for (const m of masked.matchAll(/\busing[ \t]+static[ \t]+(?:global::)?([A-Za-z_][\w.]*)[ \t]*;/g)) {
         const t = m[1].split(".").pop()!;
         const fs = own.has(t) ? undefined : csTypeFiles(t)?.filter((p) => p !== path);
@@ -810,6 +873,8 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       // files is linked. A type the table does not hold while the table is partial (past the .cs cap, the work budget, an
       // unreadable file) may be a project type: the name is "unresolved" (listed), unless a known framework type
       csTypeFiles(""); // the table (and csPartial) is read before any decision below
+      let view: CsView | undefined;
+      const fw = (t: string, qualifier: boolean) => csFramework(t, (view ??= csView(path, masked, fileUsings)), qualifier);
       const vars = new Map<string, Set<string>>();
       for (const m of masked.matchAll(/(?<![\w$.])([A-Z]\w*)(?:[ \t]*<[^<>;{}()]{0,200}>)?\??[ \t]+(_?[A-Za-z_]\w*)[ \t]*(?=[;=,){])/g)) {
         if (m[1] === m[2]) continue;
@@ -822,7 +887,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           if (own.has(t)) continue;
           const fs = csTypeFiles(t);
           if (fs) { for (const p of [...fs, ...(csImpl.get(t) ?? [])]) if (p !== path && !all.includes(p)) all.push(p); continue; }
-          if (csFramework(t, fileUsings, false)) continue;
+          if (fw(t, false)) continue;
           if (csPartial) unres = true;
         }
         // XW39 (0.2.10 item 1): a type the partial table missed beside known project types: the call is listed
@@ -848,7 +913,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       // XW37B (review item 3): the type table is partial: a PascalCase qualifier `Type.Method(` that is not in it, not a
       // type of this file, not a variable and not a framework type may be a project type the table missed: listed
       if (csPartial) for (const m of masked.matchAll(/(?<![\w$.>:])([A-Z]\w*)[ \t]*\.[ \t]*[A-Za-z_]\w*[ \t]*\(/g)) {
-        if (own.has(m[1]) || vars.has(m[1]) || L.ns.has(m[1]) || csFramework(m[1], fileUsings, true) || csTypeFiles(m[1])) continue;
+        if (own.has(m[1]) || vars.has(m[1]) || L.ns.has(m[1]) || fw(m[1], true) || csTypeFiles(m[1])) continue;
         addNs(m[1], "unresolved");
       }
     } else if (lang === "ruby") {

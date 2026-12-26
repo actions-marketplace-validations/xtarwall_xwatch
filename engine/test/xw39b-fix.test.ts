@@ -192,6 +192,8 @@ test("XW39B-5: PHP `use` with commas, aliases and brace groups is parsed; an unp
   assert.deepEqual(phpRun(`use App\\Other, App\\Support\\Thing as Exception;`, "Exception").skipped, ["calls_unread"]);
   assert.deepEqual(phpRun(`use App\\{Other, Support\\Exception};`, "Exception").skipped, ["calls_unread"]);
   assert.deepEqual(phpRun(`use App\\{Other, Support\\Thing as Exception,};`, "Exception").skipped, ["calls_unread"]);
+  // consecutive `use` lines: the second was never read (the first match took the `;` the second needed)
+  assert.deepEqual(phpRun(`use App\\Other;\nuse App\\Support\\Exception;`, "Exception").skipped, ["calls_unread"]);
   // unparsable: an unqualified base is not taken for a built-in
   assert.deepEqual(phpRun(`use App\\Support\\{Thing as};`, "Exception").skipped, ["calls_unread"]);
   assert.deepEqual(phpRun(`use App\\Support\\Exception;`, "Exception", undefined, "'x'"), QUIET);
@@ -223,6 +225,8 @@ test("XW39B-2: a skipped .cs file (or a truncated listing) makes the C# type tab
   assert.ok(listed(at(mapFiles([csproj, ctl("", field, "_log.LogInformation(h)")], [], true))));
   assert.ok(listed(at(mapFiles([csproj, ctl("using Microsoft.Extensions.Logging;\n", field, "_log.LogInformation(h)")], skip("Zz/ILogger.cs")))));
   assert.deepEqual(at(mapFiles([csproj, ctl("", field, `_log.LogInformation("x")`)], skip("Zz/Other.cs"))), QUIET);
+  // a matching using as the second of two consecutive lines is read
+  assert.deepEqual(at(mapFiles([csproj, ctl("using System.Text;\nusing Microsoft.Extensions.Logging;\n", field, "_log.LogInformation(h)")], skip("Zz/Other.cs"))), QUIET);
   // twins: whole table; the matching using and the skipped file not named ILogger.cs
   assert.deepEqual(at(mapFiles([csproj, ctl("", field, "_log.LogInformation(h)")])), QUIET);
   assert.deepEqual(at(mapFiles([csproj, ctl("using Microsoft.Extensions.Logging;\n", field, "_log.LogInformation(h)")], skip("Zz/Other.cs"))), QUIET);
@@ -236,7 +240,7 @@ test("XW39B-9: past the cap, `Request.X(h)` counts as the controller's member on
   // no ControllerBase: Request is App.Request (unread): listed (it was quiet)
   assert.ok(listed(at(mapFiles([csproj, ...filler(), ctl("", "", "Request.Send(h)", "C.cs", ""), projReq]))));
   assert.deepEqual(at(mapFiles([csproj, ...filler(), ctl("", "", `Request.Send("x")`, "C.cs", ""), projReq])), QUIET);
-  // twin: in a ControllerBase subclass with the Mvc using, `Request` is the inherited property
+  // twin (it needs both usings of ctl() read: consecutive `using` lines were read every other one): in a ControllerBase subclass with the Mvc using, `Request` is the inherited property
   assert.deepEqual(at(mapFiles([csproj, ...filler(), ctl("", "", "Request.Send(h)"), projReq])), QUIET);
 });
 
