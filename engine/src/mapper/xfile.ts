@@ -445,6 +445,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   // XW39C (review PR42 M2): the .py files the reader skipped (size, caps, links) are project names too: the table is
   // partial, so a declared requirement of the same name may be the project's own module (pyOwnModule lists them too)
   const pySkipped = skippedPaths.filter((p) => p.endsWith(".py"));
+  const pySkippedSet = new Set(pySkipped);
   for (const p of [...paths, ...pySkipped]) if (p.endsWith(".py")) for (const seg of p.split("/")) firstSegs.add(seg.replace(/\.py$/, ""));
   /** XW39 (0.2.10 item 6): the import names of the project's declared Python requirements (PEP 503-normalised to
    *  `a_b`), read once from requirements*.txt, pyproject.toml (PEP 621 / Poetry / PDM), setup.cfg, setup.py and Pipfile;
@@ -507,7 +508,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
     if (firstSegs.has(mod.split(".")[0]) && dirFiles.has(mod.split(".")[0])) return "unresolved";
     // auto-review PR42 item 17: `import helpers` where helpers.py was skipped (cap / size) is a project module we
     // could not read: unresolved (listed), never silent
-    return pySkipped.length && pyOwnModule(mod).some((p) => pySkipped.includes(p)) ? "unresolved" : null;
+    return pySkippedSet.size && firstSegs.has(mod.split(".")[0]) && pyOwnModule(mod).some((p) => pySkippedSet.has(p)) ? "unresolved" : null;
   };
   const goModule = (dir: string): { root: string; name: string } | null => {
     for (let d: string | null = dir; d !== null; d = d === "" ? null : dirOf(d)) {
