@@ -32,6 +32,8 @@ export const MAX_NET_FILES_READ = 4_000;
 /** the Ruby pack's own budget (manifests first), for the same reason. */
 export const MAX_RB_FILES_READ = 4_000;
 export const MAX_FILE_BYTES = 512 * 1024;
+/** XW39: composer.lock's own size cap (its package autoload prefixes are the PHP linker's exact library evidence) */
+export const MAX_LOCK_BYTES = 4 * 1024 * 1024;
 
 /** source files of the language packs: JavaScript / TypeScript, Python (engine/src/mapper/lang/python), Java / Kotlin
  *  (engine/src/mapper/lang/jvm), Go (engine/src/mapper/lang/go), PHP (engine/src/mapper/lang/php), Rust (engine/src/mapper/lang/rust)
@@ -143,7 +145,8 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
       // a symlinked parent directory: the final component is a file, but the path resolves elsewhere
       const real = await realpath(abs);
       if (real !== abs || !within(repo.root, real)) { skipped.push({ path: p, reason: "symlink" }); continue; }
-      const text = await readContained(real);
+      // XW39: a large app's composer.lock often passes 512 KiB; it is read up to its own cap (library evidence only)
+      const text = await readContained(real, /(^|\/)composer\.lock$/.test(p) ? MAX_LOCK_BYTES : MAX_FILE_BYTES);
       if (text === null) { skipped.push({ path: p, reason: "file_too_large" }); continue; }
       if (text === undefined) { skipped.push({ path: p, reason: "symlink" }); continue; }
       files.push({ path: p, text });
@@ -183,12 +186,12 @@ export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY
 
 /** read a resolved, contained path without following a link swapped in after the check; null = over the size cap,
  * undefined = not a regular file any more. */
-async function readContained(real: string): Promise<string | null | undefined> {
+async function readContained(real: string, max = MAX_FILE_BYTES): Promise<string | null | undefined> {
   const fh = await open(real, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const st = await fh.stat();
     if (!st.isFile()) return undefined;
-    if (st.size > MAX_FILE_BYTES) return null;
+    if (st.size > max) return null;
     return await fh.readFile("utf8");
   } finally {
     await fh.close();

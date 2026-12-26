@@ -431,11 +431,14 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
     }
     return u;
   };
+  let csUnread: Set<string> | null = null;
   /** a CS_FRAMEWORK name `t` is the framework's in this file (see CS_FW_NS); `qualifier`: it stands before `.Method(` */
   const csFramework = (t: string, fileUsings: Set<string>, qualifier: boolean): boolean => {
     if (!CS_FRAMEWORK.has(t)) return false;
     if (!csPartial) return true;
-    for (const p of paths) if ((p === `${t}.cs` || p.endsWith(`/${t}.cs`)) && !csRead.has(p)) return false;
+    // the basenames of the .cs files the table did not read, built once (linear; never a scan of every path per call)
+    if (!csUnread) { csUnread = new Set(); for (const p of paths) if (p.endsWith(".cs") && !csRead.has(p)) csUnread.add(p.slice(p.lastIndexOf("/") + 1)); }
+    if (csUnread.has(`${t}.cs`)) return false;
     if (qualifier && CS_MEMBERS.has(t)) return true;
     // a `using static NS.T;` of this very type names its namespace too (recorded in fileUsings as `NS.T`)
     return (CS_FW_NS.get(t) ?? []).some((ns) => fileUsings.has(ns) || fileUsings.has(`${ns}.${t}`) || csGlobalUsings.has(ns) || projUsings().has(ns));
