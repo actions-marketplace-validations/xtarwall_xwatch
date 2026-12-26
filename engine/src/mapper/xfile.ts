@@ -23,7 +23,8 @@
  */
 import { builtinModules } from "node:module";
 import { definesName, type HelperFile, type SinkLang, type XLink } from "./sinks.ts";
-import { PHP_BUILTIN_CLASSES, PHP_BUILTIN_NAMES } from "./php-builtins.gen.ts";
+import { PHP_BUILTIN_CLASSES } from "./php-builtins.gen.ts";
+import { isBuiltin } from "./builtins.ts";
 
 /** foreign files one scan may prepare for cross-file following, and their total size: past either, listed. */
 export const MAX_XFILES = 256, MAX_XBYTES = 16 * 1024 * 1024;
@@ -85,26 +86,8 @@ type Target = { path: string; name: string };
  *  nowhere else (and not a language built-in) is then "unresolved", never silently a library call. */
 interface Links { bare: Map<string, Target[] | "unresolved">; ns: Map<string, string[] | "unresolved">; star: string[]; siblings: string[]; nsNames: Set<string>; unresolvedStar: boolean; libNames: Set<string> }
 
-/** language keywords and built-ins: never "unresolved" because a wildcard could not be read (the false-positive bar:
- *  library / built-in calls are not listed). JS uses the runtime's own globals too. */
-const KW = "if for while switch catch return new typeof function super import require await yield delete void in of do else case throw";
-const BUILTIN: Partial<Record<SinkLang, Set<string>>> = {
-  js: new Set((KW + " String Number Boolean Array Object JSON Math Date RegExp Error Promise Map Set Symbol BigInt parseInt parseFloat isNaN isFinite encodeURIComponent decodeURIComponent encodeURI decodeURI escape unescape setTimeout setInterval clearTimeout clearInterval setImmediate queueMicrotask structuredClone fetch atob btoa console process Buffer URL URLSearchParams TextEncoder TextDecoder").split(" ")),
-  python: new Set((KW + " abs all any ascii bin bool breakpoint bytearray bytes callable chr classmethod compile complex delattr dict dir divmod enumerate eval exec filter float format frozenset getattr globals hasattr hash help hex id input int isinstance issubclass iter len list locals map max memoryview min next object oct open ord pow print property range repr reversed round set setattr slice sorted staticmethod str sum tuple type vars zip __import__ elif not and or is lambda with assert").split(" ")),
-  ruby: new Set((KW + " puts print p pp require require_relative raise fail format sprintf printf Integer Float String Array Hash Rational Complex rand srand sleep loop lambda proc block_given? binding catch throw exit exit! abort at_exit gets freeze attr_accessor attr_reader attr_writer include extend prepend private protected public module_function define_method send public_send respond_to? instance_variable_get instance_variable_set before_action after_action around_action skip_before_action render redirect_to head respond_to params helper_method rescue_from validates validate has_many belongs_to has_one scope get post put patch delete halt erb haml json content_type status unless elsif until then end begin ensure not and or").split(" ")),
-  go: new Set((KW + " len cap make append copy delete panic recover print println close min max clear complex real imag").split(" ")),
-};
-/** XW33C item 5: PHP built-ins are the exact names of PHP 8.x's get_defined_functions()["internal"] (a generated data
- *  file: scripts/gen-php-builtins.mjs), plus the language constructs that are not functions, plus only the prefixes of
- *  PHP-owned extension namespaces (a project function is very rarely named `mb_x` / `preg_x`). Never an open prefix like
- *  `get` / `is_` / `str`: a project's `get_user()` behind a missing require is listed, not taken for a built-in. */
-const PHP_CONSTRUCTS = new Set("echo print isset empty unset die exit eval list array include include_once require require_once new clone fn function if elseif else for foreach while do switch match return yield throw catch try declare goto instanceof static self parent".split(" "));
-const PHP_OWNED_PREFIX = /^(?:mb|preg|curl|openssl|ctype|sodium|iconv|mysqli|pg|ldap|libxml|grapheme|gmp|pcntl|posix|socket|spl|opcache|apcu|xdebug|swoole|redis|igbinary|msgpack)_/;
-export function isBuiltin(lang: SinkLang, name: string): boolean {
-  if (lang === "php") { const n = name.toLowerCase(); return PHP_BUILTIN_NAMES.has(n) || PHP_CONSTRUCTS.has(n) || PHP_OWNED_PREFIX.test(n); }
-  if (BUILTIN[lang]?.has(name)) return true;
-  return lang === "js" && name in globalThis;
-}
+/** XW39: the built-in name tables live in builtins.ts (a leaf module: sinks.ts reads them too, with no import cycle) */
+export { isBuiltin };
 
 /** XW37C (review items 6, 10): Python's built-in classes and exceptions (exact names: a base class is checked against
  *  these, never against a name suffix such as *Error). */
@@ -356,12 +339,16 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
    *  (its composer.json PSR-4 / PSR-0 keys and every `namespace X;` line of its own .php files, within the .php file cap
    *  and the work budget). `lib`: positive evidence of library code (composer.lock package autoload keys, the vendors and
    *  package names of composer.json require / require-dev). All lower-case (PHP names are case-insensitive), each
-   *  prefix ending in a backslash. */
-  let phpNsInfo: { project: string[]; lib: string[]; vendors: Set<string> } | null = null;
+   *  prefix ending in a backslash.
+   *  XW39 (0.2.10 item 4): only the VENDOR half of a require is evidence (`acme/widgets` says nothing about a `Widgets\`
+   *  namespace). `partial`: a .php file past the cap or the work budget, or one that could not be read, was not scanned
+   *  for its `namespace` line, so the project list may miss a namespace: phpLib then trusts only exact composer.lock
+   *  package prefixes (no vendor heuristics). */
+  let phpNsInfo: { project: string[]; lib: string[]; vendors: Set<string>; partial: boolean } | null = null;
   const pfx = (k: string) => { const t = k.replace(/^\\+/, "").toLowerCase(); return t && !t.endsWith("\\") ? `${t}\\` : t; };
   const phpNs = () => {
     if (phpNsInfo) return phpNsInfo;
-    const info = (phpNsInfo = { project: [] as string[], lib: [] as string[], vendors: new Set<string>() });
+    const info = (phpNsInfo = { project: [] as string[], lib: [] as string[], vendors: new Set<string>(), partial: false });
     const keys = (sec: unknown, out: string[]) => { for (const kind of ["psr-4", "psr-0"]) { const o = (sec as Record<string, unknown> | null | undefined)?.[kind]; if (o && typeof o === "object") for (const k of Object.keys(o)) { const t = pfx(k); if (t) out.push(t); } } };
     let n = 0;
     for (const p of paths) {
@@ -372,8 +359,8 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           keys(j?.autoload, info.project); keys(j?.["autoload-dev"], info.project);
           for (const sec of [j?.require, j?.["require-dev"]]) for (const pkg of Object.keys(sec ?? {})) {
             const [v, nm] = pkg.toLowerCase().split("/");
-            if (nm === undefined) continue; // php, ext-*
-            for (const w of [v, nm]) if (w) info.vendors.add(w.replace(/[-_.]/g, ""));
+            if (nm === undefined || !v) continue; // php, ext-*
+            info.vendors.add(v.replace(/[-_.]/g, ""));
           }
         } catch { /* unparsable: no evidence */ }
       } else if (p === "composer.lock" || p.endsWith("/composer.lock")) {
@@ -381,9 +368,10 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           const j = JSON.parse(textOf(p) ?? "");
           for (const list of [j?.packages, j?.["packages-dev"]]) if (Array.isArray(list)) for (const pk of list) keys(pk?.autoload, info.lib);
         } catch { /* unparsable: no evidence */ }
-      } else if (p.endsWith(".php") && ++n <= MAX_XFILES && work >= 0) {
+      } else if (p.endsWith(".php")) {
+        if (++n > MAX_XFILES || work < 0) { info.partial = true; continue; }
         const t = textOf(p);
-        if (t === undefined) continue;
+        if (t === undefined) { info.partial = true; continue; }
         work -= t.length;
         for (const m of t.matchAll(/(?:^[ \t]*|[;{}][ \t\r\n]*)namespace[ \t]+\\?([A-Za-z_][\w\\]*)[ \t\r\n]*[;{]/gm)) info.project.push(pfx(m[1]));
       }
@@ -397,6 +385,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
     const lower = fq.replace(/^\\+/, "").toLowerCase(), info = phpNs();
     if (info.project.some((k) => lower.startsWith(k))) return false;
     if (info.lib.some((k) => lower.startsWith(k))) return true;
+    if (info.partial) return false;
     const seg = lower.split("\\")[0];
     return lower.includes("\\") && (PHP_VENDORS.has(seg) || info.vendors.has(seg.replace(/[-_.]/g, "")));
   };
@@ -569,7 +558,10 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           if (CS_FRAMEWORK.has(t)) continue;
           if (csPartial) unres = true;
         }
-        if (unres) { if (!L.ns.has(v)) addNs(v, "unresolved"); continue; }
+        // XW39 (0.2.10 item 1): a type the partial table missed beside known project types: the call is listed
+        // ("unresolved" on the receiver) AND the known types' files join the wildcard pool, so a method they define is
+        // still followed (the known files were dropped)
+        if (unres) { if (!L.ns.has(v)) addNs(v, "unresolved"); for (const f of all) if (!L.star.includes(f)) L.star.push(f); continue; }
         if (!all.length) continue;
         if (!L.ns.has(v)) addNs(v, all);
         for (const f of all) if (!L.star.includes(f)) L.star.push(f);

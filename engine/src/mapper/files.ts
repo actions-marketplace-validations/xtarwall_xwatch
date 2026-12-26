@@ -38,7 +38,7 @@ export const MAX_FILE_BYTES = 512 * 1024;
  *  C# (engine/src/mapper/lang/dotnet) and Ruby (engine/src/mapper/lang/ruby). */
 export const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|py|java|kt|kts|go|php|rs|cs|rb)$/;
 /** XW33 item 1: tsconfig / jsconfig (and the `tsconfig.base.json` they extend) are read so `paths` aliases resolve. */
-const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?|go\.mod|Cargo\.toml|[^/]+\.csproj|Gemfile(\.lock)?|config\.ru|[tj]sconfig[^/]*\.json)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$|(^|\/)composer\.json$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
+const META_FILE = /(^|\/)(package\.json|wrangler\.(toml|json|jsonc)|vercel\.json|Dockerfile|netlify\.toml|fly\.toml|pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg|pom\.xml|(build|settings)\.gradle(\.kts)?|go\.mod|Cargo\.toml|[^/]+\.csproj|Gemfile(\.lock)?|config\.ru|[tj]sconfig[^/]*\.json)$|(^|\/)requirements\/[^/]+\.txt$|(^|\/)gradle\/[^/]+\.versions\.toml$|(^|\/)composer\.(json|lock)$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
 /** denied at any depth: dependencies, virtual environments, tool caches and database migrations. */
 const DENY_ANY = /(^|\/)(node_modules|\.next|\.git|\.turbo|\.output|\.wrangler|\.vercel|\.venv|venv|__pycache__|site-packages|\.tox|\.nox|\.mypy_cache|\.pytest_cache|\.ruff_cache|\.eggs|[^/]+\.egg-info)(\/|$)|(^|\/)migrations\/[^/]+\.py$/;
 /** .NET build output and generated code: denied at any depth, for .NET files only (a JS `bin/cli.js` is still read). */
@@ -65,8 +65,9 @@ export function jvmDenied(p: string): boolean {
 export const GO_ONLY = /\.go$|(^|\/)go\.mod$/;
 /** Go only: vendored modules and testdata/ (never compiled into the app) at any depth. JS paths are not affected. */
 const DENY_GO = /(^|\/)(vendor|testdata)\/.*\.go$|(^|\/)testdata\/.*(^|\/)go\.mod$|(^|\/)vendor\/.*(^|\/)go\.mod$/;
-/** PHP sources, composer.json and the Symfony route / security YAML: read by the PHP pack only (engine/src/mapper/lang/php). */
-export const PHP_ONLY = /\.php$|(^|\/)composer\.json$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
+/** PHP sources, composer.json and the Symfony route / security YAML: read by the PHP pack only (engine/src/mapper/lang/php).
+ *  XW39: composer.lock too (its package autoload prefixes are the cross-file linker's exact library evidence). */
+export const PHP_ONLY = /\.php$|(^|\/)composer\.(json|lock)$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
 /** denied for PHP paths only (a JS app's `app/api/storage/route.ts` is still read): dependencies, caches, compiled
  *  templates, migrations and tests. */
 /** PHP files never read: dependencies, runtime storage, caches, migrations, compiled templates, and test suites (a lower-case

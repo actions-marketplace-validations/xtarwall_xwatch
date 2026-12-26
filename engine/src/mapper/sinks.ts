@@ -14,6 +14,7 @@ import { preparePy } from "./lang/python/source.ts";
 import { prepareJvm } from "./lang/jvm/source.ts";
 import { prepareCs } from "./lang/dotnet/source.ts";
 import { preparePhp } from "./lang/php/source.ts";
+import { isBuiltin } from "./builtins.ts";
 
 export type SinkKind = "cmd_injection" | "ssrf" | "path_traversal" | "sql_concat";
 /** weak = a guard-like check was found in the handler (at offset `guardAt` of the handler text): it may or may not cover
@@ -2061,8 +2062,10 @@ const QCALL = /(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*(?:\.|::)[ \t]*([A-Za-z_$][\
  *  XWATCH-0.2.10 item 3 (XW38): the receiver and method of a C# qualified call, before its `(` is lined up by
  *  csOpenAfter: the null-forgiving `!.` (`_svc!.Run(h)`), a receiver and `.` on separate lines (`_svc⏎    .Run(h)`, one
  *  line break on each side of the `.`) and generic arguments (`_svc.Run<string>(h)`, `_svc?.Run<T>(h)`) were silent. A
- *  receiver split over more lines (`_svc⏎⏎    .Run(h)`) is not a qualified call here; it was not one on 0.2.9 either. */
-const QNAME_CS = /(?<![\w$.>:])(?:this[ \t]*(?:\r?\n[ \t]*)?\.[ \t]*(?:\r?\n[ \t]*)?)?([A-Za-z_$][\w$]*)[ \t]*(?:\r?\n[ \t]*)?(?:!?\??\.|::)[ \t]*(?:\r?\n[ \t]*)?([A-Za-z_$][\w$]*)(?![\w$])/g;
+ *  XW39 (0.2.10 item 13): any blank run (several line breaks, a masked comment) between receiver, operator and name
+ *  (`_svc⏎⏎    .Run(h)` was silent). One `\s*` between each pair of non-blank tokens, never two blank runs side by side:
+ *  each run is read from the one token before it (linear). */
+const QNAME_CS = /(?<![\w$.>:])(?:this\s*\.\s*)?([A-Za-z_$][\w$]*)\s*(?:!?\??\.|::)\s*([A-Za-z_$][\w$]*)(?![\w$])/g;
 /** C# qualified calls in `m` as { index, recv, name, open }: one regex pass plus a bounded scan per name (linear). */
 function* csQualifiedCalls(m: string): Generator<{ index: number; recv: string; name: string; open: number }> {
   for (const q of m.matchAll(QNAME_CS)) {
@@ -2087,10 +2090,18 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
   }
   if (!ix0 || file.blind) {
     const t = own.ctx.table;
+    // XW39 (0.2.10 item 7): a language built-in (`String(h)`, `str(h)`, `len(h)`) is no hidden helper: not listed
     for (const m of masked.matchAll(/(?<![\w$.>:])([A-Za-z_$][\w$]*)[ \t]*\(/g)) {
-      if (NOT_NAME.has(m[1])) continue;
+      if (NOT_NAME.has(m[1]) || isBuiltin(lang, m[1])) continue;
       const o = m.index! + m[0].length - 1, e = t && t[o] > o ? t[o] : Math.min(masked.length, o + 4000);
       if (own.ctx.carries({ code: code.slice(o, e), masked: masked.slice(o, e) })) { blind = true; break; }
+    }
+    // XW39 (0.2.10 item 7): a Ruby call without brackets (`run_ping params[:h]`) may be a same-file helper too: listed
+    // when the rest of its line carries input (one pass, each line read from the one match before it)
+    if (!blind && lang === "ruby") for (const m of masked.matchAll(RUBY_BARE)) {
+      if (NOT_NAME.has(m[1]) || isBuiltin(lang, m[1])) continue;
+      const from = m.index! + m[0].length, nl = masked.indexOf("\n", from), e = Math.min(nl < 0 ? masked.length : nl, from + MULTI_CHARS);
+      if (own.ctx.carries({ code: code.slice(from, e), masked: masked.slice(from, e) })) { blind = true; break; }
     }
   }
   const blindRes = (r: SinkResult): SinkResult => (blind && !r.skipped ? { ...r, skipped: "over_budget" } : r);
