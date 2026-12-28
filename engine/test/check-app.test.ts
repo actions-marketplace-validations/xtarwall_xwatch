@@ -396,3 +396,22 @@ test("clientTips: XGuard claims only the kinds it is built to prove (k of n, low
   assert.match(clientTips([], p, 1).join("\n"), /for your route that touches money, AI or customer data/, "one route touching money, AI and customer data counts once");
   assert.match(clientTips([], p).join("\n"), /your 3 routes that touch/, "without the distinct count the old sum is used");
 });
+
+test("the brain payload carries no AI surface data: the sent body is byte-identical with the AI reader on or off", async () => {
+  const b = fakeBrain(); const h = home();
+  const r = repo({ "agent.ts": "import OpenAI from 'openai';\nimport { execSync } from 'node:child_process';\nconst x = await c.chat.completions.create({ model, messages });\nexecSync(x.choices[0].message.content);\n" });
+  await writeConsent(h, "allowed");
+  const bodies: string[] = [];
+  const results = [];
+  for (const aiSurface of [false, false, undefined] as const) {
+    const res = await check(h, r, { fetch: b.fetch, endpoint: b.endpoint, ...(aiSurface === false ? { aiSurface } : {}) });
+    assert.equal(res.mode, "online");
+    bodies.push(b.state.lastBody.replace(/"h":"r\d+"/g, '"h":"r"')); // route handles are fresh per run, by design
+    results.push(res);
+  }
+  assert.ok(bodies[0]!.length > 0);
+  assert.equal(bodies[1], bodies[0], "two runs with the reader off send the same body (so the comparison means something)");
+  assert.ok((results[2]!.ai?.entries.length ?? 0) > 0 && (results[2]!.ai?.findings.length ?? 0) > 0, "the reader did read the AI file");
+  assert.equal(bodies[2], bodies[0], "the AI reader changes nothing that is sent");
+  assert.doesNotMatch(bodies[2]!, /agent\.ts|openai|XW-AI|model_call/);
+});

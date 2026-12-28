@@ -7,13 +7,13 @@
     "url": "https://github.com/xtarwall/xwatch",
     "source": "github"
   },
-  "version": "0.2.10",
+  "version": "0.2.11",
   "websiteUrl": "https://xtarwall.com/watch/",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@xtarwall/xwatch",
-      "version": "0.2.10",
+      "version": "0.2.11",
       "runtimeHint": "npx",
       "transport": { "type": "stdio" },
       "packageArguments": [
@@ -25,6 +25,29 @@
           "description": "Colon-separated absolute folders XWatch may scan (set to where your code lives).",
           "isRequired": false,
           "format": "string"
+        }
+      ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://console.xtarwall.com/api/v1/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Your Xtarwall API key, sent as a bearer token. Create one in the console under Members, API keys (owner or admin).",
+          "value": "Bearer {api_key}",
+          "isRequired": true,
+          "isSecret": true,
+          "variables": {
+            "api_key": {
+              "description": "Xtarwall API key, shown once when you create it. The hosted MCP is read-only: no tool starts a check or spends credits.",
+              "isRequired": true,
+              "isSecret": true,
+              "format": "string"
+            }
+          }
         }
       ]
     }

@@ -13,13 +13,14 @@ import { resolve } from "node:path";
 import { buildSummary, type AppMapper, type HandleTarget, type RawAppFacts } from "../brain/payload.ts";
 import { loadOrCreateInstall, repoTagFor, rootCommit } from "../brain/identity.ts";
 import { assertOutsideRepos, writeSentLog, xwatchHome } from "../brain/sent-log.ts";
-import { BRAIN_TERMS_VERSION, CONSENT_FALLBACK, consentStatus, consentText, readConsent, writeConsent, type ConsentStatus } from "../brain/consent.ts";
+import { BRAIN_TERMS_VERSION, CONSENT_FALLBACK, SHARE_CLEARED_NOTE, consentStatus, consentText, markEverShared, readConsent, sharing, writeConsentNoting, type ConsentStatus } from "../brain/consent.ts";
 import { BrainClient, NO_ANSWER_TEXT, brainEndpoint, type BrainEndpoint, type FetchLike, type NoAnswer } from "../brain/client.ts";
 import { METHODS, type Severity, type Summary } from "../brain/schema-v1.ts";
 import { createAppMapper } from "../mapper/adapter.ts";
 import type { CoverageEntry } from "../mapper/types.ts";
 import { RepoRefusal, resolveRepo, within } from "../mcp/repo.ts";
 import { IAC_REASONS, RULES as IAC_RULES, findingText, scanIac, type IacReport } from "../iac/index.ts";
+import { AI_RULES, AI_KIND_LABEL, AI_REASONS, scanAiSurface, type AiSurfaceReport, type SurfaceKind } from "../aisurface/index.ts";
 import { XDEFEND_OFFER } from "../defend/add-xdefend.ts";
 
 export type ConsentAnswer = "allow" | "not_now" | "dismissed";
@@ -40,6 +41,8 @@ export interface AppCheckDeps {
   onNotice?: (line: string) => void;
   /** Infrastructure as code (engine/src/iac): local only, never sent. false = skip; a function = test seam. */
   iac?: false | ((repoTop: string) => Promise<IacReport>);
+  /** The AI attack surface (engine/src/aisurface): local only, never sent. false = skip; a function = test seam. */
+  aiSurface?: false | ((repoTop: string) => Promise<AiSurfaceReport>);
 }
 
 /** A route a local code check flagged (mapper `localChecks`): read from code on this machine, never sent. */
@@ -56,6 +59,8 @@ export interface AppCheckResult {
   consent: ConsentStatus;
   picture: { framework: string; signIn: string; routes: number; money: number; ai: number; customerData: number; admin: number };
   checked: number;
+  /** routes put in the summary (sent to the brain when online): checked < routesSent = a partial check. */
+  routesSent?: number;
   areas: number | null;
   findings: ReportFinding[];
   notAssessed: NotAssessed[];
@@ -66,6 +71,8 @@ export interface AppCheckResult {
   sentLog: string | null;
   /** Infrastructure as code read on this machine: "detected, not proven", never sent (null = not run or failed). */
   infra?: IacReport | null;
+  /** The AI attack surface read on this machine (engine/src/aisurface): local only, never sent. */
+  ai?: AiSurfaceReport | null;
 }
 
 const SEV_ORDER: Severity[] = ["critical", "high", "medium", "low"];
@@ -210,8 +217,12 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
   const tag = repoTagFor(install.secret, await rootCommit(repoTop));
   const mapper = deps.mapper ?? createAppMapper();
   const facts = await mapper.map(repoTop);
-  const built = buildSummary(facts, { repoTag: tag });
+  // shared threat brain: the flag rides in the summary only while its own yes is in force (read before the check runs,
+  // so only checks that end after the yes contribute)
+  let built = buildSummary(facts, { repoTag: tag, share: sharing(await readConsent(home).catch(() => null)) });
   // infrastructure as code: read locally after the summary is built, from its own module; it never touches `built`
+  const ai = deps.aiSurface === false ? null : await (deps.aiSurface ?? (async (top: string) => scanAiSurface(await resolveRepo(top))))(repoTop)
+    .catch((): AiSurfaceReport => ({ filesRead: 0, entries: [], findings: [], notUnderstood: [{ file: ".", reason: "reader_failed" }] }));
   const infra = deps.iac === false ? null : await (deps.iac ?? (async (top: string) => scanIac(await resolveRepo(top))))(repoTop).catch(() => null);
 
   // Coverage: the mapper's not-understood list (minus its own cap entries: buildSummary applies the caps and lists
@@ -266,14 +277,26 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
   } else {
     if ((consent === "not_asked" || consent === "stale") && deps.ask) {
       const a = await deps.ask(consentText());
-      if (a === "allow") { await writeConsent(home, "allowed", new Date(), BRAIN_TERMS_VERSION); consent = "allowed"; }
-      else if (a === "not_now") { await writeConsent(home, "not_now", new Date(), BRAIN_TERMS_VERSION); consent = "not_now"; }
+      if (a === "allow" || a === "not_now") {
+        const w = await writeConsentNoting(home, a === "allow" ? "allowed" : "not_now", new Date(), BRAIN_TERMS_VERSION);
+        consent = a === "allow" ? "allowed" : "not_now";
+        if (w.shareCleared) deps.onNotice?.(SHARE_CLEARED_NOTE);
+      }
     }
     if (consent !== "allowed") {
       why = "consent";
     } else if (built.summary.routes.length === 0) {
       why = null; // nothing to send: offline public checks cover an app with no summarised routes
     } else {
+      // fix round M3 (R10 "off stops contributions immediately"): the share yes is read again right before anything is
+      // written or sent. Switched off (or the brain yes changed) while this check was mapping = the flag is dropped, never
+      // added; the sent log and the bytes on the wire stay the same. L7: the g2-shared marker is written BEFORE the first
+      // flagged send; if it cannot be written, the flag is dropped too.
+      if (built.summary.share === 1) {
+        let keep = sharing(await readConsent(home).catch(() => null));
+        if (keep) keep = await markEverShared(home).then(() => true, () => false);
+        if (!keep) built = buildSummary(facts, { repoTag: tag, share: false });
+      }
       sentLog = await writeSentLog(built.body, { home, repoTop });
       const client = new BrainClient({ home, endpoint, install, fetch: deps.fetch, now: deps.now, powBits: deps.powBits, onNotice: deps.onNotice });
       const res = await client.check(built.body, new Set(built.handles.keys()));
@@ -288,15 +311,15 @@ export async function runAppCheck(repoTop: string, deps: AppCheckDeps): Promise<
           tips = at >= 0 ? closing.map((l, i) => (i === at ? xguardTip(findings) : l)) : [xguardTip(findings), ...closing];
         }
         return {
-          mode: "online", offlineWhy: null, consent, picture, checked: res.answer.coverage.routesChecked, areas: res.answer.coverage.areas,
-          findings, notAssessed, closing, tips: noTips ? [] : tips, sentLog, infra,
+          mode: "online", offlineWhy: null, consent, picture, checked: res.answer.coverage.routesChecked, routesSent: built.summary.routes.length, areas: res.answer.coverage.areas,
+          findings, notAssessed, closing, tips: noTips ? [] : tips, sentLog, infra, ai,
         };
       }
       why = res.why;
     }
   }
   const findings = [...baselineFindings(built.summary).map((f) => toReport(f, "baseline")).filter((f): f is ReportFinding => f !== null), ...local].sort(sortF);
-  return { mode: "offline", offlineWhy: why, consent, picture, checked: built.summary.routes.length, areas: null, findings, notAssessed, closing: [], tips: noTips ? [] : clientTips(findings, picture, liveRoutes), sentLog, infra };
+  return { mode: "offline", offlineWhy: why, consent, picture, checked: built.summary.routes.length, routesSent: built.summary.routes.length, areas: null, findings, notAssessed, closing: [], tips: noTips ? [] : clientTips(findings, picture, liveRoutes), sentLog, infra, ai };
 }
 
 // ---- rendering ----
@@ -373,7 +396,28 @@ export function renderReport(r: AppCheckResult, esc: Escapers = PLAIN): string {
     }
     L.push("");
   }
+  const ai = r.ai;
+  if (ai && (ai.entries.length > 0 || ai.notUnderstood.length > 0)) {
+    const n = (k: SurfaceKind) => ai.entries.filter((e) => e.kind === k).length;
+    L.push(`6. AI attack surface: ${n("model_call")} model call(s), ${n("agent_tool")} agent tool(s), ${n("retrieval")} retrieval source(s); ${ai.findings.length} possible`);
+    for (const f of ai.findings) {
+      const rule = AI_RULES[f.rule];
+      L.push(`   [possible]  ${esc.code(`${f.file}:${f.line}`)}  ${f.sink} at line ${f.sinkLine}${f.guarded ? " (a guard was seen: rated lower, still listed)" : ""}`);
+      L.push(`           ${esc.text(rule.title)} (${rule.cwe}, ${f.rule})`);
+      L.push("           Fix:");
+      rule.fix.forEach((x, i) => L.push(`             ${i + 1}. ${esc.text(x)}`));
+    }
+    for (const e of ai.entries.slice(0, NA_SHOWN)) L.push(`   ${AI_KIND_LABEL[e.kind]} (${e.family})  ${esc.code(`${e.file}:${e.line}`)}`);
+    if (ai.entries.length > NA_SHOWN) L.push(`   ... and ${ai.entries.length - NA_SHOWN} more (all of them are in the export files)`);
+    if (ai.notUnderstood.length) {
+      L.push(`   Not understood: ${ai.notUnderstood.length}`);
+      for (const a of ai.notUnderstood.slice(0, NA_SHOWN)) L.push(`   ${esc.code(`${a.file}${a.line ? `:${a.line}` : ""}`)}  ${AI_REASONS[a.reason] ?? a.reason}`);
+      if (ai.notUnderstood.length > NA_SHOWN) L.push(`   ... and ${ai.notUnderstood.length - NA_SHOWN} more`);
+    }
+    L.push("");
+  }
   L.push("Suspected means it looks weak in the code; nothing was attacked or proven.");
+  if (ai && ai.findings.length) L.push("Possible (AI) means an AI tool, retrieval or model call shares a file with a dangerous call; nothing was attacked or proven, and nothing about it was sent.");
   if (inf && inf.findings.length) L.push("Detected (infrastructure) means a setting in a file looks exposed; nothing was attacked or proven, and nothing about it was sent.");
   if (r.sentLog) L.push("", `What was sent to the brain: ${esc.code(r.sentLog)} (no code, no file names, no route names)`);
   if (r.mode === "offline" && r.offlineWhy === "consent" && r.consent !== "off") L.push("", CONSENT_FALLBACK);

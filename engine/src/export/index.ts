@@ -1,5 +1,6 @@
 /**
- * Write the asked-for export files into one directory. Files only: no cloud SDK, no credentials, no network.
+ * Write the asked-for export files into one directory. Files only: no cloud SDK, no credentials, no network. The one
+ * exception is opt-in: `--upload` (upload.ts) sends the same records with the customer's own cloud login.
  *
  *   sarif     xwatch.sarif
  *   asff      xwatch-asff-001.json, -002.json, … (≤100 findings each; none when there are no findings)
@@ -31,6 +32,8 @@ export interface WriteExportOptions {
   now?: Date;
   toolVersion?: string;
   sarifCategory?: string;
+  /** "check" or "scan": stamped on ASFF / SCC records so `--upload` closes only findings of the same kind of run. */
+  run?: "check" | "scan";
 }
 
 export const ASFF_FILE_RE = /^xwatch-asff-\d{3}\.json$/;
@@ -46,10 +49,10 @@ export function renderExports(all: readonly ExportFinding[], a: ExportArgs, o: O
   for (const f of a.formats) {
     if (f === "sarif") files.set("xwatch.sarif", j(exportSarif(list, { toolVersion: o.toolVersion, category: o.sarifCategory })));
     else if (f === "asff") {
-      const all = exportAsff(list, { ...a.asff!, repoId: o.repoId, now, toolVersion: o.toolVersion });
+      const all = exportAsff(list, { ...a.asff!, repoId: o.repoId, now, toolVersion: o.toolVersion, run: o.run });
       asffBatches(all).forEach((b, i) => files.set(`xwatch-asff-${nth(i)}.json`, j(b)));
     } else if (f === "ocsf") files.set("xwatch.ocsf.json", j(exportOcsf(list, { repoId: o.repoId, now, toolVersion: o.toolVersion })));
-    else if (f === "scc") files.set("xwatch.scc.json", j(exportScc(list, { ...a.scc!, repoId: o.repoId, now })));
+    else if (f === "scc") files.set("xwatch.scc.json", j(exportScc(list, { ...a.scc!, repoId: o.repoId, now, run: o.run })));
     else if (f === "sentinel") sentinelChunks(exportSentinel(list, { repoId: o.repoId, now, toolVersion: o.toolVersion }), j).forEach((body, i) => files.set(`xwatch-sentinel-${nth(i)}.json`, body));
   }
   return files;
@@ -90,6 +93,7 @@ export async function writeExports(all: readonly ExportFinding[], a: ExportArgs,
 }
 
 export { fromScan, fromCheck, fromLocal, onlyProven, type ExportFinding, type LocalFinding } from "./model.ts";
+export { uploadExports, describeUpload, UploadError, type UploadResult, type ClosePolicy } from "./upload.ts";
 export { exportArgsFrom, ExportArgsError, EXPORT_USAGE, EXPORT_VALUE_FLAGS, EXPORT_BOOL_FLAGS, type ExportArgs } from "./args.ts";
 
 type Env = { [k: string]: string | undefined };

@@ -30,7 +30,7 @@ import { toSarifString } from "../report/sarif.ts";
 import { renderPrComment, COMMENT_MARKER } from "../report/pr-comment.ts";
 import { mdInlineCode } from "../report/md-escape.ts";
 import { PRODUCT_NAME } from "../brand.ts";
-import { exportArgsFrom, ExportArgsError, EXPORT_USAGE, EXPORT_VALUE_FLAGS, EXPORT_BOOL_FLAGS, fromScan, writeExports, exportRepoId, type ExportArgs } from "../export/index.ts";
+import { exportArgsFrom, ExportArgsError, EXPORT_USAGE, EXPORT_VALUE_FLAGS, EXPORT_BOOL_FLAGS, fromScan, writeExports, exportRepoId, uploadExports, describeUpload, type ExportArgs } from "../export/index.ts";
 import { RULES as IAC_RULES, countsByRule, scanIac, toDetectedNotes, type IacReport } from "../iac/index.ts";
 
 export const SCAN_USAGE =
@@ -91,6 +91,7 @@ export function parseScanArgs(argv: readonly string[], cwd: string, env: { [k: s
   const asksExport = [...EXPORT_VALUE_FLAGS, ...EXPORT_BOOL_FLAGS.filter((f) => f !== "--only-proven")].some((k) => seen.has(k));
   if (asksExport) {
     try { exp = exportArgsFrom(seen, cwd, env); } catch (e) { if (e instanceof ExportArgsError) throw new ScanUsageError(e.message); throw e; }
+    if (exp.closeFixed) throw new ScanUsageError("--close-fixed is for xwatch check: a scan reads only the changed paths, so it never closes findings");
   }
   // both would be tool XWatch, category xwatch/: GitHub refuses two such runs in one upload, and in two uploads one
   // replaces the other. Pick one (--format sarif supersedes --sarif).
@@ -223,14 +224,23 @@ export async function runScan(argv: readonly string[], env: WatchEnv, io: ScanIo
       await writeOut(args.comment, md + "\n");
     }
 
+    let uploadFailed = false;
     if (args.export) {
       // only Confirmed findings: the terminal and the PR comment show Suspected ones as a count only (parity)
       const repoId = await exportRepoId(args.export, resolved.top, env as { [k: string]: string | undefined }, (l) => io.stderr(`xwatch scan: note: ${l}\n`));
-      const written = await writeExports(fromScan(raw, { repoId }), args.export, { repoTop: resolved.top, repoId, toolVersion: WATCH_VERSION, sarifCategory: "xwatch/" });
+      const list = fromScan(raw, { repoId });
+      const now = new Date();
+      const written = await writeExports(list, args.export, { repoTop: resolved.top, repoId, toolVersion: WATCH_VERSION, sarifCategory: "xwatch/", now, run: "scan" });
       io.stderr(`xwatch scan: wrote ${written.length} export file(s): ${written.join(", ") || "none (no findings for ASFF)"}\n`);
+      if (args.export.upload) {
+        // opt-in only. A scan reads only the changed paths, so a finding missing from it is not fixed: never close.
+        const close = { enabled: false, why: "a scan reads only the changed paths, so it never closes findings (xwatch check --upload closes fixed ones)" };
+        const rs = await uploadExports(list, args.export, { repoId, run: "scan", now, toolVersion: WATCH_VERSION, close }, { env: env as { [k: string]: string | undefined } });
+        if (!describeUpload(rs, (l) => io.stderr(`xwatch scan: ${l}\n`))) uploadFailed = true;
+      }
     }
 
-    const code = confirmed > 0 && args.failOn === "confirmed" ? 1 : 0;
+    const code = uploadFailed ? 2 : confirmed > 0 && args.failOn === "confirmed" ? 1 : 0;
     if (args.json) {
       const inf = infra && (infra.filesRead > 0 || infra.findings.length > 0) ? { infra: { detectedNotProven: true, filesRead: infra.filesRead, formats: infra.formats, findings: infra.findings, notUnderstood: infra.notUnderstood } } : {};
       io.stdout(JSON.stringify({ ...r, exitCode: code, ...inf }) + "\n");

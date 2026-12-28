@@ -1,5 +1,69 @@
 # Changelog
 
+## Unreleased
+
+- `xwatch check`: the AI attack surface (section 6 + every export format): every model call (OpenAI, Anthropic, Gemini,
+  Bedrock, LangChain, LlamaIndex, Vercel AI SDK), agent tool and retrieval source (vector stores, retrievers, loaders)
+  in any language XWatch reads. A tool, retrieval or model call in a file with a dangerous call (command, code, SQL,
+  file, network, HTML) is listed as possible (CWE-1426 / CWE-1427); a guard lowers it, never removes it; an AI import
+  with no recognised call is "Not understood". Comments are skipped by each language's own syntax (never a JS/TS
+  `#private` field, and a `/* */` comment only where it leads the line, so a `"/*"` in a string never hides code), and lines over 2,000 characters are read in overlapping
+  windows. Local only, never sent.
+- Exports: opt-in direct upload, `--upload securityhub,scc` on `xwatch check` / `xwatch scan` (needs `--format asff` /
+  `scc`). AWS Security Hub BatchImportFindings in calls of 1-100 (SigV4 signed with your own AWS login from env or the
+  shared credentials file; no AWS SDK) and Google SCC findings.patch (your own token or ADC file). `xwatch check --upload`
+  closes findings this repo's check no longer reports (Security Hub ARCHIVED, SCC INACTIVE), statelessly, and fails
+  closed: never from a scan or `--only-proven`, never after a failed import, a zero-route run or an AI reader that failed or hit a cap, never for a "Not
+  assessed" file or a brain finding on an offline run. A refused finding is named and exits 2. ASFF ProductFields gain
+  `xwatch/repo` and `xwatch/run`; SCC source properties gain `run`. Without `--upload` nothing changes: no cloud call.
+  Closing happens only on the default branch (GitHub Actions: `GITHUB_REF` vs the event's default branch; GitLab:
+  `CI_COMMIT_BRANCH` vs `CI_DEFAULT_BRANCH`) or with the new `--close-fixed`; a pull-request or merge-request run never
+  closes anything, even with the flag. On GitHub Actions only push, schedule and workflow_dispatch runs close (GitLab:
+  push, schedule, web pipelines), and only when the scanned HEAD is `GITHUB_SHA` / `CI_COMMIT_SHA`; workflow_run,
+  issue_comment, merge_group and every other event never close, even with `--close-fixed`.
+- Shared threat brain switch: `xwatch brain share on | off | status`, off by default (roadmap row 75, from branch
+  g2-share-1224). Its own yes, separate from `xwatch brain allow` (which never sets it), asked only at an interactive
+  terminal and only after the brain yes; the wording shown is Brain API Terms section 8A, pinned by SHARE_VERSION
+  (g2-2026-12-24), so a changed wording adds nothing until asked again. While it is on, the coded summary carries
+  `share: 1` (also in the sent log and `--show-payload`). `brain off` switches sharing off too and a later `brain allow`
+  never resumes it. `share off` stops on this machine first, then sends the signed leave; an unreadable consent.json is
+  replaced with a fail-closed record (brain off, share off) and a failed write or leave exits 1 and says so.
+- MCP Registry: server.json lists the hosted Xtarwall MCP as a remote server (streamable HTTP,
+  `https://console.xtarwall.com/api/v1/mcp`, bearer API key) next to the npm package (roadmap row 68). A new test checks
+  server.json against the registry's 2025-12-11 schema (vendored, runs offline). It reaches the registry with the next
+  version's publish (registry versions are immutable).
+
+## 0.2.11 (28 December 2026)
+
+- PHP: classes and functions reached only through Composer's autoloader are followed (XWATCH list 50, was silent):
+  `use App\Pinger;` then `new Pinger($h)` or `Pinger::run($h)`, `use function App\run_ping;`, aliased and group uses,
+  qualified names and same-namespace classes, through the composer.json PSR-4 / PSR-0 map and autoload `files`. Each
+  composer.json of a monorepo is asked on its own. A file that cannot be placed or read, a broken map, a classmap, a
+  truncated listing, a file with two namespaces or a spent budget makes the call listed (calls_unread or over_budget),
+  never quiet. The PSR map is indexed once (caps 2,048 entries and 32 folders per prefix) and every probe is charged to
+  the work budget. The PHP namespace scan has its own file and byte counters and no longer spends the linker's budget.
+- PHP: a static call to a project class in another file (`Pinger::run($h)` through `require_once`) is followed. After
+  `new`, the class constructor wins over a same-named function or method. A PHP base class with several link targets
+  follows every target's constructor. Only a declared function is an exact match for a function call (a method of the
+  same name is not). A cross-file link can now carry its targets and an unresolved marker together: every target is
+  followed and the call is also listed when it carries input (a required file that declares the same short name in
+  another namespace, a required file that cannot be read, a target without the method).
+- PHP: Composer's vendor folder is one anchored rule: the root `vendor/` and `<composer.json folder>/vendor/`. A project
+  folder named `vendor` anywhere else (for example `app/vendor/helpers.php`) is project code; a skipped file there is
+  listed, no longer quiet. A composer.json inside a vendor folder adds no root and no autoload map.
+- PHP: keywords (`NAMESPACE`, `USE`, `CLASS`, `EXTENDS`, `FUNCTION`) are read in any case in the route mapper too.
+  Names keep their exact case (see Known gaps in the README).
+- Python: a class in the handler's own file is followed like JS and PHP: an unknown, unreadable or skipped base is
+  listed and an own `__init__` that runs a command is a hit (was silent). An inert local class no longer hides an import
+  of the same name. With a truncated listing (over 20,000 files) a base from a declared non-stdlib requirement is listed.
+- composer.lock: a project .php file the reader never read, or a truncated listing, voids composer.lock prefixes while the
+  namespace scan is partial.
+- C#: regression tests for the reader cases fixed in 0.2.10 (`!.`, generics, multi-line receivers, top-level static
+  local functions, minimal-API lambdas calling a helper in another file).
+- README: the cross-file coverage names Composer autoloading for PHP, and the known gaps for 0.2.11 are stated (PHP
+  names in another case, Python constructors through a base in another file, Composer vendor edge cases).
+- Brain client list (schema-v1 `CLIENT_VERSIONS`) gains 0.2.11.
+
 ## 0.2.10 (26 December 2026)
 
 - XW39 review fix round (independent review of PR #42: 2 HIGH, 3 MEDIUM and 1 of 2 LOW fixed). requirements*.txt and setup.cfg

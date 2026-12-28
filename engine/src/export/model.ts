@@ -1,7 +1,8 @@
 /**
  * One internal result list for every export format (SARIF, ASFF, OCSF, Google SCC, Sentinel).
  *
- * XWatch only WRITES FILES: no cloud SDK, no cloud credentials, no network. Each writer reads this list and nothing
+ * XWatch only WRITES FILES: no cloud SDK, no cloud credentials, no network (unless the run asks for the opt-in
+ * `--upload`, export/upload.ts, which sends these same records with the customer's own cloud login). Each writer reads this list and nothing
  * else, so the rules below hold in every format by construction:
  *
  * - Severity (plan 2.4). Proven (an executed, digest-verified XGuard proof) keeps its real severity. Everything else

@@ -16,6 +16,8 @@ export interface SccOptions {
   resource?: string;
   repoId: string;
   now: Date;
+  /** "check" or "scan" (see asff.ts). */
+  run?: "check" | "scan";
 }
 
 export const SCC_SOURCE_RE = /^(organizations|folders|projects)\/[A-Za-z0-9_.:-]{1,100}\/sources\/[A-Za-z0-9_-]{1,100}$/;
@@ -34,6 +36,7 @@ export function exportScc(list: readonly ExportFinding[], o: SccOptions): Record
       repo: o.repoId,
       title: f.title,
     };
+    if (o.run) props.run = o.run;
     if (l.file) props.file = l.file;
     if (l.line) props.line = l.line;
     if (l.method) props.method = l.method;

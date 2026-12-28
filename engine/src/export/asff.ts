@@ -19,6 +19,8 @@ export interface AsffOptions {
   repoId: string;
   now: Date;
   toolVersion?: string;
+  /** "check" or "scan": which kind of run wrote it, so `--upload` closes only findings of the same kind. */
+  run?: "check" | "scan";
 }
 
 export const ASFF_BATCH = 100;
@@ -66,6 +68,8 @@ export function exportAsff(list: readonly ExportFinding[], o: AsffOptions): Reco
         "xwatch/checkSeverity": f.checkSeverity,
         "xwatch/ruleId": cut(f.ruleId, 1024),
         "xwatch/version": o.toolVersion ?? PACKAGE_VERSION,
+        "xwatch/repo": cut(o.repoId, 1024),
+        ...(o.run ? { "xwatch/run": o.run } : {}),
         ...(f.proofDigest ? { "xwatch/proofDigest": f.proofDigest } : {}),
       },
       Resources: [{

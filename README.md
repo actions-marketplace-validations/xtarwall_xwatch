@@ -220,6 +220,7 @@ XWatch has two parts. The client in this repository is open source; its brain is
 - **The free brain picks the checks.** The client sends it a coded summary of that map and gets back Suspected weak spots, each with its severity and the steps to fix it. The brain uses no AI model, never reads or runs your code and attacks nothing.
 - **What leaves your machine.** Only the coded summary: no code, no file names, no route names. With it go a random install id and a repository tag that cannot identify the repository; each call is signed by a key that stays on your machine. `xwatch check --show-payload` prints exactly what would be sent, and sends nothing. XWatch keeps a copy of each summary it sends in `~/.xwatch/sent/`; `xwatch sent --last` prints the last one.
 - **One yes, once.** Nothing leaves your machine until you allow the brain the first time, in your coding agent or with `xwatch brain allow`. Take it back at any time with `xwatch brain off`. `xwatch brain status` shows your install id and today's use.
+- **Shared threat brain (off unless you say yes).** `xwatch brain share on` asks a second, separate yes, at your terminal, after the brain yes. While it is on, the counts of the attack types the brain finds in your summaries are added to a shared pool (Brain API Terms section 8A). `xwatch brain share off` stops it on your machine and removes this week's counts; counts from weeks already closed stay in the pool. `xwatch brain share status` says whether it is on.
 - **Offline mode.** When the brain is off, unreachable, over its limits or not yet allowed, XWatch still maps your app and runs a small set of public checks in the client, and the expert path works as before. The report says so: "Offline: public checks only. The free Xtarwall brain checks more."
 - **Free limits.** 20 brain checks a day for each repository and 3 repositories a day, for each install. A day is a calendar day in UTC (the limits reset at 00:00 UTC). Over a limit, XWatch runs its offline checks.
 - **The rules.** Using the brain means you accept the [Brain API Terms](https://xtarwall.com/brain-terms/). What the brain receives and keeps, and for how long: [Privacy Policy, section 3.2A](https://xtarwall.com/privacy/).
@@ -306,6 +307,25 @@ files and count for cross-file conclusions such as no-WAF; a module that calls f
 `[parameters()]`) which are never evaluated, and files too large, too deep or unparsable. A missing WAF or
 NetworkPolicy is only reported when nothing that could hold it was left unread.
 
+## AI attack surface (read on your machine, shown in full)
+
+`xwatch check` also lists every **model call**, **agent tool** and **retrieval source** it recognises, as section 6 of
+the report and in every export file (`--format`), each "detected, not proven":
+
+- model calls: OpenAI, Anthropic, Gemini, Bedrock, LangChain (JS, Python, LangChain4j, langchaingo), LlamaIndex, the
+  Vercel AI SDK; in JavaScript / TypeScript, Python, Go, Java / Kotlin, C#, PHP, Ruby and Rust files;
+- agent tools: AI SDK `tool({...})`, OpenAI function tools, Anthropic `input_schema` tools, LangChain `@tool` /
+  `DynamicStructuredTool`, LlamaIndex `FunctionTool`, MCP server tools, Semantic Kernel functions;
+- retrieval sources: vector-store searches and retrievers (LangChain, LlamaIndex, Pinecone, Chroma, FAISS, pgvector
+  `<=>` / `<->`, Qdrant, Weaviate) and document loaders.
+
+A file that defines a tool, runs a retrieval or calls a model **and** holds a dangerous call (command, code, SQL, file
+write, network, HTML) is listed as **possible** (CWE-1426 / CWE-1427): the model picks the tool's arguments and outsiders
+can write retrieved text. A guard in that file (schema, allowlist, escaping) rates it lower but never removes it. A file
+that imports an AI library with no call XWatch recognises is listed under "Not understood". It reads text patterns per
+file, not the data flow, so it over-lists on purpose; a tool whose handler reaches a dangerous call in ANOTHER file
+is listed as surface only, not as possible. Nothing about it is sent to the brain.
+
 ## What it doesn't cover yet
 
 XWatch is not the full engine: no hosted checks on every push, no live protection, and its findings output is redacted (no proof-of-concept, only a digest prefix). The harness behind the numbers above and the ledger verifier are not public yet. None of those results come from a customer's app. [All stated gaps](https://xtarwall.com/#not-yet).
@@ -326,7 +346,9 @@ the helper is reached through:
   `from .x import *` (also through another wildcard);
 - **Go:** functions in the other files of the same package, and packages of the same module (`go.mod`), named by
   their `package` clause, and `.` dot imports;
-- **PHP:** functions in a file pulled in with `require` / `include` (`_once` too) of a literal path;
+- **PHP:** functions in a file pulled in with `require` / `include` (`_once` too) of a literal path, and classes and
+  functions Composer autoloads (`use App\Pinger;` then `new Pinger($h)` or `Pinger::run($h)`, `use function`) through
+  the composer.json PSR-4 / PSR-0 map and autoload `files`, each composer.json of a monorepo on its own;
 - **Ruby:** methods in a file pulled in with `require_relative`, with or without brackets (`run_ping h`);
 - **C#:** a static helper in another project file named by its type (`Svc.Wrap(h)`, `App.Svc.Wrap(h)`) or brought in
   with `using static`, from controllers and minimal-API lambdas, a method on an injected field, property or constructor
@@ -341,8 +363,20 @@ Composer autoloader, are not listed). A chain past 2 file hops, or past the scan
 16 MB), is listed as over_budget. A class from another file whose constructor (`constructor`, `__init__`,
 `__construct`) only stores values is inert; one whose constructor makes calls is followed like a helper. A type of the
 same name never hides a value. Library imports are not followed. Not followed across files yet: Java / Kotlin
-same-package classes, PHP classes autoloaded through composer.json PSR-4, Rust modules, and
-method calls on an instance created in the handler (`repo = new Repo(); repo.find(id)`).
+same-package classes, Rust modules and method calls on an instance created in the handler
+(`repo = new Repo(); repo.find(id)`).
+
+Known gaps (0.2.11):
+- **PHP names in another case.** PHP matches class, function and method names in any case; XWatch matches them
+  exactly, so `new pinger($h)`, `Run_Ping($h)` or `PINGER::Run($h)` for a `class Pinger` / `function run_ping` is
+  not followed.
+- **Python constructors through a base in another file.** `super().__init__(..)` into a base class defined in
+  another project file, and `__post_init__` / `__new__`, are not followed.
+- **Composer vendor edge cases.** A stray `composer.json` inside a project folder (for example `app/composer.json`)
+  makes `app/vendor/` count as Composer's vendor folder, so it is not read. PHP files in a `vendor` folder that is
+  not Composer's count toward the 4,000-file PHP read cap. In a project with more than 256 autoload `files`
+  entries, a helper that takes no arguments and is defined past the 256th entry is quiet (one that is passed
+  request input is listed as over_budget).
 
 ## Add it to your coding agent
 
@@ -516,8 +550,8 @@ In CI, start it in the job, call `scan_changes` on the checked-out repo, and fai
 ## Send results to your security tools
 
 `xwatch check` and `xwatch scan` can also write their results as files in the formats security teams already use.
-XWatch **only writes files**: it has no cloud SDK, makes no cloud call and never holds cloud credentials. The upload
-is one line of your own cloud CLI, run by you or your CI job with your own login.
+By default XWatch **only writes files**: it has no cloud SDK, makes no cloud call and reads no cloud credentials. The upload
+is one line of your own cloud CLI, run by you or your CI job with your own login, or the opt-in `--upload` below.
 
 ```bash
 xwatch check --format sarif,asff,ocsf,scc,sentinel --out "$RUNNER_TEMP/xwatch" \
@@ -557,10 +591,9 @@ and when one workflow scans several checkouts. Two findings with the same rule a
 in line order, so adding a third one above them moves the numbers (no copies appear; an alert's history can move to its
 neighbour).
 
-**Fixed results are not closed yet.** XWatch keeps no state between runs: a finding that is gone is simply not written
-again. GitHub code scanning closes it by itself; AWS Security Hub and Google SCC keep it `ACTIVE` until you archive it
-there (planned: remember the previous ids in `--out` and write `ARCHIVED` / `INACTIVE` for the ones that vanished).
-For the same reason `CreatedAt` (ASFF) and `eventTime` (SCC) are the time of this run, not the first time it was seen.
+**Fixed results in the files.** XWatch keeps no state between runs: a finding that is gone is simply not written
+again. GitHub code scanning closes it by itself; with the files alone, AWS Security Hub and Google SCC keep it `ACTIVE`
+until you archive it there. `--upload` (below) closes them for you. For the same reason `CreatedAt` (ASFF) and `eventTime` (SCC) are the time of this run, not the first time it was seen.
 `--out` must be yours and not writable by other users (an existing shared directory such as `/tmp/x` with mode 0777 is
 refused, so nobody else can add a file the upload loop would send; Windows has no such check).
 `--out` must be outside the scanned repo, like `--sarif`. Cloud ids are never guessed: ASFF needs `--asff-account` and
@@ -568,6 +601,53 @@ refused, so nobody else can add a file the upload loop would send; Windows has n
 `aws-cn`, `aws-us-gov` and `aws-eusc` included, and a `--asff-partition` that does not match it is refused;
 `--asff-product-arn` for your own product ARN, in the same partition and region), SCC needs `--scc-source` (or `XWATCH_SCC_SOURCE`;
 `--scc-resource` to attach findings to one resource).
+
+### Direct upload (opt-in): `--upload securityhub,scc`
+
+Add `--upload securityhub` (needs `--format asff`) and/or `--upload scc` (needs `--format scc`) and XWatch sends the
+same records itself, with **your own** cloud login, to that cloud's own endpoint only. Without the flag nothing is
+sent anywhere. Login, read only when `--upload` is given:
+
+- **AWS:** `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`; this is what
+  `aws-actions/configure-aws-credentials` sets), else static keys for `AWS_PROFILE` in `~/.aws/credentials` / `~/.aws/config`.
+  SSO, `credential_process`, assumed roles and instance or container roles are not read directly: run
+  `eval "$(aws configure export-credentials --format env)"` first. Needs `securityhub:BatchImportFindings` and
+  `securityhub:GetFindings`. Partitions `aws`, `aws-us-gov` and `aws-cn` (`aws-eusc`: files only for now).
+- **Google:** `GOOGLE_OAUTH_ACCESS_TOKEN` (e.g. `"$(gcloud auth print-access-token)"`), else the application default
+  credentials file of type `service_account` or `authorized_user`. Workload identity (`external_account`) files: pass a
+  token instead. Needs permission to update and list findings in that source.
+
+```bash
+xwatch check --format asff,scc --out "$RUNNER_TEMP/xwatch" --upload securityhub,scc \
+  --asff-account 123456789012 --asff-region eu-west-1 --scc-source organizations/123/sources/456
+```
+
+Security Hub gets `BatchImportFindings` calls of 1-100 findings; SCC gets one `findings.patch` per finding. Every
+finding that is refused is named and the run exits 2, never a quiet success.
+
+**Closing fixed findings.** After the upload, `xwatch check --upload` lists the cloud's open findings for **this repo
+and this kind of run** (each record carries `xwatch/repo` and `xwatch/run`) and closes the ones this run no longer
+reports: Security Hub `RecordState` `ARCHIVED`, SCC state `INACTIVE`. Nothing is kept on disk, so it works on fresh CI
+runners. It errs on the side of leaving a finding open, never of hiding a real one:
+
+- closing happens **only on your default branch**: on GitHub Actions when `GITHUB_REF` is the event's default branch,
+  on GitLab when `CI_COMMIT_BRANCH` is `CI_DEFAULT_BRANCH`. Anywhere else (another CI, a local run) pass `--close-fixed`
+  on the default branch's full run. A pull-request or merge-request run **never** closes anything, not even with
+  `--close-fixed`: record Ids carry no branch, so a branch that deletes a vulnerable file would otherwise close the real
+  finding until the next default-branch run. On GitHub Actions only a `push`, `schedule` or `workflow_dispatch` run may
+  close (GitLab: a `push`, `schedule` or `web` pipeline), and only when the scanned repo's HEAD is the run's commit
+  (`GITHUB_SHA` / `CI_COMMIT_SHA`); `workflow_run`, `issue_comment`, `merge_group`, `external_pull_request_event` and
+  any other event never close, not even with `--close-fixed`;
+- `xwatch scan --upload` never closes anything (a scan reads only the changed paths), and neither does `--only-proven`;
+- nothing is closed when any finding of this run failed to import, when the run checked no routes, or when the AI
+  surface reader failed or stopped at a cap;
+- a finding stays open when its file is "Not assessed" (or not understood by the AI reader) in this run, or when it
+  came from the brain and this run was offline.
+
+Tested against local stand-ins of both APIs (request shapes, signing, batching, closing); not yet against a live
+account.
+
+### Upload with your own CLI
 
 The uploads below are **setup shown for** each cloud, not tested by us (we have no accounts there yet):
 
