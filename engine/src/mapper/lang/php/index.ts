@@ -48,10 +48,12 @@ interface ClassInfo { pf: PhpFile; name: string; fqcn: string; parent: string | 
 function indexFile(f: RepoFile, classes: ClassInfo[], broken: string[]): PhpFile {
   const src = preparePhp(f.text);
   const m = src.masked;
-  const ns = /\bnamespace\s+([\w\\]{1,300})\s*[;{]/.exec(m)?.[1] ?? "";
+  // W11G-3 (list item 51): PHP keywords ignore case (`NAMESPACE`, `USE`, `AS`, `CLASS`, `EXTENDS`, `FUNCTION`); only the
+  // keywords: these patterns hold no literal names, so no class / function name is folded (list item 52 stays parked)
+  const ns = /\bnamespace\s+([\w\\]{1,300})\s*[;{]/i.exec(m)?.[1] ?? "";
   const uses = new Map<string, string>();
   const useList: string[] = [];
-  for (const u of m.matchAll(/^[ \t]*use[ \t]+\\?([\w\\]{1,300})(?:[ \t]+as[ \t]+(\w{1,100}))?[ \t]*;/gm)) {
+  for (const u of m.matchAll(/^[ \t]*use[ \t]+\\?([\w\\]{1,300})(?:[ \t]+as[ \t]+(\w{1,100}))?[ \t]*;/gim)) {
     uses.set(u[2] ?? u[1].split("\\").pop()!, u[1]);
     useList.push(u[1]);
   }
@@ -59,20 +61,20 @@ function indexFile(f: RepoFile, classes: ClassInfo[], broken: string[]): PhpFile
   for (const a of m.matchAll(/#\[/g)) { const c = closeOf(src, a.index! + 1); if (c > 0) attrEnd.set(c, a.index!); }
   const pf: PhpFile = { path: f.path, src, ns, uses, useList, attrEnd };
   if (src.unbalanced) { broken.push(f.path); return pf; }
-  for (const c of m.matchAll(/\b(?:class|trait)[ \t\n]+(\w{1,100})/g)) {
+  for (const c of m.matchAll(/\b(?:class|trait)[ \t\n]+(\w{1,100})/gi)) {
     const at = c.index!;
     if (at >= 2 && (m.slice(at - 2, at) === "::" || m.slice(at - 2, at) === "->")) continue;
-    if (c[1] === "extends" || c[1] === "implements") continue;
+    if (/^(?:extends|implements)$/i.test(c[1])) continue;
     let brace = -1;
     for (let k = at + c[0].length; k < m.length && k < at + 1000; k++) { if (m[k] === "{") { brace = k; break; } if (m[k] === ";") break; }
     if (brace < 0) continue;
     const end = closeOf(src, brace);
     if (end < 0) continue;
     const header = m.slice(at + c[0].length, brace);
-    const parent = /\bextends\s+\\?([\w\\]{1,300})/.exec(header)?.[1] ?? null;
+    const parent = /\bextends\s+\\?([\w\\]{1,300})/i.exec(header)?.[1] ?? null;
     const methods = new Map<string, MethodInfo>();
     let last = brace;
-    const re = /\bfunction\s+&?\s*(\w{1,100})\s*\(/g;
+    const re = /\bfunction\s+&?\s*(\w{1,100})\s*\(/gi;
     re.lastIndex = brace;
     for (let fm = re.exec(m); fm && fm.index < end; fm = re.exec(m)) {
       if (fm.index < last) continue;
@@ -594,7 +596,7 @@ export function mapPhp(files: RepoFile[]): PhpMapResult {
       if (!s) return null;
       const t = slice(pf, s);
       const lead = t.length - t.trimStart().length;
-      if (/^\s*(?:static\s+)?(?:function|fn)\b/.test(t)) {
+      if (/^\s*(?:static\s+)?(?:function|fn)\b/i.test(t)) {
         const p = m0(pf.src.masked, s.start + lead, s.end, "(");
         return { pf, code: pf.src.code.slice(s.start, s.end), masked: t, params: p >= 0 ? { start: p, end: closeOf(pf.src, p) } : null, cls: null, routed: null, method: null, key: `${pf.path}#${s.start}` };
       }
@@ -736,7 +738,7 @@ export function mapPhp(files: RepoFile[]): PhpMapResult {
         // nesting past MAX_DEPTH is listed, never walked (deep nesting would otherwise exhaust the stack)
         if (ctx.depth >= MAX_DEPTH) { cover(pf.path, line, "mount_unresolved"); return; }
         const bt = slice(pf, body);
-        if (/^\s*(?:static\s+)?function\b/.test(bt)) {
+        if (/^\s*(?:static\s+)?function\b/i.test(bt)) {
           const p = m0(pf.src.masked, body.start, body.end, "(");
           const pc = p >= 0 ? closeOf(pf.src, p) : -1;
           const brace = pc >= 0 ? m0(pf.src.masked, pc, body.end, "{") : -1;
