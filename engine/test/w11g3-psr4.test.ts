@@ -31,15 +31,15 @@ const FILES = { ...PSR4, files: ["app/helpers.php"] };
 test("W11G-3 (a) item 50: PHP classes and functions reached through Composer's autoloader are followed (they were silent)", async (t) => {
   await t.test("new Pinger($h) via use", () => assert.deepEqual(at(mapFiles([comp(), route("use App\\Pinger;", "(new Pinger($h))"), pinger()])), HIT));
   await t.test("Pinger::run($h) via use", () => assert.deepEqual(at(mapFiles([comp(), route("use App\\Pinger;", "Pinger::run($h)"), pinger()])), HIT));
-  // known gap (W11G-5, PARKED from PR #46: autoload `files` support, XWATCH-0.2.10-LIST item 55); equals origin/main
-  await t.test("use function App\\run_ping (autoload files; known gap, list 55)", () => assert.notDeepEqual(at(mapFiles([comp(FILES), route("use function App\\run_ping;", "run_ping($h)"), helpers()])), HIT));
+  // W12C (list 55): autoload `files` support is back (was a known gap, PARKED from PR #46)
+  await t.test("use function App\\run_ping (autoload files; list 55, W12C)", () => assert.deepEqual(at(mapFiles([comp(FILES), route("use function App\\run_ping;", "run_ping($h)"), helpers()])), HIT));
   await t.test("aliased use X as Y", () => assert.deepEqual(at(mapFiles([comp(), route("use App\\Pinger as P;", "(new P($h))"), pinger()])), HIT));
   await t.test("aliased static P::run", () => assert.deepEqual(at(mapFiles([comp(), route("use App\\Pinger as P;", "P::run($h)"), pinger()])), HIT));
   await t.test("group use App\\{Pinger, Mailer}", () => assert.deepEqual(at(mapFiles([comp(), route("use App\\{Pinger, Mailer};", "Pinger::run($h)"), pinger()])), HIT));
-  // known gap (W11G-5, PARKED from PR #46: autoload `files` support, XWATCH-0.2.10-LIST item 55); equals origin/main
-  await t.test("mixed group with a function (known gap, list 55)", () => assert.notDeepEqual(at(mapFiles([comp(FILES), route("use App\\{Pinger, function run_ping};", "run_ping($h)"), helpers()])), HIT));
-  // known gap (W11G-5, PARKED from PR #46: autoload `files` support, XWATCH-0.2.10-LIST item 55); equals origin/main
-  await t.test("aliased use function (known gap, list 55)", () => assert.notDeepEqual(at(mapFiles([comp(FILES), route("use function App\\run_ping as rp;", "rp($h)"), helpers()])), HIT));
+  // W12C (list 55): autoload `files` support is back (was a known gap, PARKED from PR #46)
+  await t.test("mixed group with a function (list 55, W12C)", () => assert.deepEqual(at(mapFiles([comp(FILES), route("use App\\{Pinger, function run_ping};", "run_ping($h)"), helpers()])), HIT));
+  // W12C (list 55): autoload `files` support is back (was a known gap, PARKED from PR #46)
+  await t.test("aliased use function (list 55, W12C)", () => assert.deepEqual(at(mapFiles([comp(FILES), route("use function App\\run_ping as rp;", "rp($h)"), helpers()])), HIT));
   await t.test("fully qualified new \\App\\Pinger($h)", () => assert.deepEqual(at(mapFiles([comp(), route("", "(new \\App\\Pinger($h))"), pinger()])), HIT));
   await t.test("fully qualified \\App\\Pinger::run($h)", () => assert.deepEqual(at(mapFiles([comp(), route("", "\\App\\Pinger::run($h)"), pinger()])), HIT));
   await t.test("unqualified class of the file's own namespace", () => assert.deepEqual(at(mapFiles([comp(), route("", "(new Pinger($h))", "namespace App;\n"), pinger()])), HIT));
@@ -60,10 +60,10 @@ test("W11G-3 (a) item 50: an autoloaded name that cannot be placed or read is li
   await t.test("truncated listing, file absent", () => assert.deepEqual(at(mapFiles([comp(), route("use App\\Pinger;", "(new Pinger($h))")], [], true)), LISTED));
   await t.test("unparsable composer.json", () => assert.deepEqual(at(mapFiles([{ path: "composer.json", text: "{ nope" }, route("use App\\Pinger;", "(new Pinger($h))"), pinger()])), LISTED));
   await t.test("prefix matches only in another case (never folded)", () => assert.deepEqual(at(mapFiles([comp(), route("use app\\Pinger;", "(new Pinger($h))"), pinger()])), LISTED));
-  // known gap (W11G-5, PARKED from PR #46: autoload `files` support, XWATCH-0.2.10-LIST item 55); equals origin/main
-  await t.test("use function not in autoload files (known gap, list 55)", () => assert.notDeepEqual(at(mapFiles([comp(), route("use function App\\run_ping;", "run_ping($h)"), helpers()])), LISTED));
-  // known gap (W11G-5, PARKED from PR #46: autoload `files` support, XWATCH-0.2.10-LIST item 55); equals origin/main
-  await t.test("function file skipped (known gap, list 55)", () => assert.notDeepEqual(at(mapFiles([comp(FILES), route("use function App\\run_ping;", "run_ping($h)")], [{ path: "app/helpers.php", reason: "file_too_large" }])), LISTED));
+  // W12C (list 55): autoload `files` support is back (was a known gap, PARKED from PR #46)
+  await t.test("use function not in autoload files (list 55, W12C)", () => assert.deepEqual(at(mapFiles([comp(), route("use function App\\run_ping;", "run_ping($h)"), helpers()])), LISTED));
+  // W12C (list 55): autoload `files` support is back (was a known gap, PARKED from PR #46)
+  await t.test("function file skipped (list 55, W12C)", () => assert.deepEqual(at(mapFiles([comp(FILES), route("use function App\\run_ping;", "run_ping($h)")], [{ path: "app/helpers.php", reason: "file_too_large" }])), LISTED));
   await t.test("over the cross-file budget", () => {
     const fill = Array.from({ length: 260 }, (_, i) => php(`app/F${i}.php`, "App", `class F${i} { public static function go($h) { return 1; } }`));
     const calls = fill.map((_, i) => `\\App\\F${i}::go($h)`).join(" . ") + " . Pinger::run($h)";

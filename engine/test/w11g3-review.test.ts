@@ -70,12 +70,12 @@ test("W11G-4 AUTO-SEC 11: a `files` entry declaring the short name in another na
   const fs = (files: string, ns: string, call = "(new Pinger($h))") => [comp({ ...PSR4, files: ["lib/f.php"] }), route("use App\\Pinger;", call), pinger(files, "lib/f.php", ns)];
   await t.test("harmless Other\\Pinger in files, App\\Pinger nowhere: listed", () => assert.deepEqual(at(mapFiles(fs(SAFE, "Other"))), LISTED));
   await t.test("quiet twin: constant argument", () => assert.deepEqual(at(mapFiles(fs(SAFE, "Other", "(new Pinger('x'))"))), QUIET));
-  // known gap (W11G-5, PARKED from PR #46: autoload `files` support, XWATCH-0.2.10-LIST item 55); equals origin/main (listed, not quiet)
-  await t.test("FQCN match: SAFE App\\Pinger in files (known gap, list 55)", () => assert.notDeepEqual(at(mapFiles(fs(SAFE, "App"))), QUIET));
-  // known gap (W11G-5, PARKED from PR #46: autoload `files` support, XWATCH-0.2.10-LIST item 55); equals origin/main (listed, not quiet)
-  await t.test("FQCN match: BAD App\\Pinger in files (known gap, list 55)", () => assert.notDeepEqual(at(mapFiles(fs(BAD, "App"))), HIT));
-  // known gap (W11G-5, PARKED from PR #46: autoload `files` support, XWATCH-0.2.10-LIST item 55); equals origin/main
-  await t.test("harmless Other\\run in files, App\\run nowhere (known gap, list 55)", () => assert.notDeepEqual(at(mapFiles([comp({ ...PSR4, files: ["lib/f.php"] }), route("use function App\\run;", "run($h)"), php("lib/f.php", "Other", FN_SAFE)])), LISTED));
+  // W12C (list 55): a class found only in an autoload `files` entry is followed, and the call stays listed as on origin/main
+  // (the autoload map cannot place it): never a new quiet vs main
+  await t.test("FQCN match: SAFE App\\Pinger in files (list 55, W12C: listed as on main)", () => assert.deepEqual(at(mapFiles(fs(SAFE, "App"))), LISTED));
+  await t.test("FQCN match: BAD App\\Pinger in files (list 55, W12C: followed + listed)", () => assert.deepEqual(at(mapFiles(fs(BAD, "App"))), { kinds: ["cmd_injection"], skipped: ["calls_unread"] }));
+  // W12C (list 55): functions in autoload `files` are searched again; one defined only in another namespace is listed
+  await t.test("harmless Other\\run in files, App\\run nowhere (list 55, W12C)", () => assert.deepEqual(at(mapFiles([comp({ ...PSR4, files: ["lib/f.php"] }), route("use function App\\run;", "run($h)"), php("lib/f.php", "Other", FN_SAFE)])), LISTED));
   await t.test("FQCN match: SAFE App\\run in files", () => assert.deepEqual(at(mapFiles([comp({ ...PSR4, files: ["lib/f.php"] }), route("use function App\\run;", "run($h)"), php("lib/f.php", "App", FN_SAFE)])), QUIET));
 });
 

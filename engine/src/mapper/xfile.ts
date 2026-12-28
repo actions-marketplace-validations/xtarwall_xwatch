@@ -22,13 +22,17 @@
  * (`express`, `subprocess`, `requests`) stays undefined: unchanged behaviour.
  */
 import { builtinModules } from "node:module";
-import { definesName, type HelperFile, type SinkLang, type XLink } from "./sinks.ts";
+import { definesName, type HelperFile, type SinkLang, type XLink, type XMiss } from "./sinks.ts";
 import { PHP_BUILTIN_CLASSES } from "./php-builtins.gen.ts";
 import { cutComment, isBuiltin, manifestLines, PY_STDLIB } from "./builtins.ts";
 import { prepareCs } from "./lang/dotnet/source.ts";
+import { composerVendorRoots, hasVendorSegment, inVendorRoots } from "./vendor.ts";
 
 /** foreign files one scan may prepare for cross-file following, and their total size: past either, listed. */
 export const MAX_XFILES = 256, MAX_XBYTES = 16 * 1024 * 1024;
+/** W12C (list 55): the work all PHP autoload `files` searches of one scan may spend (their own budget: the shared one, and the
+ *  file / byte counters, are restored after each search) */
+const MAX_XWORK_FILES = 4 * 1024 * 1024;
 /** XW33C item 4: the linker's own work budget: each file's declared-name pass costs its length, each file or target a
  *  lookup visits costs 1. Once spent, a lookup is "over_budget" (listed when the call carries input). */
 export const MAX_XWORK = MAX_XBYTES + 4 * 1024 * 1024;
@@ -104,7 +108,7 @@ type Target = { path: string; name: string };
  *  nowhere else (and not a language built-in) is then "unresolved", never silently a library call. */
 /** phpUses / phpNamespaced (XW39, 0.2.10 item 5): every `use` of a PHP file (lower-case local name -> fully qualified
  *  name) and whether the file declares a namespace: a base class is resolved the way PHP resolves it */
-interface Links { bare: Map<string, Target[] | "unresolved">; ns: Map<string, string[] | "unresolved">; star: string[]; siblings: string[]; nsNames: Set<string>; unresolvedStar: boolean; libNames: Set<string>; phpUses: Map<string, string>; phpNamespaced: boolean; unknownNames: Set<string>; phpUseBad: boolean; phpCls: Map<string, string[]>; phpFn: Map<string, string[]>; phpFileNs: string; phpNsAll: string[]; phpUsesExact: Set<string>; phpFnLower: Set<string>; phpOwnClasses: Set<string> }
+interface Links { bare: Map<string, Target[] | "unresolved">; ns: Map<string, string[] | "unresolved">; star: string[]; siblings: string[]; nsNames: Set<string>; unresolvedStar: boolean; libNames: Set<string>; phpUses: Map<string, string>; phpNamespaced: boolean; unknownNames: Set<string>; phpUseBad: boolean; phpCls: Map<string, string[]>; phpFn: Map<string, string[]>; phpFileNs: string; phpNsAll: string[]; phpUsesExact: Set<string>; phpFnLower: Set<string>; phpCaseOnly: Set<string>; phpOwnClasses: Set<string> }
 
 /** XW39: the built-in name tables live in builtins.ts (a leaf module: sinks.ts reads them too, with no import cycle) */
 export { isBuiltin };
@@ -365,11 +369,31 @@ export function pyManifestSpecs(kind: string, t: string, add: (s: string) => voi
   tomlRequirements(t, add);
 }
 
+/** W12C-2 (AUTO-SEC-W12C 3, REVIEW-XW-PR47 MEDIUM): the FUNCTIONS a PHP file declares (exact case), never a method: a named
+ *  `function NAME(` with no class / trait / interface / enum body open around it (one pass over the masked text; a function
+ *  inside `if (!function_exists(..)) { }`, a namespace block or another function body is still a function). A brace opens a
+ *  class-like body when its statement (the text since the last `;` `{` `}`) holds one of those keywords: a doubtful brace is
+ *  taken for a class (a function read as a method only keeps a call listed, never quiet). */
+export function phpFunctions(m: string): Set<string> {
+  const out = new Set<string>();
+  const stack: boolean[] = [];
+  let inClass = 0, stmt = 0;
+  const FN = /(?<![\w$:>])function[ \t\r\n]+&?[ \t\r\n]*([A-Za-z_]\w*)[ \t\r\n]*\(/giy;
+  const CLASSY = /(?<![\w$:>\\])(?:class|trait|interface|enum)(?![\w$])/i;
+  for (let i = 0; i < m.length; i++) {
+    const c = m[i];
+    if (c === "{") { const k = CLASSY.test(m.slice(stmt, i)); stack.push(k); if (k) inClass++; stmt = i + 1; }
+    else if (c === "}") { if (stack.pop()) inClass--; stmt = i + 1; }
+    else if (c === ";") stmt = i + 1;
+    else if ((c === "f" || c === "F") && inClass === 0) { FN.lastIndex = i; const x = FN.exec(m); if (x) out.add(x[1]); }
+  }
+  return out;
+}
 export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => string | undefined, prepared: (p: string, lang: SinkLang) => HelperFile | undefined, budget = MAX_XWORK, missing: { paths?: readonly string[]; truncated?: boolean } = {}): Linker {
   /** XW39B (review XW39 2): project files never read (the reader's caps / size limit / links) and a truncated listing */
   const skippedPaths = missing.paths ?? [], truncated = missing.truncated === true;
   const baseOf = (p: string) => p.slice(p.lastIndexOf("/") + 1);
-  let files = 0, bytes = 0, work = budget;
+  let files = 0, bytes = 0, work = budget, afWork = MAX_XWORK_FILES;
   const seenForeign = new Set<string>();
   /** a foreign file for the follower: counted against the scan budget the first time it is read */
   const open = (p: string, lang: SinkLang): HelperFile | "unresolved" | "over_budget" => {
@@ -711,24 +735,35 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
    *  composer.json that could not be read (skipped, past the work budget, unparsable): its map is unknown */
   let phpNsInfo: { project: PfxTrie; lib: PfxTrie; vendors: Set<string>; partial: boolean; unscanned: Set<string>; skippedOwn: boolean; psr: PsrEntry[]; files: string[]; psrBroken: boolean; classmap: boolean } | null = null;
   const pfx = (k: string) => { const t = k.replace(/^\\+/, "").toLowerCase(); return t && !t.endsWith("\\") ? `${t}\\` : t; };
+  /** W12C (list 51, REVIEW-XW-PR45 LOW): Composer's vendor folder, anchored: `<folder of a composer.json>/vendor/` plus the
+   *  root `vendor/` (a subset of main's `(^|/)vendor/`: never quieter; `config.vendor-dir` is not read, so such a folder is
+   *  still project code, as on main). A project folder named vendor anywhere else (`app/vendor/helpers.php`) is
+   *  project code: skipped, it voids the lock prefixes and lists, as any other project file. Was quiet */
+  // W12C-2 (AUTO-SEC-W12C 5): the same anchored rule as the reader (vendor.ts, shared with files.ts), over the read AND the
+  // skipped paths (a skipped package composer.json still makes its vendor folder Composer's, as in the reader)
+  let vendorRoots: string[] | null = null;
+  const isVendor = (p: string): boolean => inVendorRoots(p, (vendorRoots ??= composerVendorRoots([...paths, ...skippedPaths])));
   const phpNs = () => {
     if (phpNsInfo) return phpNsInfo;
     // XW39B (review XW39 2, 3): `unscanned` holds the lower-case basenames of project .php files whose `namespace` line was
     // never read (skipped by the reader, past the cap or the budget, unreadable)
-    const info = (phpNsInfo = { project: new PfxTrie(), lib: new PfxTrie(), vendors: new Set<string>(), partial: truncated, unscanned: new Set<string>(), skippedOwn: truncated, psr: [] as PsrEntry[], files: [] as string[], classmap: false, psrBroken: skippedPaths.some((p) => /(^|\/)composer\.json$/.test(p) && !/(^|\/)vendor\//.test(p)) });
+    const info = (phpNsInfo = { project: new PfxTrie(), lib: new PfxTrie(), vendors: new Set<string>(), partial: truncated, unscanned: new Set<string>(), skippedOwn: truncated, psr: [] as PsrEntry[], files: [] as string[], classmap: false, psrBroken: skippedPaths.some((p) => /(^|\/)composer\.json$/.test(p) && !hasVendorSegment(p)) });
     // W11G (list item 14, decided): a project .php file the reader never read (outside vendor/) may declare any
     // namespace under any file name (`lib/helpers.php` holding `namespace Evil; class Base`): composer.lock prefixes then
     // carry no weight. Files the namespace scan passed over for its cap or budget keep the basename rule (their text
     // exists; voiding the lock for every app over the scan cap would list every framework base)
     // W11G-2 (c) (AUTO-SEC 3): a truncated listing certainly hides project files: the same rule (`skippedOwn: truncated`,
     // like item 15's Python rule for declared requirements). Was quiet
-    for (const p of skippedPaths) if (p.endsWith(".php")) { info.partial = true; info.unscanned.add(baseOf(p).toLowerCase()); if (!/(^|\/)vendor\//.test(p)) info.skippedOwn = true; }
+    for (const p of skippedPaths) if (p.endsWith(".php")) { info.partial = true; info.unscanned.add(baseOf(p).toLowerCase()); if (!isVendor(p)) info.skippedOwn = true; }
     const keys = (sec: unknown, out: PfxTrie) => { for (const kind of ["psr-4", "psr-0"]) { const o = (sec as Record<string, unknown> | null | undefined)?.[kind]; if (o && typeof o === "object") for (const k of Object.keys(o)) { const t = pfx(k); if (t) out.add(t); } } };
     // W11G-3 (c) (list item 8): the `namespace` scan has its own file and byte counters (MAX_XFILES / MAX_XBYTES): it no
     // longer spends the linker's work budget, so a big repo's later cross-file reads are not over_budget for it
     let n = 0, nsBytes = 0;
     for (const p of paths) {
-      if (/(^|\/)vendor\//.test(p)) continue;
+      if (isVendor(p)) continue;
+      // W12C-2 (AUTO-SEC-W12C 5): a composer.json / composer.lock inside ANY folder named vendor (a copied package's manifest,
+      // `app/vendor/acme/composer.lock`) is no library evidence and no autoload map (as on main); own .php there is scanned
+      if (/(^|\/)composer\.(json|lock)$/.test(p) && hasVendorSegment(p)) continue;
       if (p === "composer.json" || p.endsWith("/composer.json")) {
         // XW39C (review PR42 M3): each composer file's text is charged to the work budget; a composer.json past it may
         // hold project namespaces: the project list is then partial (no vendor heuristics)
@@ -842,7 +877,7 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   };
 
   function parse(hf: HelperFile, path: string, lang: SinkLang): Links {
-    const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set(), unresolvedStar: false, libNames: new Set(), phpUses: new Map(), phpNamespaced: false, unknownNames: new Set(), phpUseBad: false, phpCls: new Map(), phpFn: new Map(), phpFileNs: "", phpNsAll: [], phpUsesExact: new Set(), phpFnLower: new Set(), phpOwnClasses: new Set() };
+    const L: Links = { bare: new Map(), ns: new Map(), star: [], siblings: [], nsNames: new Set(), unresolvedStar: false, libNames: new Set(), phpUses: new Map(), phpNamespaced: false, unknownNames: new Set(), phpUseBad: false, phpCls: new Map(), phpFn: new Map(), phpFileNs: "", phpNsAll: [], phpUsesExact: new Set(), phpFnLower: new Set(), phpCaseOnly: new Set(), phpOwnClasses: new Set() };
     const { code, masked } = hf;
     const addBare = (local: string, t: Target[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*$/.test(local)) { L.bare.set(local, t); L.nsNames.add(local); } };
     const addNs = (local: string, t: string[] | "unresolved") => { if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(local)) { L.ns.set(local, t); L.nsNames.add(local); } };
@@ -979,7 +1014,12 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         const f = [join(dirOf(path), rel), norm(rel)].find((p) => p !== null && paths.has(p));
         if (f) L.siblings.push(f);
         // XW33 item 2: a project file that cannot be read (never Composer's vendor/ autoloader: a library)
-        else if (!/(^|\/)vendor\/|autoload/.test(rel)) L.unresolvedStar = true;
+        // W12C-2 (AUTO-SEC-W12C 5): Composer's vendor folder by the anchored rule (vendor.ts): a skipped or missing
+        // `app/vendor/helpers.php` is project code that cannot be read (was: any path with vendor/ in it, quiet)
+        else if (!/autoload/.test(rel)) {
+          const rp = join(dirOf(path), rel);
+          if (!(rp !== null ? isVendor(rp) : /(^|\/)vendor\//.test(rel))) L.unresolvedStar = true;
+        }
       }
       // XW37B (review item 1) + XW37C (item 5): `use Vendor\Pkg\Base;` names a library class only on positive evidence
       // (phpLib): a base class imported so runs library code, never listed. Any other namespace (a project namespace, or
@@ -1000,7 +1040,9 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
       const bindPhp = (map: Map<string, string[]>, local: string, fq: string) => {
         const g = fq.replace(/^\\+/, ""); const l = map.get(local);
         if (!l) map.set(local, [g]);
-        else if (!l.includes(g) && l.length < PHP_BIND_CAP) l.push(g);
+        // W12C (list 55): past the cap the short name is marked (phpCaseOnly): it keeps its own reading (the pool, the names
+        // bound so far) and is listed too when the call carries input, never answered "unresolved" in place of the pool
+        else if (!l.includes(g)) { if (l.length >= PHP_BIND_CAP) L.phpCaseOnly.add(`${map === L.phpCls ? "class" : ""}\0${local}`); else l.push(g); }
       };
       const one = (fq: string, alias?: string) => {
         const local = alias ?? fq.split("\\").pop()!;
@@ -1089,7 +1131,9 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
           // 55): it no longer marks the short name "unresolved" for the whole file (REVIEW-XW-PR46-R2 R2)
           const nsKw = h.toLowerCase() === "namespace";
           const u = nsKw ? L.phpFileNs : L.phpUsesExact.has(h) ? L.phpUses.get(h.toLowerCase()) : undefined;
-          if (u === undefined && !nsKw && L.phpUses.has(h.toLowerCase())) continue;
+          // W12C (list 55): it marks the short name (phpCaseOnly: its own reading is kept, the call is listed too when it
+          // carries input), never "unresolved" in place of the pool
+          if (u === undefined && !nsKw && L.phpUses.has(h.toLowerCase())) { L.phpCaseOnly.add(`${m[1] || m[3] === "::" ? "class" : ""}\0${n.slice(n.lastIndexOf("\\") + 1)}`); continue; }
           // W11G-4 (AUTO-SEC 12-15): a file of several namespaces is listed whole by phpAuto (each call's section is not
           // tracked): nothing is bound here (no per-namespace expansion to charge)
           if (L.phpNsAll.length > 1) { const mp = m[1] || m[3] === "::" ? L.phpCls : L.phpFn, sn = n.slice(n.lastIndexOf("\\") + 1); if (!mp.has(sn)) mp.set(sn, [n]); continue; } // AUTO-SEC 19: the short name once
@@ -1196,14 +1240,14 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
   };
   /** W11G-4 (AUTO-SEC 11): what a PHP file opened for an autoload match declares: its namespaces (phpNamespaces) and its
    *  class-like names (class / trait / interface / enum, exact case), read once per file and charged to the work budget */
-  const phpDeclCache = new WeakMap<HelperFile, { ns: string[]; classes: Set<string> }>();
-  const phpDecl = (f: HelperFile): { ns: string[]; classes: Set<string> } => {
+  const phpDeclCache = new WeakMap<HelperFile, { ns: string[]; classes: Set<string>; fns: Set<string> }>();
+  const phpDecl = (f: HelperFile): { ns: string[]; classes: Set<string>; fns: Set<string> } => {
     let d = phpDeclCache.get(f);
     if (!d) {
       work -= f.masked.length;
       const classes = new Set<string>();
       for (const m of f.masked.matchAll(/(?<![\w$:>])(?:class|trait|interface|enum)[ \t\r\n]+([A-Za-z_]\w*)/gi)) classes.add(m[1]);
-      phpDeclCache.set(f, (d = { ns: phpNamespaces(f.masked), classes }));
+      phpDeclCache.set(f, (d = { ns: phpNamespaces(f.masked), classes, fns: phpFunctions(f.masked) }));
     }
     return d;
   };
@@ -1278,12 +1322,18 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         }
         return out;
       };
+      /** W12C (list 54): targets that are followed AND listed when the call carries input (a fresh array: links are cached) */
+      const mark = (t: { file: HelperFile; name: string }[], m: XMiss): XLink => Object.assign([...t], { unres: (t as { unres?: XMiss }).unres ?? m });
+      /** W12C (list 55): a PHP name phpCaseOnly marks (past PHP_BIND_CAP qualified names, or a qualified head that matches a
+       *  `use` only in another case) keeps its own reading and is listed too when the call carries input */
+      const caseOnly = (v: XLink | undefined): XLink | undefined => v === undefined ? "unresolved" : typeof v === "string" ? v : mark(v, "unresolved");
       // cached per name: each import is resolved once per file (a handler with many calls stays linear)
       const cache = new Map<string, XLink | undefined>();
       hf.link = (name: string, ns?: string, kind?: "class"): XLink | undefined => {
         const k = `${kind ?? ""}\0${ns ?? ""}\0${name}`;
         if (cache.has(k)) return cache.get(k);
-        const v = resolve(name, ns, kind);
+        let v = resolve(name, ns, kind);
+        if (lang === "php" && ns === undefined && get().phpCaseOnly.has(`${kind ?? ""}\0${name}`)) v = caseOnly(v);
         cache.set(k, v);
         return v;
       };
@@ -1294,6 +1344,9 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         if (!pool.length && !l.unresolvedStar) return undefined;
         const acc = { found: [] as { file: HelperFile; name: string }[], unres: l.unresolvedStar };
         const r = poolSearch(pool, name, lang, new Set([path]), 0, acc);
+        // W12C (XWATCH list 54): PHP: a required file that holds the name is followed even when another required file
+        // cannot be read (or the budget ran out after it), and the call is listed too when it carries input
+        if (lang === "php" && acc.found.length && (r || acc.unres)) return mark(acc.found, r ?? "unresolved");
         if (r) return r;
         if (acc.found.length) return acc.found;
         return acc.unres && !isBuiltin(lang, name) ? "unresolved" : undefined;
@@ -1334,16 +1387,19 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
         if (!list.length) return null;
         const out: { file: HelperFile; name: string }[] = [];
         const add = (file: HelperFile, n: string) => { if (!out.some((o) => o.file === file && o.name === n)) out.push({ file, name: n }); };
-        let unres = false;
+        /** W12C (list 54): set when a candidate cannot be placed or a file cannot be read: every target found is still
+         *  followed, and the call is listed too when it carries input */
+        let miss: XMiss | undefined;
         /** fq of a candidate the autoload map could not place, still waiting for an exact FQCN match (AUTO-SEC 11) */
         const pending: string[] = [];
-        let poolHit = false;
         const reals = new Set<string>();
+        /** W12C (list 55): the candidates Composer's autoload `files` entries are searched for, after the pool */
+        const viaFiles: { fq: string; real: string; fns: string; placed: boolean }[] = [];
         for (const { fq, strict } of list) {
-          const real = fq.slice(fq.lastIndexOf("\\") + 1);
+          const real = fq.slice(fq.lastIndexOf("\\") + 1), fns = fq.slice(0, Math.max(0, fq.lastIndexOf("\\")));
           reals.add(real);
-          let exact = false;
           if (kind === "class") {
+            let exact = false;
             const t = phpClassFile(fq, strict, l.phpNsAll.length > 1);
             if (t === "over_budget") return t;
             if (t !== "unresolved" && t !== null) for (const x of t) {
@@ -1352,38 +1408,76 @@ export function makeLinker(paths: ReadonlySet<string>, textOf: (p: string) => st
               if (typeof f === "string") return f;
               add(f, x.name); exact = true;
             }
-            // W11G-5 (PARKED, XWATCH list 55): Composer autoload `files` entries are not searched for classes (a skipped
-            // entry answered "unresolved" before the pool and silenced zero-arg calls main follows, REVIEW-XW-PR46-R2 R6)
-            if (t === "unresolved" && !exact) pending.push(fq);
-          } else {
-            // PSR-4 maps classes only. W11G-5 (PARKED, XWATCH list 55): Composer autoload `files` support for functions is
-            // parked (psrBroken and a skipped entry answered "unresolved" before the pool, REVIEW-XW-PR46-R2 R1, R1b, R6c):
-            // a bound function is answered by the require'd / included pool only, else the usual reading (main's)
-            continue;
-          }
+            viaFiles.push({ fq, real, fns, placed: exact || t !== "unresolved" });
+          } else viaFiles.push({ fq, real, fns, placed: false });
         }
         // W11G-4 (F1, F5): the require'd / included pool is always searched too, never only when the autoload map found
         // nothing: PHP binds the class (or function) a required file defined first, and the autoloader is then never asked.
-        // A pool hit is followed; it clears an unplaceable candidate only with an exact FQCN match (AUTO-SEC 11)
+        // A pool hit is followed; it clears an unplaceable candidate only with an exact FQCN match (AUTO-SEC 11).
+        // W12C (list 55): the pool is searched BEFORE the autoload `files` entries, on the budget main gives it
+        const clears = (file: HelperFile, real: string, fqs: string[]) => {
+          const d = phpDecl(file);
+          // W12C-2 (AUTO-SEC-W12C 3): a function is cleared only by a file declaring that FUNCTION (a method of the name is not it)
+          const has = kind === "class" ? d.classes.has(real) : d.fns.has(real);
+          for (let i = fqs.length - 1; i >= 0; i--) {
+            const fq = fqs[i];
+            if (fq.slice(fq.lastIndexOf("\\") + 1) === real && has && d.ns.length <= 1 && (d.ns[0] ?? "") === fq.slice(0, Math.max(0, fq.lastIndexOf("\\")))) fqs.splice(i, 1);
+          }
+        };
+        const poolFiles: { file: HelperFile; real: string }[] = [];
         for (const real of reals) {
           const pr = poolFind(real);
-          if (pr === "over_budget") return pr;
-          if (pr === "unresolved") { unres = true; continue; }
-          for (const x of pr ?? []) {
-            add(x.file, x.name); poolHit = true;
-            const d = phpDecl(x.file);
-            const has = kind === "class" ? d.classes.has(real) : true;
-            for (let i = pending.length - 1; i >= 0; i--) {
-              const fq = pending[i];
-              if (fq.slice(fq.lastIndexOf("\\") + 1) === real && has && d.ns.length <= 1 && (d.ns[0] ?? "") === fq.slice(0, Math.max(0, fq.lastIndexOf("\\")))) pending.splice(i, 1);
-            }
-          }
+          if (pr === "over_budget") { if (!out.length) return pr; miss ??= pr; continue; }
+          if (pr === "unresolved") { miss ??= "unresolved"; continue; }
+          if (pr?.unres) miss ??= pr.unres;
+          for (const x of pr ?? []) { add(x.file, x.name); poolFiles.push({ file: x.file, real }); }
         }
-        // a candidate still unplaceable is listed, except when the pool found the short name: one link key serves both the
-        // qualified and the unqualified call (`\App\run('x') . run('x')`), and "unresolved" lists only a call that carries
-        // input, so the pool's file (main's reading, which the unqualified call reaches) is followed, never dropped
-        if (unres || (pending.length && !poolHit)) return "unresolved";
-        return out.length ? out : null;
+        // W12C (list 55): Composer's autoload `files` entries are always loaded and may declare the class or function. An entry
+        // is an exact match only when it declares the name in fq's own namespace (exact case; a file of several namespaces
+        // never matches); one declaring the short name elsewhere is still followed (more is read, never less). An entry that
+        // cannot be read, a composer.json that cannot be read (functions), or a budget spent here only marks the call
+        // (listed when it carries input): it never takes the place of what the autoload map or the pool found. This search
+        // runs on its own budget (the shared work budget is restored after it), so later calls read as on main
+        const fns0: string[] = [];
+        if (viaFiles.length) {
+          // its own scan-level budget (afWork) and the shared file / byte counters restored after it: the search never
+          // makes a later read over_budget (a zero-arg helper there would go quiet)
+          const idx = psrIndex(), info = phpNs();
+          const w0 = work, f0 = files, b0 = bytes;
+          work = afWork;
+          for (const c of viaFiles) {
+            let exact = c.placed;
+            if (kind !== "class" && info.psrBroken) { miss ??= "unresolved"; continue; }
+            for (const p of idx.files) {
+              if (--work < 0) { miss ??= "over_budget"; break; }
+              const file = open(p, lang);
+              if (typeof file === "string") { miss ??= file; continue; }
+              if (kind === "class") {
+                const d = phpDecl(file);
+                if (!d.classes.has(c.real) && !declares(file, c.real, lang)) continue;
+                // followed, but it never clears an unplaceable class: main lists that call (no new quiet vs main)
+                add(file, c.real);
+              } else {
+                if (!definesName(file, lang, c.real)) continue;
+                add(file, c.real);
+                // W12C-2 (AUTO-SEC-W12C 3, REVIEW-XW-PR47 MEDIUM): exact only for a FUNCTION of the name in c's namespace; a
+                // class / trait / interface / enum method of the name is followed but leaves the candidate listed (was quiet)
+                const dd = phpDecl(file);
+                if (dd.fns.has(c.real) && dd.ns.length <= 1 && (dd.ns[0] ?? "") === c.fns) exact = true;
+              }
+            }
+            if (!exact) (kind === "class" ? pending : fns0).push(c.fq);
+          }
+          afWork = work; work = w0; files = f0; bytes = b0;
+        }
+        // a pool hit clears an unplaceable candidate only with an exact FQCN match (AUTO-SEC 11)
+        for (const { file, real } of poolFiles) { clears(file, real, pending); clears(file, real, fns0); }
+        // W12C (list 54): a candidate still unplaceable marks the call (listed when it carries input) and never drops a target
+        // the pool or the autoload map found: one link key serves both the qualified and the unqualified call
+        // (`\App\run('x') . run('x')`), so the pool's file (main's reading) is always followed
+        if (pending.length || fns0.length) miss ??= "unresolved";
+        if (!out.length) return miss ?? null;
+        return miss ? Object.assign(out, { unres: miss }) : out;
       };
       const resolve = (name: string, ns?: string, kind?: "class"): XLink | undefined => {
         const l = get();

@@ -13,6 +13,7 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { git, within, MAX_PATH_LEN } from "../mcp/repo.ts";
 import type { ResolvedRepo } from "../mcp/repo.ts";
+import { composerVendorRoots, inVendorRoots } from "./vendor.ts";
 
 export const MAX_FILES_LISTED = 20_000;
 export const MAX_FILES_READ = 4_000;
@@ -47,6 +48,9 @@ const DENY_ANY = /(^|\/)(node_modules|\.next|\.git|\.turbo|\.output|\.wrangler|\
 const NET_DENY = /(^|\/)(bin|obj)\/.*\.(cs|csproj)$|(^|\/)Migrations\/[^/]+\.cs$|\.(Designer|g|g\.i|AssemblyInfo)\.cs$/;
 /** denied only at the repo top or a package root, so `app/api/test/route.ts` is still read. */
 const DENY_TOP = /^(?:(?:packages|apps)\/[^/]+\/)?(dist|build|out|coverage|vendor|test|tests|e2e|cypress|playwright)\//;
+/** W12C-2 (AUTO-SEC-W12C 5): PHP paths take DENY_TOP without `vendor`: Composer's vendor folder is decided by the one anchored
+ *  rule (vendor.ts), so `packages/a/vendor/x.php` with no `packages/a/composer.json` is read */
+const DENY_TOP_PHP = /^(?:(?:packages|apps)\/[^/]+\/)?(dist|build|out|coverage|test|tests|e2e|cypress|playwright)\//;
 /** Python sources and manifests: read by the Python pack only (engine/src/mapper/lang/python). */
 export const PY_ONLY = /\.py$|(^|\/)(pyproject\.toml|requirements[^/]*\.txt|Pipfile|setup\.cfg)$|(^|\/)requirements\/[^/]+\.txt$/;
 /** Java / Kotlin sources and their build manifests: read by the JVM pack only (engine/src/mapper/lang/jvm). */
@@ -72,10 +76,12 @@ const DENY_GO = /(^|\/)(vendor|testdata)\/.*\.go$|(^|\/)testdata\/.*(^|\/)go\.mo
 export const PHP_ONLY = /\.php$|(^|\/)composer\.(json|lock)$|(^|\/)config\/(routes(\/[^/]+){0,2}|packages\/security)\.ya?ml$/;
 /** denied for PHP paths only (a JS app's `app/api/storage/route.ts` is still read): dependencies, caches, compiled
  *  templates, migrations and tests. */
-/** PHP files never read: dependencies, runtime storage, caches, migrations, compiled templates, and test suites (a lower-case
+/** W12C-2 (AUTO-SEC-W12C 5): only the ROOT `vendor/` is here (it was `vendor/` at any depth: `app/vendor/helpers.php`, own code,
+ *  was dropped and never recorded); readRepoFiles applies the anchored rule of vendor.ts, shared with the linker, for the rest.
+ *  PHP files never read: dependencies, runtime storage, caches, migrations, compiled templates, and test suites (a lower-case
  *  `tests/` dir at the top or up to three levels down, never under `src/` or `app/`; `ABTest.php` or `Controller/Test/` in
  *  real code are read). */
-export const PHP_DENY = /(^|\/)(vendor|storage|node_modules)\/|^(?:(?!src\/|app\/)[^/]{1,200}\/){0,3}tests?\/|(^|\/)bootstrap\/cache\/|(^|\/)database\/migrations\/|\.blade\.php$/;
+export const PHP_DENY = /^vendor\/|(^|\/)(storage|node_modules)\/|^(?:(?!src\/|app\/)[^/]{1,200}\/){0,3}tests?\/|(^|\/)bootstrap\/cache\/|(^|\/)database\/migrations\/|\.blade\.php$/;
 /** Rust sources and Cargo.toml: read by the Rust pack only (engine/src/mapper/lang/rust). */
 export const RS_ONLY = /\.rs$|(^|\/)Cargo\.toml$/;
 /** Rust only: build output (target/), integration tests (tests/) and benchmarks (benches/) at any depth. JS paths are not affected. */
@@ -128,12 +134,14 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
   const rootRel = repo.root === repo.top ? "" : repo.root.slice(repo.top.length + 1) + "/";
   const files: RepoFile[] = [];
   const skipped: SkippedFile[] = [];
+  // W12C-2: Composer's vendor roots (vendor.ts) from every listed composer.json inside the scan root
+  const vendorRoots = composerVendorRoots(listed.slice(0, MAX_FILES_LISTED).filter((p) => p.startsWith(rootRel)).map((p) => p.slice(rootRel.length)));
   const wanted = [...new Set(listed.slice(0, MAX_FILES_LISTED))]
     .filter((p) => p.length <= MAX_PATH_LEN && !/[\u0000-\u001f\u007f]/.test(p))
     .filter((p) => within(repo.root, join(repo.top, p)))
     .map((p) => p.slice(rootRel.length))
-    .filter((p) => !DENY_ANY.test(p) && !NET_DENY.test(p) && !DENY_TOP.test(p) && !TEST_FILE.test(p) && !NET_TEST.test(p) && !(JVM_ONLY.test(p) && jvmDenied(p)) && !DENY_GO.test(p) && !DENY_RS.test(p) && !(RB_ONLY.test(p) && rbDenied(p)) && (CODE_EXT.test(p) || META_FILE.test(p)))
-    .filter((p) => !(PHP_ONLY.test(p) && PHP_DENY.test(p)));
+    .filter((p) => !DENY_ANY.test(p) && !NET_DENY.test(p) && !(PHP_ONLY.test(p) ? DENY_TOP_PHP : DENY_TOP).test(p) && !TEST_FILE.test(p) && !NET_TEST.test(p) && !(JVM_ONLY.test(p) && jvmDenied(p)) && !DENY_GO.test(p) && !DENY_RS.test(p) && !(RB_ONLY.test(p) && rbDenied(p)) && (CODE_EXT.test(p) || META_FILE.test(p)))
+    .filter((p) => !(PHP_ONLY.test(p) && (PHP_DENY.test(p) || inVendorRoots(p, vendorRoots))));
   const plan = planReads(wanted);
   for (const p of plan.capped) skipped.push({ path: p, reason: "file_cap" });
   for (const p of plan.read) {

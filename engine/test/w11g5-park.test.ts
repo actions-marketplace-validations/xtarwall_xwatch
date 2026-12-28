@@ -51,7 +51,8 @@ test("W11G-5 PARK: zero-arg helpers in a require'd file are followed as on origi
   const r4 = (cls: string, call = "Pinger::run()") => [comp(), { path: "routes/web.php", text: route(REQ, call).text + many(65) }, php("lib/Pinger.php", "", cls)];
   await t.test("R4: 65 qualified Pinger names + require'd global Pinger::run()", () => assert.deepEqual(at(mapFiles(r4(G))), HIT));
   await t.test("R4 quiet twin: SAFE helper", () => assert.deepEqual(at(mapFiles(r4(G_SAFE))), QUIET));
-  await t.test("R4b: the $h version is followed, not listed", () => assert.deepEqual(at(mapFiles(r4(BAD, "Pinger::run($h)"))), HIT));
+  // W12C (list 55): past the bind cap the name is marked again, but its own reading is kept: followed AND listed
+  await t.test("R4b: the $h version is followed (and listed: bind-cap marker, W12C)", () => assert.deepEqual(at(mapFiles(r4(BAD, "Pinger::run($h)"))), { kinds: ["cmd_injection"], skipped: ["calls_unread"] }));
   // R6-R6d: one skipped autoload `files` entry never silences a require'd class or function
   const files = { ...PSR4, files: ["app/big.php"] };
   const r6 = (cls: string) => [comp(files), route(`use App\\Pinger;\n${REQ}`, "Pinger::run()"), php("lib/Pinger.php", "App", cls)];
@@ -71,7 +72,7 @@ test("W11G-5 PARK: zero-arg helpers in a require'd file are followed as on origi
 test("W11G-5 PARK: what the park gives back (known gaps, equal to origin/main; XWATCH-0.2.10-LIST item 55)", async (t) => {
   // S8b: a qualified name whose head matches a `use` only in another case was listed on ebd19b5; parked, it is unbound
   // (quiet, as on origin/main; its case question is item 52's area)
-  await t.test("S8b: net\\Pinger::run($h) with use App\\Net; (known gap, list 55)", () => assert.notDeepEqual(at(mapFiles([comp(), route("use App\\Net;", "net\\Pinger::run($h)"), php("app/Net/Pinger.php", "App\\Net", BAD)])), LISTED));
+  await t.test("S8b: net\\Pinger::run($h) with use App\\Net; (list 55, W12C)", () => assert.deepEqual(at(mapFiles([comp(), route("use App\\Net;", "net\\Pinger::run($h)"), php("app/Net/Pinger.php", "App\\Net", BAD)])), LISTED));
   // N16: an autoload `files` entry declaring the dangerous class (PSR file harmless) was followed on ebd19b5
-  await t.test("N16: autoload files declares the dangerous class (known gap, list 55)", () => assert.notDeepEqual(at(mapFiles([comp({ ...PSR4, files: ["lib/f.php"] }), route("use App\\Pinger;", "(new Pinger($h))"), php("app/Pinger.php", "App", SAFE), php("lib/f.php", "App", BAD)])), HIT));
+  await t.test("N16: autoload files declares the dangerous class (list 55, W12C)", () => assert.deepEqual(at(mapFiles([comp({ ...PSR4, files: ["lib/f.php"] }), route("use App\\Pinger;", "(new Pinger($h))"), php("app/Pinger.php", "App", SAFE), php("lib/f.php", "App", BAD)])), HIT));
 });

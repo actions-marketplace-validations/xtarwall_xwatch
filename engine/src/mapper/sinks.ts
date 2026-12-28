@@ -1183,7 +1183,12 @@ export interface HelperFile {
    *  the request itself) lists the route as calls_unread */
   unreadable?: boolean;
 }
-export type XLink = { file: HelperFile; name: string }[] | "unresolved" | "over_budget";
+/** W12C (XWATCH list 54): a list of targets may also carry `unres`: every target is followed AND the call is listed when it
+ *  carries input (a PHP candidate the autoload map cannot place next to a required file that declares the short name, an
+ *  autoload `files` entry that cannot be read next to a pool hit). A reader that ignores `unres` reads exactly as before */
+export type XMiss = "unresolved" | "over_budget";
+export type XTargets = { file: HelperFile; name: string }[] & { unres?: XMiss };
+export type XLink = XTargets | XMiss;
 /** cross-file hops followed from the handler's file (handler file -> helper file -> its helper file); a tainted call
  *  that needs one more hop is listed (over_budget). */
 export const MAX_XFILE_DEPTH = 2;
@@ -1936,6 +1941,8 @@ export const HELPER_WORK = 4 * 1024 * 1024;
  * make the route over_budget; an overloaded name follows every candidate; destructured parameters take the input.
  */
 interface Scope { file: HelperFile; ix: HelperIndex; x: number }
+/** W12C (list 54): the definitions a call reaches; `unres`: also listed when the call carries input */
+type Groups = { defs: HelperDef[]; sc: Scope }[] & { unres?: XMiss };
 const fileIds = new WeakMap<HelperFile, number>();
 let nextFileId = 1;
 const fileId = (f: HelperFile) => { let n = fileIds.get(f); if (n === undefined) fileIds.set(f, (n = nextFileId++)); return n; };
@@ -1997,6 +2004,12 @@ function classIndex(f: HelperFile, lang?: SinkLang): ClassIx {
 /** XW37 (item 18): the file a constructor found through a base class in ANOTHER file belongs to (the follower reads it
  *  there, with that file's own index and links) */
 const ctorHome = new WeakMap<HelperDef, { file: HelperFile; ix: HelperIndex; hops: number }>();
+/** W12C (list 54): a constructor reached through a base-class link that also carried `unres`: followed, and the call listed
+ *  when it carries input */
+const ctorMiss = new WeakMap<HelperDef, XMiss>();
+/** W12C-2 (REVIEW-XW-PR47 HIGH): the other constructors a base class with several link targets runs (each followed in its own
+ *  file, ctorHome), beside the one classTarget returns */
+const ctorMore = new WeakMap<HelperDef, HelperDef[]>();
 /** XW39C (review PR42 M1): a PHP file's constructors whatever the case of the name (`__CONSTRUCT`: PHP method names ignore
  *  case), gathered once per index */
 const phpCtorCache = new WeakMap<HelperIndex, HelperDef[]>();
@@ -2078,11 +2091,31 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
     // XW37B (review item 1): a base no project link names runs library code only when it is known to be library code
     // (a built-in, an *Error / *Exception, a library import); otherwise it cannot be read (null: listed)
     if (ln === undefined) return f.libBase?.(base, baseNs) ? "inert" : null;
-    if (typeof ln === "string" || ln.length !== 1) return null;
-    const t = ln[0], tix = indexOf(t.file, lang);
-    if (!tix || tix.byName.has(t.name)) return null;
-    const v = classTarget(t.file, tix, lang, t.name, depth + 1);
-    if (v && v !== "inert" && !ctorHome.has(v)) ctorHome.set(v, { file: t.file, ix: tix, hops: 1 });
+    if (typeof ln === "string" || !ln.length) return null;
+    // W12C-2 (REVIEW-XW-PR47 HIGH, AUTO-SEC-W12C 4): a base link with several targets (an autoload `files` entry declaring
+    // the short name in another namespace, a PSR-4 file beside a required one) follows EVERY target's constructor: the first
+    // is returned, the others ride along (ctorMore) and each consumer follows them too; a target that cannot be told marks
+    // the call (ctorMiss: listed when it carries input). Was: null for more than one target (a zero-arg `new Child()` whose
+    // base constructor reads the request went quiet where main followed it)
+    const ctors: HelperDef[] = [];
+    let miss: XMiss | undefined = ln.unres;
+    for (const t of ln) {
+      const tix = indexOf(t.file, lang);
+      if (!tix || tix.byName.has(t.name)) { miss ??= "unresolved"; continue; }
+      const v = classTarget(t.file, tix, lang, t.name, depth + 1);
+      if (v === null) { miss ??= "unresolved"; continue; }
+      if (v === "inert") continue;
+      if (!ctorHome.has(v)) ctorHome.set(v, { file: t.file, ix: tix, hops: 1 });
+      if (!ctors.includes(v)) ctors.push(v);
+      const vm = ctorMiss.get(v); if (vm) miss ??= vm;
+      for (const o of ctorMore.get(v) ?? []) if (!ctors.includes(o)) ctors.push(o);
+    }
+    // nothing to follow: inert only when every target was read and runs no call
+    if (!ctors.length) return miss ? null : "inert";
+    const v = ctors[0];
+    if (ctors.length > 1) { const more = ctorMore.get(v) ?? []; for (const o of ctors.slice(1)) if (o !== v && !more.includes(o)) more.push(o); ctorMore.set(v, more); }
+    // W12C (list 54): the base link also carried an unplaceable candidate: the constructor is followed and the call listed
+    if (miss && !ctorMiss.has(v)) ctorMiss.set(v, miss);
     return v;
   }
   const body = bodyOf(f, ix, ctor, lang), close = ctor.open >= 0 ? ix.table[ctor.open] : -1;
@@ -2186,20 +2219,24 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
    *  (a barrel / re-export is one more hop). "unresolved" / "over_budget": listed when the call carries input.
    *  W11G-2 (b) (AUTO-SEC 2): `isNew` (a PHP `new Name(`): PHP names are folded, so a function or method `pinger` shares the
    *  key of `class Pinger`; after `new` the class is resolved first (same file and in each linked file), never the function */
-  const lookup = (name: string, sc: Scope, ns?: string, isNew = false): { defs: HelperDef[]; sc: Scope }[] | "unresolved" | "over_budget" | undefined => {
+  const lookup = (name: string, sc: Scope, ns?: string, isNew = false): Groups | XMiss | undefined => {
     if (ns === undefined && !isNew) { const l = sc.ix.byName.get(name); if (l) return [{ defs: l, sc }]; }
-    const go = (f: HelperFile, n: string, q: string | undefined, x: number, seen: Set<string>): { defs: HelperDef[]; sc: Scope }[] | "unresolved" | "over_budget" | undefined => {
+    const go = (f: HelperFile, n: string, q: string | undefined, x: number, seen: Set<string>): Groups | XMiss | undefined => {
       const ln = f.link?.(n, q, isNew ? "class" : undefined);
       if (ln === undefined || ln === "unresolved" || ln === "over_budget") return ln;
       if (x + 1 > MAX_XFILE_DEPTH) return "over_budget";
-      const found: { defs: HelperDef[]; sc: Scope }[] = [];
+      const found: Groups = [];
       let types = 0;
+      // W12C (list 54): `unres` on the link, or (PHP) one target that cannot be read: the other targets are still followed and
+      // the call is listed when it carries input (a PHP target that cannot be read no longer drops the ones that can)
+      let miss: XMiss | undefined = ln.unres;
+      const soft = lang === "php";
       for (const t of ln) {
         const key = `${fileId(t.file)}:${t.name}`;
         if (seen.has(key)) continue; // an import cycle: each file + name is looked at once
         seen.add(key);
         const tix = indexOf(t.file, lang);
-        if (!tix) return "unresolved"; // too large or unreadable: listed
+        if (!tix) { if (soft) { miss ??= "unresolved"; continue; } return "unresolved"; } // too large or unreadable: listed
         // AUTO-SEC-W11G 4: after `new` a function / method of the name is never the target (a same-named function in an
         // intermediate include does not stop the descent to the class one include deeper)
         const l = isNew ? undefined : tix.byName.get(t.name);
@@ -2208,19 +2245,24 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         // makes no call, is inert; a constructor that makes calls is followed like a helper (XW33 item 7)
         const ct = classTarget(t.file, tix, lang, t.name);
         if (ct === "inert") { types++; continue; }
-        if (ct) { const h = ctorHome.get(ct); found.push({ defs: [ct], sc: { file: h?.file ?? t.file, ix: h?.ix ?? tix, x: x + 1 + (h ? h.hops : 0) } }); continue; }
+        if (ct) {
+          for (const c of [ct, ...(ctorMore.get(ct) ?? [])]) { const h = ctorHome.get(c); found.push({ defs: [c], sc: { file: h?.file ?? t.file, ix: h?.ix ?? tix, x: x + 1 + (h ? h.hops : 0) } }); }
+          const cm = ctorMiss.get(ct); if (cm) miss ??= cm; continue;
+        }
         // AUTO-SEC-W11G 6: the linked file declares the class but its constructor cannot be told (a trait, a qualified
         // base): listed, never a descent that could land on a harmless same-named function
-        if (isNew && classIndex(t.file, lang).classes.has(t.name)) return "unresolved";
+        if (isNew && classIndex(t.file, lang).classes.has(t.name)) { if (soft) { miss ??= "unresolved"; continue; } return "unresolved"; }
         // not defined there: re-exported from yet another file (`export { f } from ./impl`), else unreadable here
         // (`export const f = () => ..`, `exports.f = ..`): listed
         const r = go(t.file, t.name, undefined, x + 1, seen);
-        if (r === undefined) return "unresolved";
-        if (typeof r === "string") return r;
+        if (r === undefined) { if (soft) { miss ??= "unresolved"; continue; } return "unresolved"; }
+        if (typeof r === "string") { if (soft) { miss ??= r; continue; } return r; }
         found.push(...r);
+        if (r.unres) miss ??= r.unres;
       }
-      if (!found.length && types) return undefined;
-      return found.length ? found : "unresolved"; // a re-export loop, or nothing to read: listed
+      if (!found.length) return miss ?? (types ? undefined : "unresolved"); // a re-export loop, or nothing to read: listed
+      if (miss) found.unres = miss;
+      return found;
     };
     return go(sc.file, name, ns, sc.x, new Set());
   };
@@ -2274,13 +2316,18 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         const imp = sc.file.link?.(m[1], undefined, isNew ? "class" : undefined) !== undefined ? lookup(m[1], sc, undefined, isNew) : undefined;
         const impGroups = Array.isArray(imp) ? imp : [];
         if (typeof imp === "string") { work -= 1; notFollowed(imp, ctx, bodyCode, bodyMasked, open, table[open]); }
+        else if (imp?.unres) notFollowed(imp.unres, ctx, bodyCode, bodyMasked, open, table[open]); // W12C (list 54)
         if (ct === "inert" || !ct) {
           if (!ct) { work -= 1; notFollowed("unresolved", ctx, bodyCode, bodyMasked, open, table[open]); }
           if (!impGroups.length) continue;
           groups = impGroups; defs = impGroups[0].defs;
         } else {
-          const h = ctorHome.get(ct);
-          defs = [ct]; groups = [{ defs, sc: h ? { file: h.file, ix: h.ix, x: sc.x + h.hops } : sc }, ...impGroups];
+          const h = ctorHome.get(ct), cm = ctorMiss.get(ct);
+          if (cm) notFollowed(cm, ctx, bodyCode, bodyMasked, open, table[open]); // W12C (list 54)
+          defs = [ct]; groups = [{ defs, sc: h ? { file: h.file, ix: h.ix, x: sc.x + h.hops } : sc }];
+          // W12C-2 (REVIEW-XW-PR47 HIGH): every other constructor the base's link targets run
+          for (const c of ctorMore.get(ct) ?? []) { const hc = ctorHome.get(c); groups.push({ defs: [c], sc: hc ? { file: hc.file, ix: hc.ix, x: sc.x + hc.hops } : sc }); }
+          groups.push(...impGroups);
         }
       }
       if (!defs) {
@@ -2289,6 +2336,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         const r = lookup(m[1], sc, undefined, isNew);
         if (r === undefined) continue;
         if (typeof r === "string") { const open = m.index! + m[0].length - 1; work -= 1; notFollowed(r, ctx, bodyCode, bodyMasked, open, table[open]); csCallAt?.add(at); continue; }
+        if (r.unres) { const open = m.index! + m[0].length - 1; notFollowed(r.unres, ctx, bodyCode, bodyMasked, open, table[open]); } // W12C (list 54)
         groups = r; defs = r[0]?.defs;
         if (!defs) continue;
       }
@@ -2355,26 +2403,31 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       const cls = m[1], name = m[2];
       if (/^(?:self|static|parent)$/i.test(cls) || NOT_NAME.has(name)) continue;
       const open = m.index! + m[0].length - 1, end = table[open];
-      let r: { defs: HelperDef[]; sc: Scope }[] | "unresolved" | "over_budget" | undefined;
+      let r: Groups | XMiss | undefined;
       if (classIndex(sc.file, lang).classes.has(cls)) { const l = ix.byName.get(name); r = l ? [{ defs: l, sc }] : "unresolved"; }
       else {
         const ln = sc.file.link?.(cls, undefined, "class");
         if (ln === undefined || typeof ln === "string") r = ln;
         else if (sc.x + 1 > MAX_XFILE_DEPTH) r = "over_budget";
         else {
-          const found: { defs: HelperDef[]; sc: Scope }[] = [];
+          // W12C (list 54): a target that does not define the method (inherited, unreadable) no longer drops the targets
+          // that do: they are followed, and the call is listed when it carries input
+          const found: Groups = [];
+          let miss: XMiss | undefined = ln.unres;
           for (const t of ln) {
             const tix = indexOf(t.file, lang), l = tix?.byName.get(name);
-            if (!tix || !l) { r = "unresolved"; break; }
+            if (!tix || !l) { miss ??= "unresolved"; continue; }
             found.push({ defs: l, sc: { file: t.file, ix: tix, x: sc.x + 1 } });
           }
-          if (r === undefined) r = found.length ? found : "unresolved";
+          if (found.length && miss) found.unres = miss;
+          r = found.length ? found : miss ?? "unresolved";
         }
       }
       if (r === undefined) continue;
       work -= 1 + (end > open ? end - open : Math.min(4000, bodyMasked.length - open));
       if (work < 0) { over = true; return; }
       if (typeof r === "string") { notFollowed(r, ctx, bodyCode, bodyMasked, open, end); continue; }
+      if (r.unres) notFollowed(r.unres, ctx, bodyCode, bodyMasked, open, end); // W12C (list 54)
       const args = end > open ? callArgs(bodyCode, bodyMasked, open, table) : null;
       if (!args) { notFollowed("over_budget", ctx, bodyCode, bodyMasked, open, end); continue; }
       for (const g of r) if (site(g.defs, args, ctx, depth, g.sc)) return;
@@ -2402,6 +2455,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       const r = lookup(m.name, sc, m.recv);
       if (r === undefined) continue;
       if (typeof r === "string") { notFollowed(r, ctx, bodyCode, bodyMasked, open, end); continue; }
+      if (r.unres) notFollowed(r.unres, ctx, bodyCode, bodyMasked, open, end); // W12C (list 54)
       const args = end > open ? callArgs(bodyCode, bodyMasked, open, table) : null;
       if (!args) { notFollowed("over_budget", ctx, bodyCode, bodyMasked, open, end); continue; }
       for (const g of r) if (site(g.defs, args, ctx, depth, g.sc)) return;
@@ -2416,6 +2470,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       const r = lookup(m[2], sc, m[1]);
       if (r === undefined) continue;
       if (typeof r === "string") { notFollowed(r, ctx, bodyCode, bodyMasked, open, end); continue; }
+      if (r.unres) notFollowed(r.unres, ctx, bodyCode, bodyMasked, open, end); // W12C (list 54)
       const args = end > open ? callArgs(bodyCode, bodyMasked, open, table) : null;
       if (!args) { notFollowed("over_budget", ctx, bodyCode, bodyMasked, open, end); continue; }
       for (const g of r) if (site(g.defs, args, ctx, depth, g.sc)) return;
@@ -2439,7 +2494,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
         // XW33 item 6: a name from a require_relative file is followed too; one that cannot be read is listed
         const own = ix.byName.get(name);
         let groups: { defs: HelperDef[]; sc: Scope }[] | null = own ? [{ defs: own, sc }] : null, miss: "unresolved" | "over_budget" | null = null;
-        if (!own && sc.file.link) { const r = lookup(name, sc); if (Array.isArray(r)) groups = r; else if (typeof r === "string") miss = r; }
+        if (!own && sc.file.link) { const r = lookup(name, sc); if (Array.isArray(r)) { groups = r; miss = r.unres ?? null; } else if (typeof r === "string") miss = r; }
         if (groups || miss) {
           const amb = { from: -1, to: -1 };
           const to = rubyArgsEnd(bodyMasked, table, from, bodyCode, amb);
@@ -2460,7 +2515,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
           }
           if (bodyMasked.slice(s, to).trim()) args.push({ code: bodyCode.slice(s, to), masked: bodyMasked.slice(s, to) });
           if (miss) { if (ctx.carries({ code: bodyCode.slice(from, to), masked: bodyMasked.slice(from, to) })) { if (miss === "unresolved") unread = true; else over = true; } }
-          else for (const g of groups!) if (site(g.defs, args, ctx, depth, g.sc)) return;
+          if (groups) for (const g of groups) if (site(g.defs, args, ctx, depth, g.sc)) return;
         }
         RUBY_NEXT.lastIndex = from;
         const n = RUBY_NEXT.exec(bodyMasked);
