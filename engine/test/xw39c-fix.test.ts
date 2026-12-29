@@ -3,7 +3,8 @@
  * comment strip in Python manifests, H2 an unparsable PHP `use` makes every non-fully-qualified base non-library, M1 PHP
  * keywords case-insensitive, M2 skipped .py files make the Python table partial, M3 composer.lock charged and indexed,
  * LOW definedNames sees loop / parameter bindings. Principle (Rules.md 1): never silent. Each case has a quiet twin.
- * Timing tests check linear doubling ratios (min of 3 runs) plus an absolute cap; never loosened.
+ * Timing tests (W13A-3, 29 Dec): no absolute ms caps; each compares growth between two sizes in the same process (median of
+ * 7 interleaved runs, ./helpers/linear.ts), bound below the midpoint of linear and quadratic; selftest proves a quadratic fails.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -12,6 +13,7 @@ import type { SkippedFile } from "../src/mapper/files.ts";
 import { pyManifestSpecs } from "../src/mapper/xfile.ts";
 import { readPyManifests } from "../src/mapper/lang/python/manifest.ts";
 import { definedNames } from "../src/mapper/builtins.ts";
+import { growthCal } from "./helpers/linear.ts";
 
 type F = { path: string; text: string };
 const at = (r: MapResult, path = "/x") => ({
@@ -21,7 +23,6 @@ const at = (r: MapResult, path = "/x") => ({
 const QUIET = { kinds: [], skipped: [] };
 const listed = (r: { kinds: string[]; skipped: string[] }) => r.kinds.includes("cmd_injection") || r.skipped.length > 0;
 const skip = (...paths: string[]): SkippedFile[] => paths.map((path) => ({ path, reason: "file_too_large" }));
-const minMs = (f: () => void, runs = 3) => { let best = Infinity; for (let i = 0; i < runs; i++) { const t0 = performance.now(); f(); best = Math.min(best, performance.now() - t0); } return best; };
 
 /* ---------------- H1: requirements.txt / setup.cfg comment strip is linear ---------------- */
 const KIB512 = 512 * 1024;
@@ -29,21 +30,20 @@ const hostile = (n: number, end: string) => " #".repeat(Math.ceil(n / 2)).slice(
 const cfgHostile = (n: number, end: string) => "[options]\ninstall_requires =\n  a" + "#".repeat(n) + end + "\n";
 
 test("XW39C-H1: 512 KiB requirements.txt / setup.cfg lines of `#` runs ending in \\r / U+2028 are read in linear time", { timeout: 60_000 }, () => {
-  for (const end of ["\rx", " x", " x"]) {
-    const req = hostile(KIB512, end), cfg = cfgHostile(KIB512, end);
-    const a = minMs(() => pyManifestSpecs("requirements.txt", req, () => {}));
-    assert.ok(a < 200, `requirements.txt ${JSON.stringify(end)}: ${a.toFixed(0)} ms`);
-    const b = minMs(() => pyManifestSpecs("setup.cfg", cfg, () => {}));
-    assert.ok(b < 200, `setup.cfg ${JSON.stringify(end)}: ${b.toFixed(0)} ms`);
-    // the summary reader (lang/python/manifest.ts) had the same shape (`\s+#.*$`)
-    const c = minMs(() => readPyManifests([{ path: "requirements.txt", text: req }]));
-    assert.ok(c < 200, `readPyManifests requirements.txt ${JSON.stringify(end)}: ${c.toFixed(0)} ms`);
-    const d = minMs(() => readPyManifests([{ path: "requirements.txt", text: " ".repeat(KIB512) + end }]));
-    assert.ok(d < 200, `readPyManifests blank run ${JSON.stringify(end)}: ${d.toFixed(0)} ms`);
-    // doubling: 4 MiB within 3x of 2 MiB (a quadratic strip is x4)
-    const t2 = minMs(() => pyManifestSpecs("requirements.txt", hostile(2 * 1024 * 1024, end), () => {}));
-    const t4 = minMs(() => pyManifestSpecs("requirements.txt", hostile(4 * 1024 * 1024, end), () => {}));
-    assert.ok(t4 < 3 * Math.max(t2, 5), `requirements.txt doubling ${JSON.stringify(end)}: ${t2.toFixed(1)} -> ${t4.toFixed(1)} ms`);
+  for (const end of ["\rx", " x", " x"]) {
+    // 512 KiB -> 2 MiB (x4: linear 4, quadratic 16, bound 10), each reader on the same hostile shape
+    const R = (n: number) => hostile(n, end), C = (n: number) => cfgHostile(n, end);
+    const checks: [string, (n: number) => () => void][] = [
+      ["requirements.txt", (n) => { const t = R(n); return () => pyManifestSpecs("requirements.txt", t, () => {}); }],
+      ["setup.cfg", (n) => { const t = C(n); return () => pyManifestSpecs("setup.cfg", t, () => {}); }],
+      // the summary reader (lang/python/manifest.ts) had the same shape (`\s+#.*$`)
+      ["readPyManifests requirements.txt", (n) => { const t = R(n); return () => readPyManifests([{ path: "requirements.txt", text: t }]); }],
+      ["readPyManifests blank run", (n) => { const t = " ".repeat(n) + end; return () => readPyManifests([{ path: "requirements.txt", text: t }]); }],
+    ];
+    for (const [name, mk] of checks) {
+      const g = growthCal(mk, KIB512, 4);
+      assert.ok(g.ok, `${name} ${JSON.stringify(end)}: ${g.msg}`);
+    }
   }
 });
 
@@ -146,8 +146,9 @@ test("XW39C-M3: a forged composer.lock / composer.json with many prefixes and a 
   };
   run(1000, 100, "lock")(); // warm-up
   for (const where of ["lock", "json", "deep"] as const) {
-    const a = minMs(run(25_000, 1_000, where)), b = minMs(run(50_000, 2_000, where));
-    assert.ok(b < 3 * Math.max(a, 5), `${where}: keys x uses doubled together: ${a.toFixed(0)} -> ${b.toFixed(0)} ms (bilinear is x4)`);
+    // keys and uses doubled together: linear is x2, bilinear (keys x uses) is x4; bound is 3
+    const g = growthCal((n) => run(n, n / 25, where), 25_000, 2);
+    assert.ok(g.ok, `${where}: keys x uses doubled together: ${g.msg}`);
   }
 });
 
@@ -164,10 +165,10 @@ test("XW39C-M3: lock evidence still works (a locked vendor base is quiet; a proj
 test("XW39C-LOW: definedNames counts `for <names> in` targets and def / function parameters; linear", () => {
   const d = definedNames("for str in (os.system,):\n    pass\nfor (a, int) in x: pass\ndef f(len, *repr, **print): pass\n[abs for abs in y]\n");
   for (const n of ["str", "a", "int", "len", "repr", "print", "abs"]) assert.ok(d.has(n), n);
-  const t = minMs(() => definedNames("for ".repeat(250_000)));
-  assert.ok(t < 200, `for x 250k: ${t.toFixed(0)} ms`);
-  const t2 = minMs(() => definedNames("def f(" + "a,".repeat(500_000)));
-  assert.ok(t2 < 400, `def params 1 MB: ${t2.toFixed(0)} ms`);
+  const g1 = growthCal((n) => { const t = "for ".repeat(n); return () => definedNames(t); }, 100_000, 4);
+  assert.ok(g1.ok, `for x 100k -> 400k: ${g1.msg}`);
+  const g2 = growthCal((n) => { const t = "def f(" + "a,".repeat(n); return () => definedNames(t); }, 200_000, 4);
+  assert.ok(g2.ok, `def params 400 KB -> 1.6 MB: ${g2.msg}`);
 });
 
 /* ---------------- late auto-review items 16-17 (dispatcher round) ---------------- */
@@ -187,7 +188,6 @@ test("XW39C-16: a PHP group `use` with a long prefix and many items stays linear
     return [{ path: "composer.json", text: '{"autoload":{"psr-4":{"App\\\\":"src/"}}}' },
       { path: "src/X.php", text: `<?php\nnamespace App;\nuse ${pre}\\{${items}};\nclass X extends Controller { public function x() { system($_GET["h"]); } }\n` }];
   };
-  const t1 = minMs(() => mapFiles(php(64_000))), t2 = minMs(() => mapFiles(php(128_000)));
-  assert.ok(t2 < 2000, `128k: ${t2.toFixed(0)} ms`);
-  assert.ok(t2 < 3 * Math.max(t1, 20), `doubling: ${t1.toFixed(0)} -> ${t2.toFixed(0)} ms`);
+  const g = growthCal((n) => { const f = php(n); return () => mapFiles(f); }, 64_000, 4);
+  assert.ok(g.ok, `64k -> 256k: ${g.msg}`);
 });

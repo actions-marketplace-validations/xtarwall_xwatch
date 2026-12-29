@@ -97,7 +97,8 @@ test("W11G-3: a class declared by an autoload `files` entry is followed", async 
 test("W11G-3 AUTO-SEC 8: a class name that matches a `use` only in another case is listed, never answered quietly by the own-namespace file", async (t) => {
   const files = (call: string) => [comp({ "psr-4": { "App\\": "app/", "Lib\\": "lib/" } }), own(call, "use Lib\\PINGER;"), pinger(SAFE), php("lib/PINGER.php", "Lib", BAD.replace("class Pinger", "class PINGER"))];
   await t.test("use Lib\\PINGER; new Pinger($h)", () => assert.deepEqual(at(mapFiles(files("(new Pinger($h))"))), LISTED));
-  await t.test("quiet twin: constant argument", () => assert.deepEqual(at(mapFiles(files("(new Pinger('x'))"))), QUIET));
+  // W13A-F4: a case-only call is always listed, a constant argument too (was the quiet twin)
+  await t.test("case-only, constant argument: listed (W13A-F4)", () => assert.deepEqual(at(mapFiles(files("(new Pinger('x'))"))), LISTED));
   await t.test("exact case: use Lib\\PINGER; new PINGER($h) is followed", () => assert.deepEqual(at(mapFiles(files("(new PINGER($h))"))), HIT));
 });
 

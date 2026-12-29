@@ -20,6 +20,10 @@ const BUILTIN: Partial<Record<SinkLang, Set<string>>> = {
  *  `get` / `is_` / `str`: a project's `get_user()` behind a missing require is listed, not taken for a built-in. */
 const PHP_CONSTRUCTS = new Set("echo print isset empty unset die exit eval list array include include_once require require_once new clone fn function if elseif else for foreach while do switch match return yield throw catch try declare goto instanceof static self parent".split(" "));
 const PHP_OWNED_PREFIX = /^(?:mb|preg|curl|openssl|ctype|sodium|iconv|mysqli|pg|ldap|libxml|grapheme|gmp|pcntl|posix|socket|spl|opcache|apcu|xdebug|swoole|redis|igbinary|msgpack)_/;
+/** W13A-F2 (AUTO-SEC-W13A A6): a name PHP itself owns EXACTLY (an internal function or a language construct), never by an
+ *  extension prefix: a project may declare `mb_run_ping` and call it `MB_RUN_PING()`; only an exact built-in cannot be
+ *  redeclared in a global file */
+export function isExactPhpBuiltin(name: string): boolean { const n = name.toLowerCase(); return PHP_BUILTIN_NAMES.has(n) || PHP_CONSTRUCTS.has(n); }
 export function isBuiltin(lang: SinkLang, name: string): boolean {
   if (lang === "php") { const n = name.toLowerCase(); return PHP_BUILTIN_NAMES.has(n) || PHP_CONSTRUCTS.has(n) || PHP_OWNED_PREFIX.test(n); }
   if (BUILTIN[lang]?.has(name)) return true;

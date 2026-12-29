@@ -61,7 +61,7 @@ test("W12C-51: a skipped project folder named vendor (app/vendor/) is project co
   const fx = (arg = "$h"): F[] => [comp(), lock, route("require_once __DIR__ . '/../app/Pinger.php';", `(new Pinger(${arg}))->x`), php("app/Pinger.php", "", `use Evil\\Base;\nclass Pinger extends Base {\n}`)];
   const sk = (p: string) => [{ path: p, reason: "file_too_large" as const }];
   await t.test("app/vendor/helpers.php skipped: listed (main: quiet)", () => assert.deepEqual(at(mapFiles(fx(), sk("app/vendor/helpers.php"))), LISTED));
-  await t.test("packages/a/vendor/x.php under a package composer.json: still vendor (quiet)", () => assert.deepEqual(at(mapFiles([...fx(), { path: "packages/a/composer.json", text: "{}" }], sk("packages/a/vendor/x.php"))), QUIET));
+  await t.test("packages/a/vendor/x.php under a package composer.json: still vendor (quiet)", () => assert.deepEqual(at(mapFiles([...fx(), { path: "packages/a/composer.json", text: JSON.stringify({ require: { "acme/x": "^1" } }) }], sk("packages/a/vendor/x.php"))), QUIET));
   await t.test("root vendor/acme/x.php skipped: still vendor (quiet, as on main)", () => assert.deepEqual(at(mapFiles(fx(), sk("vendor/acme/x.php"))), QUIET));
   await t.test("quiet twin: constant", () => assert.deepEqual(at(mapFiles(fx("'x'"), sk("app/vendor/helpers.php"))), QUIET));
 });

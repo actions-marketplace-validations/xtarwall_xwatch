@@ -236,7 +236,7 @@ test("php mapper: vendor, storage, caches, compiled templates, migrations and te
     // W12C-2 (AUTO-SEC-W12C 5): Composer's vendor folder is anchored (root vendor/ and <composer.json folder>/vendor/):
     // backend/vendor/ is Composer's because backend/composer.json exists (a folder named vendor elsewhere is own code)
     mkdirSync(join(d, "backend"));
-    writeFileSync(join(d, "backend", "composer.json"), "{}");
+    writeFileSync(join(d, "backend", "composer.json"), JSON.stringify({ require: { "acme/x": "^1" } })); // W13A-2: a composer.json that declares packages
     for (const p of ["vendor/laravel/framework/routes/web.php", "backend/vendor/x/routes/web.php", "storage/framework/views/abc.php", "bootstrap/cache/routes-v7.php",
       "resources/views/home.blade.php", "database/migrations/2024_01_01_000000_create.php", "tests/Feature/RouteTest.php", "app/Http/RoutesTest.php"]) {
       mkdirSync(join(d, dirname(p)), { recursive: true });

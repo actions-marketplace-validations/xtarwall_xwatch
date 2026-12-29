@@ -111,7 +111,7 @@ test("W12C-2 item 3: own PHP code in a folder named vendor outside Composer's ve
     assert.ok(!s.read.some((p) => p.startsWith("vendor/")), `read=${s.read}`);
   });
   await t.test("<composer.json folder>/vendor/ (packages/a) is still not read", async () => {
-    const s = await scan({ ...fx("app/lib/helpers.php", "run_ping()"), "packages/a/composer.json": "{}", "packages/a/vendor/acme/X.php": "<?php\nclass X {}\n" });
+    const s = await scan({ ...fx("app/lib/helpers.php", "run_ping()"), "packages/a/composer.json": JSON.stringify({ require: { "acme/x": "^1" } }), "packages/a/vendor/acme/X.php": "<?php\nclass X {}\n" });
     assert.ok(!s.read.includes("packages/a/vendor/acme/X.php"), `read=${s.read}`);
   });
 });

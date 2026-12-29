@@ -13,7 +13,7 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { git, within, MAX_PATH_LEN } from "../mcp/repo.ts";
 import type { ResolvedRepo } from "../mcp/repo.ts";
-import { composerVendorRoots, inVendorRoots } from "./vendor.ts";
+import { composerVendorRoots, hasVendorSegment, inVendorRoots } from "./vendor.ts";
 
 export const MAX_FILES_LISTED = 20_000;
 export const MAX_FILES_READ = 4_000;
@@ -26,6 +26,11 @@ export const MAX_JVM_FILES_READ = 4_000;
 export const MAX_GO_FILES_READ = 4_000;
 /** the PHP pack's own budget (engine/src/mapper/lang/php), for the same reason. */
 export const MAX_PHP_FILES_READ = 4_000;
+/** W13A-2 (XWATCH list 57): PHP files under a folder named vendor that is not Composer's (vendor.ts) are read under their own
+ *  cap, so a copied library never pushes the project's own PHP past MAX_PHP_FILES_READ; past it they are file_cap (listed) */
+export const MAX_PHP_VENDOR_FILES_READ = 1_000;
+/** W13A-2: composer.json files below the scan root whose text is read to tell whether they declare packages */
+export const MAX_NESTED_COMPOSER = 256;
 /** the Rust pack's own budget (engine/src/mapper/lang/rust), for the same reason. */
 export const MAX_RS_FILES_READ = 4_000;
 /** the .NET pack's own budget (engine/src/mapper/lang/dotnet), for the same reason. */
@@ -135,7 +140,21 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
   const files: RepoFile[] = [];
   const skipped: SkippedFile[] = [];
   // W12C-2: Composer's vendor roots (vendor.ts) from every listed composer.json inside the scan root
-  const vendorRoots = composerVendorRoots(listed.slice(0, MAX_FILES_LISTED).filter((p) => p.startsWith(rootRel)).map((p) => p.slice(rootRel.length)));
+  // W13A-2 (XWATCH list 57): a composer.json below the root counts only when it declares packages: its text is read first
+  // (at most MAX_NESTED_COMPOSER of them; one not read declares nothing, so its folder named vendor is read as project code)
+  const inRoot = listed.slice(0, MAX_FILES_LISTED).filter((p) => p.startsWith(rootRel)).map((p) => p.slice(rootRel.length));
+  const composerText = new Map<string, string>();
+  for (const p of inRoot.filter((x) => x.endsWith("/composer.json") && !hasVendorSegment(x)).slice(0, MAX_NESTED_COMPOSER)) {
+    try {
+      const abs = join(repo.root, p);
+      if (!(await lstat(abs)).isFile()) continue;
+      const real = await realpath(abs);
+      if (real !== abs || !within(repo.root, real)) continue;
+      const t = await readContained(real);
+      if (typeof t === "string") composerText.set(p, t);
+    } catch { /* unreadable: declares nothing */ }
+  }
+  const vendorRoots = composerVendorRoots(inRoot, (p) => composerText.get(p));
   const wanted = [...new Set(listed.slice(0, MAX_FILES_LISTED))]
     .filter((p) => p.length <= MAX_PATH_LEN && !/[\u0000-\u001f\u007f]/.test(p))
     .filter((p) => within(repo.root, join(repo.top, p)))
@@ -171,12 +190,14 @@ export async function readRepoFiles(repo: ResolvedRepo): Promise<RepoFiles> {
  * MAX_FILES_READ (the same set as before the Python pack), then Python manifests and sources under their own cap,
  * manifests first. Pure, so the caps are testable without thousands of files.
  */
-export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY_FILES_READ, jvmCap = MAX_JVM_FILES_READ, goCap = MAX_GO_FILES_READ, phpCap = MAX_PHP_FILES_READ, rsCap = MAX_RS_FILES_READ, netCap = MAX_NET_FILES_READ, rbCap = MAX_RB_FILES_READ): { read: string[]; capped: string[] } {
+export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY_FILES_READ, jvmCap = MAX_JVM_FILES_READ, goCap = MAX_GO_FILES_READ, phpCap = MAX_PHP_FILES_READ, rsCap = MAX_RS_FILES_READ, netCap = MAX_NET_FILES_READ, rbCap = MAX_RB_FILES_READ, phpVendorCap = MAX_PHP_VENDOR_FILES_READ): { read: string[]; capped: string[] } {
   const all = [...new Set(wanted)];
   // Go: go.mod first, then sources, under the Go pack's own cap
   const goAll = [...all.filter((p) => GO_ONLY.test(p) && !p.endsWith(".go")).sort(), ...all.filter((p) => p.endsWith(".go")).sort()];
   // PHP: composer.json and route / security YAML first, then sources, under the PHP pack's own cap
-  const php = all.filter((p) => PHP_ONLY.test(p)).sort((x, y) => Number(x.endsWith(".php")) - Number(y.endsWith(".php")) || (x < y ? -1 : x > y ? 1 : 0));
+  const phpAll = all.filter((p) => PHP_ONLY.test(p)).sort((x, y) => Number(x.endsWith(".php")) - Number(y.endsWith(".php")) || (x < y ? -1 : x > y ? 1 : 0));
+  // W13A-2 (list 57): non-Composer vendor .php (Composer's own vendor/ never reaches here) under its own cap
+  const phpVendor = phpAll.filter((p) => p.endsWith(".php") && hasVendorSegment(p)), php = phpAll.filter((p) => !(p.endsWith(".php") && hasVendorSegment(p)));
   // Rust: Cargo.toml first, then sources, under the Rust pack's own cap
   const rsAll = [...all.filter((p) => RS_ONLY.test(p) && !p.endsWith(".rs")).sort(), ...all.filter((p) => p.endsWith(".rs")).sort()];
   // .NET: .csproj first, then sources, under the .NET pack's own cap
@@ -189,7 +210,7 @@ export function planReads(wanted: string[], cap = MAX_FILES_READ, pyCap = MAX_PY
   const pyMeta = uniq.filter((p) => PY_ONLY.test(p) && !p.endsWith(".py")).sort();
   const py = uniq.filter((p) => p.endsWith(".py")).sort();
   const pyAll = [...pyMeta, ...py];
-  return { read: [...js.slice(0, cap), ...pyAll.slice(0, pyCap), ...jvmAll.slice(0, jvmCap), ...goAll.slice(0, goCap), ...php.slice(0, phpCap), ...rsAll.slice(0, rsCap), ...netAll.slice(0, netCap), ...rbAll.slice(0, rbCap)], capped: [...js.slice(cap), ...pyAll.slice(pyCap), ...jvmAll.slice(jvmCap), ...rsAll.slice(rsCap), ...goAll.slice(goCap), ...php.slice(phpCap), ...netAll.slice(netCap), ...rbAll.slice(rbCap)] };
+  return { read: [...js.slice(0, cap), ...pyAll.slice(0, pyCap), ...jvmAll.slice(0, jvmCap), ...goAll.slice(0, goCap), ...php.slice(0, phpCap), ...phpVendor.slice(0, phpVendorCap), ...rsAll.slice(0, rsCap), ...netAll.slice(0, netCap), ...rbAll.slice(0, rbCap)], capped: [...js.slice(cap), ...pyAll.slice(pyCap), ...jvmAll.slice(jvmCap), ...rsAll.slice(rsCap), ...goAll.slice(goCap), ...php.slice(phpCap), ...phpVendor.slice(phpVendorCap), ...netAll.slice(netCap), ...rbAll.slice(rbCap)] };
 }
 
 /** read a resolved, contained path without following a link swapped in after the check; null = over the size cap,

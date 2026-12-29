@@ -1186,7 +1186,9 @@ export interface HelperFile {
 /** W12C (XWATCH list 54): a list of targets may also carry `unres`: every target is followed AND the call is listed when it
  *  carries input (a PHP candidate the autoload map cannot place next to a required file that declares the short name, an
  *  autoload `files` entry that cannot be read next to a pool hit). A reader that ignores `unres` reads exactly as before */
-export type XMiss = "unresolved" | "over_budget";
+/** W13A (list 56): "case_only" = a PHP name that matches a project `use` only in another case and was found nowhere: listed
+ *  like "unresolved", and ALSO for a call that carries no input (PHP names are case-insensitive: it may be that helper) */
+export type XMiss = "unresolved" | "over_budget" | "case_only";
 export type XTargets = { file: HelperFile; name: string }[] & { unres?: XMiss };
 export type XLink = XTargets | XMiss;
 /** cross-file hops followed from the handler's file (handler file -> helper file -> its helper file); a tainted call
@@ -1924,6 +1926,13 @@ function phpNewBefore(s: string, i: number): boolean {
 /** W11G-2 (d): a PHP static call `Class::method(` / `\Ns\Class::method(` (1: the class's last name, 2: the method) */
 const STATIC_PHP = /(?<![\w$\\>:])\\?(?:[A-Za-z_]\w*\\)*([A-Za-z_]\w*)::([A-Za-z_]\w*)\s*\(/g;
 
+/** W13A-F2 (AUTO-SEC-W13A A9): each helper index's names lower-cased, built once (methodCase looked at every name per call) */
+const LOWER_NAMES = new WeakMap<HelperIndex, Map<string, string[]>>();
+const lowerNames = (tix: HelperIndex): Map<string, string[]> => {
+  let m = LOWER_NAMES.get(tix);
+  if (!m) { m = new Map(); for (const k of tix.byName.keys()) { const l = k.toLowerCase(); let e = m.get(l); if (!e) m.set(l, (e = [])); e.push(k); } LOWER_NAMES.set(tix, m); }
+  return m;
+};
 /** work units one followHelpers call may spend on call sites (1 + the argument text of each), before reading their
  *  arguments: a handler with very many or deeply nested calls stays linear; past it the route is over_budget. */
 export const HELPER_WORK = 4 * 1024 * 1024;
@@ -2030,6 +2039,7 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
   /** XW39 (0.2.10 item 5): a PHP base written qualified (`\\Exception`, `\\Vendor\\Base`, `Sub\\Base`): resolved by the
    *  file's link (libBase) as written, never taken for a class of this file */
   let phpQ: string | undefined;
+  let pyNew: HelperDef | undefined, pyPost: HelperDef | undefined;
   const afterName = cls.afterName;
   if (lang === "python") {
     // XW33C item 2: `class F(Base):` with no __init__ of its own runs the base's: followed when the base is a class of
@@ -2048,7 +2058,10 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
       if (line.trim() && /^[ \t]*/.exec(line)![0].length <= indent) { end = i + 1; break; }
       i = le < m.length ? le : -1;
     }
-    ctor = ix.byName.get("__init__")?.find((d) => d.at > pos && d.at < end);
+    const own = (n: string) => ix.byName.get(n)?.find((d) => d.at > pos && d.at < end);
+    ctor = own("__init__");
+    // W13A-2 (XWATCH list 56, REVIEW-XW-PR45 X3): `__new__` and a dataclass's `__post_init__` run on construction too
+    pyNew = own("__new__"); pyPost = own("__post_init__");
   } else if (lang === "js" || lang === "php") {
     const cb = classBrace(m, ix.table, afterName), brace = cb.brace, end = brace >= 0 ? ix.table[brace] : -1;
     if (end < 0) return null; // a class body that cannot be lined up: not known to be inert
@@ -2078,7 +2091,7 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
       }
     }
   } else return "inert"; // Go has no classes; Ruby `Foo.new(..)` is not a call to `Foo(`
-  if (!ctor) {
+  const fromBase = (): HelperDef | "inert" | null => {
     if (base === undefined) return "inert"; // no constructor of its own and no base: nothing runs but field set-up
     if (base === null || (base === name && baseNs === undefined)) return null;
     // the base's constructor runs: a class of this file is read here; XW37 (item 18) a base from another file is read
@@ -2117,7 +2130,41 @@ function classTargetOnce(f: HelperFile, ix: HelperIndex, lang: SinkLang, name: s
     // W12C (list 54): the base link also carried an unplaceable candidate: the constructor is followed and the call listed
     if (miss && !ctorMiss.has(v)) ctorMiss.set(v, miss);
     return v;
+  };
+  /** a constructor body that makes a call (or cannot be lined up) is followed; one that only stores values is inert */
+  const live = (d: HelperDef): boolean => {
+    const b = bodyOf(f, ix, d, lang), c = d.open >= 0 ? ix.table[d.open] : -1;
+    return !b || c < 0 || /[\w$>\]?)][ \t]*\(|`/.test(f.code.slice(c + 1, b.end));
+  };
+  // W13A-2 (XWATCH list 56, REVIEW-XW-PR45 X2/X3): Python `__new__` / `__post_init__` are followed like `__init__`, and an
+  // `__init__` that calls `super().__init__(` (or `super(C, self).__init__(`) runs the base's constructor too (read like a
+  // class with no `__init__`). The base gets the outer call's arguments and `__post_init__` reads fields the call set: both
+  // are approximate, so the call is ALSO listed when it carries input; a base that cannot be read lists it. Was silent
+  if (lang === "python") {
+    const sup = !!ctor && (() => { const b = bodyOf(f, ix, ctor, lang); return !!b && /(?<![\w.])super[ \t]*\([^()]*\)[ \t]*\.[ \t]*__init__[ \t]*\(/.test(f.code.slice(ctor.at, b.end)); })();
+    if (pyNew || pyPost || sup) {
+      const ds: HelperDef[] = [];
+      let miss: XMiss | undefined;
+      for (const d of [pyNew, ctor, pyPost]) if (d && live(d)) ds.push(d);
+      if (pyPost && live(pyPost)) miss = "unresolved";
+      if (!ctor || sup) {
+        const b = fromBase();
+        if (b === null) miss = "unresolved";
+        else if (b !== "inert") {
+          if (sup) miss ??= "unresolved";
+          for (const x of [b, ...(ctorMore.get(b) ?? [])]) if (!ds.includes(x)) ds.push(x);
+          const bm = ctorMiss.get(b); if (bm) miss ??= bm;
+        }
+      }
+      if (!ds.length) return miss ? null : "inert";
+      const v = ds[0], more = ctorMore.get(v) ?? [];
+      for (const o of ds.slice(1)) if (o !== v && !more.includes(o)) more.push(o);
+      if (more.length) ctorMore.set(v, more);
+      if (miss && !ctorMiss.has(v)) ctorMiss.set(v, miss);
+      return v;
+    }
   }
+  if (!ctor) return fromBase();
   const body = bodyOf(f, ix, ctor, lang), close = ctor.open >= 0 ? ix.table[ctor.open] : -1;
   if (!body || close < 0) return ctor; // cannot be lined up: the follower lists a tainted call
   return /[\w$>\]?)][ \t]*\(|`/.test(f.code.slice(close + 1, body.end)) ? ctor : "inert";
@@ -2223,7 +2270,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
     if (ns === undefined && !isNew) { const l = sc.ix.byName.get(name); if (l) return [{ defs: l, sc }]; }
     const go = (f: HelperFile, n: string, q: string | undefined, x: number, seen: Set<string>): Groups | XMiss | undefined => {
       const ln = f.link?.(n, q, isNew ? "class" : undefined);
-      if (ln === undefined || ln === "unresolved" || ln === "over_budget") return ln;
+      if (ln === undefined || typeof ln === "string") return ln;
       if (x + 1 > MAX_XFILE_DEPTH) return "over_budget";
       const found: Groups = [];
       let types = 0;
@@ -2275,8 +2322,12 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
   const reads = (d: HelperDef, hCode: string, hMasked: string) => (d.reads ??= readsRequest(hCode, hMasked, R, lang));
   const namesHelper = (t: string, sc: Scope) => { for (const m of t.matchAll(/[A-Za-z_$][\w$]*([!?])?/g)) if (sc.ix.byName.has(m[0]) || (m[1] && sc.ix.byName.has(m[0].slice(0, -1))) || sc.file.link?.(m[0]) !== undefined) return true; return false; };
   /** XW33: a call into another file that cannot be followed: listed when it carries input */
-  const notFollowed = (r: "unresolved" | "over_budget", ctx: HandlerCtx, bodyCode: string, bodyMasked: string, open: number, end: number) => {
+  const notFollowed = (r: XMiss, ctx: HandlerCtx, bodyCode: string, bodyMasked: string, open: number, end: number) => {
     const e = end > open ? end : Math.min(bodyMasked.length, open + 4000);
+    // W13A-2 (list 56): a case-only name (a PHP name that differs from its declaration only by case, or found only through
+    // the case pool) is listed. W13A-F4 (AUTO-SEC-W13A A15-A24, dispatcher decision): ALWAYS, whatever its arguments: no
+    // reads-the-request / reaches-other-code proof keeps it quiet any more (each proof round left a parser gap)
+    if (r === "case_only") { unread = true; return; }
     if (ctx.carries({ code: bodyCode.slice(open, e), masked: bodyMasked.slice(open, e) })) { if (r === "unresolved") unread = true; else over = true; }
   };
   const visit = (bodyCode: string, bodyMasked: string, ctx: HandlerCtx, depth: number, table: Int32Array = ctx.table, sc: Scope = root) => {
@@ -2404,7 +2455,10 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (/^(?:self|static|parent)$/i.test(cls) || NOT_NAME.has(name)) continue;
       const open = m.index! + m[0].length - 1, end = table[open];
       let r: Groups | XMiss | undefined;
-      if (classIndex(sc.file, lang).classes.has(cls)) { const l = ix.byName.get(name); r = l ? [{ defs: l, sc }] : "unresolved"; }
+      /** W13A-F (REVIEW-XW-PR51 A5): the class has the method only in another case (`Pinger::RUN()`): case_only (listed) */
+      const lowName = name.toLowerCase();
+      const methodCase = (tix: HelperIndex) => !!lowerNames(tix).get(lowName)?.some((k) => k !== name);
+      if (classIndex(sc.file, lang).classes.has(cls)) { const l = ix.byName.get(name); r = l ? [{ defs: l, sc }] : methodCase(ix) ? "case_only" : "unresolved"; }
       else {
         const ln = sc.file.link?.(cls, undefined, "class");
         if (ln === undefined || typeof ln === "string") r = ln;
@@ -2416,6 +2470,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
           let miss: XMiss | undefined = ln.unres;
           for (const t of ln) {
             const tix = indexOf(t.file, lang), l = tix?.byName.get(name);
+            if (tix && !l && methodCase(tix)) { miss = "case_only"; continue; }
             if (!tix || !l) { miss ??= "unresolved"; continue; }
             found.push({ defs: l, sc: { file: t.file, ix: tix, x: sc.x + 1 } });
           }
@@ -2514,7 +2569,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
             else if (c === ",") { args.push({ code: bodyCode.slice(s, i), masked: bodyMasked.slice(s, i) }); s = i + 1; }
           }
           if (bodyMasked.slice(s, to).trim()) args.push({ code: bodyCode.slice(s, to), masked: bodyMasked.slice(s, to) });
-          if (miss) { if (ctx.carries({ code: bodyCode.slice(from, to), masked: bodyMasked.slice(from, to) })) { if (miss === "unresolved") unread = true; else over = true; } }
+          if (miss) { if (ctx.carries({ code: bodyCode.slice(from, to), masked: bodyMasked.slice(from, to) })) { if (miss !== "over_budget") unread = true; else over = true; } }
           if (groups) for (const g of groups) if (site(g.defs, args, ctx, depth, g.sc)) return;
         }
         RUBY_NEXT.lastIndex = from;
@@ -2529,7 +2584,7 @@ function followHelpers(own: { res: SinkResult; ctx: HandlerCtx }, code: string, 
       if (work < 0) return;
       // XW33 item 6: a name from a require_relative file too (listed as unread when it cannot be read)
       let kind: "over" | "unread" | null = ix.byName.has(m[1]) ? "over" : null;
-      if (!kind && sc.file.link) { const r = lookup(m[1], sc); kind = r === undefined ? null : r === "unresolved" ? "unread" : "over"; }
+      if (!kind && sc.file.link) { const r = lookup(m[1], sc); kind = r === undefined ? null : r === "unresolved" || r === "case_only" ? "unread" : "over"; }
       if (!kind) continue;
       const from = m.index! + m[0].length, nl = bodyMasked.indexOf("\n", from), e = Math.min(nl < 0 ? bodyMasked.length : nl, from + MULTI_CHARS);
       work -= 1 + (e - from);

@@ -2,12 +2,15 @@
  * CARD XW39B (26 Dec 2026): REVIEW-AUTO-XW39.md items 1-10 (the automatic reviews of XW39's own pushes) plus the XW39
  * leftover (a Python project-name check only when the project file defines the imported name). Principle (Rules.md 1):
  * never silent. Each case failed on 276a102 (silent, or too slow) and has a quiet twin.
+ * Timing tests (W13A-3, 29 Dec): no absolute ms caps; each compares growth between two sizes in the same process (median of
+ * 7 interleaved runs, ./helpers/linear.ts); ./xw39-linear-selftest.test.ts proves a quadratic stand-in fails the check.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mapFiles, type MapResult } from "../src/mapper/map.ts";
 import type { SkippedFile } from "../src/mapper/files.ts";
 import { MAX_XWORK, pyManifestSpecs } from "../src/mapper/xfile.ts";
+import { growthCal } from "./helpers/linear.ts";
 
 type F = { path: string; text: string };
 const at = (r: MapResult, path = "/x") => ({
@@ -30,45 +33,34 @@ const cls = (imp: string, base: string) => `${imp}\n\nclass Pinger(${base}):\n  
 /* ---------------- item 7 (HIGH-ish): manifest regexes are linear ---------------- */
 test("XW39B-7: adversarial 1 MB pyproject / Pipfile / setup.py / setup.cfg manifests are read in linear time", { timeout: 60_000 }, () => {
   const MB = 1_000_000;
-  const fill = (unit: string) => unit.repeat(Math.ceil(MB / unit.length)).slice(0, MB);
+  const fill = (unit: string, n = MB) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
   const src = cls("from mystery.views import Base", "Base");
-  const cases: [string, string][] = [
-    ["pyproject.toml", fill("dependencies = [\n")],
-    ["pyproject.toml", fill("\n")],
-    ["pyproject.toml", fill(" \n")],
-    ["pyproject.toml", fill("[")],
-    ["pyproject.toml", "[project.optional-dependencies]\n" + fill("a = [\n")],
-    ["pyproject.toml", "[dependency-groups]\n" + fill("x.requires=[ ")],
-    ["pyproject.toml", fill("dependencies = [\"" + "a".repeat(40) + "\n")],
-    ["Pipfile", fill("[[packages\n")],
-    ["setup.py", fill("requires = [")],
-    ["setup.py", fill("install_requires={'a\n")],
-    ["setup.cfg", "[options]\ninstall_requires =\n" + fill(" \t")],
-    ["setup.cfg", fill("[options.extras_require]\n[")],
+  // each case is a text builder of a given size; growth is checked 0.5 MB -> 2 MB (x4: linear 4, quadratic 16, bound 10)
+  const cases: [string, (n: number) => string][] = [
+    ["pyproject.toml", (n) => fill("dependencies = [\n", n)],
+    ["pyproject.toml", (n) => fill("\n", n)],
+    ["pyproject.toml", (n) => fill(" \n", n)],
+    ["pyproject.toml", (n) => fill("[", n)],
+    ["pyproject.toml", (n) => "[project.optional-dependencies]\n" + fill("a = [\n", n)],
+    ["pyproject.toml", (n) => "[dependency-groups]\n" + fill("x.requires=[ ", n)],
+    ["pyproject.toml", (n) => fill("dependencies = [\"" + "a".repeat(40) + "\n", n)],
+    ["Pipfile", (n) => fill("[[packages\n", n)],
+    ["setup.py", (n) => fill("requires = [", n)],
+    ["setup.py", (n) => fill("install_requires={'a\n", n)],
+    ["setup.cfg", (n) => "[options]\ninstall_requires =\n" + fill(" \t", n)],
+    ["setup.cfg", (n) => fill("[options.extras_require]\n[", n)],
   ];
   pyRun(reqs("flask\n"), src); // warm-up (module compilation is not the scanner's time)
-  for (const [path, text] of cases) {
-    // the manifest scanner alone (the linker's whole read of this manifest)
-    let t0 = performance.now();
-    pyManifestSpecs(path, text, () => {});
-    const scan = performance.now() - t0;
-    assert.ok(scan < 200, `scanner ${path} ${JSON.stringify(text.slice(0, 24))}: ${scan.toFixed(0)} ms`);
-    t0 = performance.now();
-    const r = pyRun([{ path, text }], src);
-    const ms = performance.now() - t0;
-    // end to end too, except setup.py: it is also Python SOURCE, lexed and searched for routes by the Python pack (a 1 MB
-    // .py file's own cost, profiled 26 Dec: preparePy alone ~30 ms of ~58 ms locally, ~4x on a CI runner), not the
-    // manifest read this test is about
-    if (path !== "setup.py") assert.ok(ms < 200, `${path} ${JSON.stringify(text.slice(0, 24))}: ${ms.toFixed(0)} ms`);
+  for (const [path, build] of cases) {
+    const big = build(2 * MB), label = `${path} ${JSON.stringify(big.slice(0, 24))}`;
+    // the manifest scanner alone (the linker's whole read of this manifest), then end to end (for setup.py the end-to-end
+    // path also lexes the file as Python source: still linear, so the same growth bound holds)
+    const gs = growthCal((n) => { const t = build(n); return () => pyManifestSpecs(path, t, () => {}); }, MB / 2, 4);
+    assert.ok(gs.ok, `scanner ${label}: ${gs.msg}`);
+    const ge = growthCal((n) => { const t = build(n); return () => pyRun([{ path, text: t }], src); }, MB / 2, 4, 5);
+    assert.ok(ge.ok, `end to end ${label}: ${ge.msg}`);
     // mystery is not declared by any of them: the base is listed
-    assert.deepEqual(r.skipped, ["calls_unread"], `${path} ${JSON.stringify(text.slice(0, 24))}`);
-  }
-  // setup.py end to end: linear, checked by doubling (26 Dec, local best of 3: 23 / 44 / 89 ms at 0.5 / 1 / 2 MB) and
-  // independent of the runner's speed: 2 MB within 3x of 1 MB
-  const best = (text: string) => { let b = Infinity; for (let k = 0; k < 3; k++) { const t0 = performance.now(); pyRun([{ path: "setup.py", text }], src); b = Math.min(b, performance.now() - t0); } return b; };
-  for (const unit of ["requires = [", "install_requires={'a\n"]) {
-    const one = best(unit.repeat(Math.ceil(MB / unit.length)).slice(0, MB)), two = best(unit.repeat(Math.ceil((2 * MB) / unit.length)).slice(0, 2 * MB));
-    assert.ok(two / one < 3, `setup.py ${JSON.stringify(unit)}: ${one.toFixed(0)} ms at 1 MB, ${two.toFixed(0)} ms at 2 MB`);
+    assert.deepEqual(pyRun([{ path, text: big }], src).skipped, ["calls_unread"], label);
   }
 });
 
@@ -227,12 +219,10 @@ test("XW39B-5: PHP `use` with commas, aliases and brace groups is parsed; an unp
 
 test("XW39B-5: PHP `use` reading stays linear on a file of `use{}` with no `;`", { timeout: 60_000 }, () => {
   const route = phpRoute("(new Pinger($h))->x");
-  const big: F = { ...route, text: route.text + "\nuse{}".repeat(90_000) };
+  const run = (n: number) => { const big: F = { ...route, text: route.text + "\nuse{}".repeat(n) }; return () => { at(mapFiles([comp(PSR4), big, { path: "app/Pinger.php", text: "<?php\nclass Pinger extends Exception {\n}\n" }])); }; };
   at(mapFiles([comp(PSR4), phpRoute("1"), { path: "app/Pinger.php", text: "<?php\nclass Pinger {}\n" }])); // warm-up
-  const t0 = performance.now();
-  at(mapFiles([comp(PSR4), big, { path: "app/Pinger.php", text: "<?php\nclass Pinger extends Exception {\n}\n" }]));
-  const ms = performance.now() - t0;
-  assert.ok(ms < 200, `took ${ms.toFixed(0)} ms`);
+  const g = growthCal(run, 22_500, 4);
+  assert.ok(g.ok, `use{} x22.5k -> x90k: ${g.msg}`);
 });
 
 /* ---------------- C# helpers (as XW39-1/2) ---------------- */
@@ -295,10 +285,12 @@ test("XW39B-10: implicit / csproj / global usings come from the nearest ancestor
 
 /* ---------------- item 8: the partial-table checks stay linear ---------------- */
 test("XW39B-8: many framework-typed names in a file past the cap stay fast (memoised check, one Set)", { timeout: 60_000 }, () => {
-  const many = Array.from({ length: 3000 }, (_, i) => `    private readonly ILogger _l${i};\n    public void M${i}() { Console.WriteLine(""); Path.Combine("a"); }\n`).join("");
-  const files = Array.from({ length: 3000 }, (_, i): F => ({ path: `D${i}/X${i}.cs`, text: `namespace App;\npublic class X${i} { }\n` }));
-  const t0 = performance.now();
-  at(mapFiles([csproj, ...files, ctl("using Microsoft.Extensions.Logging;\n", many, `_l1.LogInformation("x")`)]));
-  const ms = performance.now() - t0;
-  assert.ok(ms < 5_000, `took ${ms.toFixed(0)} ms`);
+  const run = (n: number) => {
+    const many = Array.from({ length: n }, (_, i) => `    private readonly ILogger _l${i};\n    public void M${i}() { Console.WriteLine(""); Path.Combine("a"); }\n`).join("");
+    const files = Array.from({ length: 3000 }, (_, i): F => ({ path: `D${i}/X${i}.cs`, text: `namespace App;\npublic class X${i} { }\n` }));
+    return () => { at(mapFiles([csproj, ...files, ctl("using Microsoft.Extensions.Logging;\n", many, `_l1.LogInformation("x")`)])); };
+  };
+  // names x4 over the same 3000 project files (linear 4, quadratic 16, bound 10)
+  const g = growthCal(run, 500, 4, 5);
+  assert.ok(g.ok, `500 -> 2000 names: ${g.msg}`);
 });
