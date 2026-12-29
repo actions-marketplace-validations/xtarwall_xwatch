@@ -21,6 +21,9 @@
  *                       Steps to add XDefend (free, open-source in-app guard) to this app in observe mode.
  *                       Local only: changes no file, makes no network call.
  *
+ *   xwatch login        Link this terminal's sign-in approval to the console account (device flow): prints a page and a code to type
+ *                       there; sends only the product name, never anything about this machine; stores nothing.
+ *
  *   xwatch --version | -v
  *                       Print the installed XWatch version (package.json's, built in) and exit.
  *
@@ -101,9 +104,17 @@ if (cmd === "mcp") {
     stdout: (s) => { process.stdout.write(s); },
     stderr: (s) => { process.stderr.write(s); },
   });
+} else if (cmd === "login") {
+  const { runLogin } = await import("../engine/src/cli/login.ts");
+  // Ctrl+C: the same line and exit code as the Python port (nothing is ever stored, so there is nothing to undo)
+  process.once("SIGINT", () => { process.stderr.write("xwatch login: stopped. Nothing was stored.\n"); process.exit(1); });
+  process.exitCode = await runLogin(process.argv.slice(3), process.env, {
+    stdout: (s) => { process.stdout.write(s); },
+    stderr: (s) => { process.stderr.write(s); },
+  });
 } else if (cmd === "a2a") {
   await (await import("../engine/src/a2a/entry.ts")).startA2a(process.argv.slice(3));
 } else {
-  console.log("XWatch: local, change-aware security checks for coding agents.\nusage: xwatch mcp | xwatch a2a serve [--host h] [--port p] [--allow-remote]\n       xwatch scan [--repo dir] [--base ref] [--sarif file] [--comment file] [--json] [--fail-on confirmed|never]\n                   [--format sarif|asff|ocsf|scc|sentinel[,…] --out dir [--only-proven]]\n       xwatch check [--repo dir] [--format sarif|asff|ocsf|scc|sentinel[,…] --out dir [--only-proven]]\n       xwatch check --show-payload [--repo dir]\n       xwatch brain allow | off | status | share on|off|status\n       xwatch sent --last\n       xwatch defend [--repo dir]\n       xwatch --version\n(also installed as xtarwall-watch)");
+  console.log("XWatch: local, change-aware security checks for coding agents.\nusage: xwatch mcp | xwatch a2a serve [--host h] [--port p] [--allow-remote]\n       xwatch scan [--repo dir] [--base ref] [--sarif file] [--comment file] [--json] [--fail-on confirmed|never]\n                   [--format sarif|asff|ocsf|scc|sentinel[,…] --out dir [--only-proven]]\n       xwatch check [--repo dir] [--format sarif|asff|ocsf|scc|sentinel[,…] --out dir [--only-proven]]\n       xwatch check --show-payload [--repo dir]\n       xwatch brain allow | off | status | share on|off|status\n       xwatch sent --last\n       xwatch defend [--repo dir]\n       xwatch login\n       xwatch --version\n(also installed as xtarwall-watch)");
   process.exit(cmd === "help" || cmd === "--help" ? 0 : 1);
 }

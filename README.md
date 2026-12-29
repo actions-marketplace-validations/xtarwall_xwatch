@@ -366,7 +366,7 @@ same name never hides a value. Library imports are not followed. Not followed ac
 same-package classes, Rust modules and method calls on an instance created in the handler
 (`repo = new Repo(); repo.find(id)`).
 
-Known gaps (0.2.11):
+Known gaps (0.2.12):
 - **PHP names in another case.** PHP matches class, function and method names in any case; XWatch matches them
   exactly, so `new pinger($h)`, `Run_Ping($h)` or `PINGER::Run($h)` for a `class Pinger` / `function run_ping` is
   not followed.
@@ -508,6 +508,7 @@ the vendor-neutral key.
 | `DH_MCP_ALLOWED_ROOTS` | `:`-separated absolute folders that may be scanned. |
 | `XWATCH_NO_TIPS` | Set to `1` to hide the closing "When you need more" block of the check report (CLI and MCP). |
 | `XWATCH_TRUST_REPO_OWNER` | Set to `1` in a CI container whose user does not own the checkout: git's "dubious ownership" guard is lifted for that one checkout (`-c safe.directory=<its top>`); hooks, fsmonitor, external diff and filter drivers stay off. Leave it unset everywhere else. |
+| `XWATCH_CONSOLE_URL` | The console `xwatch login` signs in to (default `https://console.xtarwall.com`). https only; plain http just for localhost, 127.0.0.1 or [::1]. |
 
 A `.ts` module in `DH_CANDIDATES` is loaded by your own Node, so it needs a Node that strips types for files outside
 `node_modules` (22.18+ or 23.6+ by default); a `.js` or `.mjs` module works everywhere.
@@ -536,6 +537,12 @@ xwatch scan [--repo dir] [--base ref|auto] [--sarif file] [--comment file] [--js
   grants), `DH_KEY_DIR` and `DH_MCP_LEDGER_DIR` are refused when they sit anywhere in the scanned repo's work tree, and
   output files must be written outside it. Output files
   are written atomically and never through a symlink.
+
+`xwatch login` links this terminal's sign-in approval to your Xtarwall console account in the browser, with a device code. Nothing is stored on this machine. It prints the sign-in page and a
+short code to type there (never a link that carries the code), waits while you approve it in the browser, then prints
+the console's notice and the Privacy Policy link. It sends only the product name: no email, git config, host name, user
+name or anything else about your machine, and it stores nothing on disk. Exit codes: `0` approved and linked, `1` not linked
+(sign-in not open yet, the code expired or was not valid, too many tries), `2` off-line, error or bad arguments.
 
 As an A2A agent, for another agent or a CI job:
 
